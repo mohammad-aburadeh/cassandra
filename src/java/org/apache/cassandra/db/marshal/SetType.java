@@ -18,7 +18,14 @@
 package org.apache.cassandra.db.marshal;
 
 import java.nio.ByteBuffer;
-import java.util.*;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.Iterator;
+import java.util.List;
+import java.util.Set;
+import java.util.SortedSet;
+import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Consumer;
 
@@ -32,6 +39,7 @@ import org.apache.cassandra.exceptions.SyntaxException;
 import org.apache.cassandra.serializers.MarshalException;
 import org.apache.cassandra.serializers.SetSerializer;
 import org.apache.cassandra.transport.ProtocolVersion;
+import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.JsonUtils;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 import org.apache.cassandra.utils.bytecomparable.ByteSource;
@@ -117,7 +125,7 @@ public class SetType<T> extends CollectionType<Set<T>>
     }
 
     @Override
-    public AbstractType<?> freeze()
+    public SetType<T> freeze()
     {
         // freeze elements to match org.apache.cassandra.cql3.CQL3Type.Raw.RawCollection.freeze
         return isMultiCell ? getInstance(this.elements.freeze(), false) : this;
@@ -206,6 +214,14 @@ public class SetType<T> extends CollectionType<Set<T>>
         return bbs;
     }
 
+    public List<byte[]> serializedValuesAsByteArrays(Iterator<Cell<?>> cells)
+    {
+        List<byte[]> bbs = new ArrayList<>();
+        while (cells.hasNext())
+            bbs.add(ByteBufferUtil.getArrayUnsafeNullable(cells.next().path().get(0)));
+        return bbs;
+    }
+
     @Override
     public Term fromJSONObject(Object parsed) throws MarshalException
     {
@@ -249,12 +265,23 @@ public class SetType<T> extends CollectionType<Set<T>>
     @Override
     public List<ByteBuffer> filterSortAndValidateElements(List<ByteBuffer> buffers)
     {
-        SortedSet<ByteBuffer> sorted = new TreeSet<>(elements);
-        for (ByteBuffer buffer: buffers)
+        return filterSortAndValidateElements(buffers, ByteBufferAccessor.instance, elements.comparatorSet.buffer);
+    }
+
+    @Override
+    public List<byte[]> filterSortAndValidateElementsFromArrays(List<byte[]> buffers)
+    {
+        return filterSortAndValidateElements(buffers, ByteArrayAccessor.instance, elements.comparatorSet.array);
+    }
+
+    private <V> List<V> filterSortAndValidateElements(List<V> buffers, ValueAccessor<V> valueAccessor, Comparator<V> comparator)
+    {
+        SortedSet<V> sorted = new TreeSet<>(comparator);
+        for (V buffer: buffers)
         {
             if (buffer == null)
                 throw new MarshalException("null is not supported inside collections");
-            elements.validate(buffer);
+            elements.validate(buffer, valueAccessor);
             sorted.add(buffer);
         }
         return new ArrayList<>(sorted);

@@ -18,12 +18,11 @@
 
 package org.apache.cassandra.simulator.test;
 
-import java.io.IOException;
-
-import org.junit.Ignore;
 import org.junit.Test;
 
 import org.apache.cassandra.simulator.paxos.PaxosSimulationRunner;
+
+import static org.apache.cassandra.simulator.test.SimulationTestBase.DEFAULT_ITERATIONS;
 
 /**
  * In order to run these tests in your IDE, you need to first build a simulator jara
@@ -72,7 +71,6 @@ import org.apache.cassandra.simulator.paxos.PaxosSimulationRunner;
           -XX:Tier4CompileThreshold=1000
           -XX:ReservedCodeCacheSize=256M
           -Xmx16G
-          -Xmx4G
           --add-exports java.base/jdk.internal.misc=ALL-UNNAMED
           --add-exports java.base/jdk.internal.ref=ALL-UNNAMED
           --add-exports java.base/sun.nio.ch=ALL-UNNAMED
@@ -96,16 +94,31 @@ import org.apache.cassandra.simulator.paxos.PaxosSimulationRunner;
 public class ShortPaxosSimulationTest
 {
     @Test
-    public void simulationTest() throws IOException
+    public void simulationTest()
     {
-        PaxosSimulationRunner.main(new String[] { "run", "-n", "3..6", "-t", "1000", "-c", "2", "--cluster-action-limit", "2", "-s", "30" });
+        PaxosSimulationRunner.executeWithExceptionThrowing(new String[] { "run",
+                                                                          "--variant", "v2",
+                                                                          "-n", "3..6",
+                                                                          "-t", "1000",
+                                                                          "-c", "2",
+                                                                          "--cluster-action-limit", "2",
+                                                                          "-s", "30",
+                                                                          "--simulations", String.valueOf(DEFAULT_ITERATIONS) });
     }
 
     @Test
-    @Ignore("fails due to OOM DirectMemory - unclear why")
-    public void selfReconcileTest() throws IOException
+    public void selfReconcileTest()
     {
-        PaxosSimulationRunner.main(new String[] { "reconcile", "-n", "3..6", "-t", "1000", "-c", "2", "--cluster-action-limit", "2", "-s", "30", "--with-self" });
+        PaxosSimulationRunner.executeWithExceptionThrowing(new String[] { "reconcile",
+                                                                          "-n", "3..6",
+                                                                          "-t", "1000",
+                                                                          "-c", "2",
+                                                                          "--cluster-action-limit", "2",
+                                                                          "-s", "30",
+                                                                          "--with-self",
+                                                                          "--with-rng", "0",
+                                                                          "--with-time", "0",
+                                                                          "--simulations", String.valueOf(DEFAULT_ITERATIONS) });
     }
 }
 

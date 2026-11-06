@@ -18,20 +18,21 @@
 
 package org.apache.cassandra.index.sai.plan;
 
-import java.io.IOException;
-import java.io.UncheckedIOException;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
 import java.util.NavigableSet;
+import java.util.Set;
+import java.util.function.Function;
 import java.util.stream.Collectors;
 
 import javax.annotation.Nullable;
 
 import com.google.common.collect.Lists;
 
-import org.apache.cassandra.cql3.Operator;
+import org.apache.cassandra.config.CassandraRelevantProperties;
+import org.apache.cassandra.db.CellSourceIdentifier;
 import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DataRange;
@@ -47,31 +48,54 @@ import org.apache.cassandra.db.filter.ClusteringIndexNamesFilter;
 import org.apache.cassandra.db.filter.DataLimits;
 import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.guardrails.Guardrails;
+import org.apache.cassandra.db.rows.BaseRowIterator;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
+import org.apache.cassandra.db.transform.Transformation;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.index.sai.QueryContext;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
-import org.apache.cassandra.index.sai.VectorQueryContext;
 import org.apache.cassandra.index.sai.disk.IndexSearchResultIterator;
 import org.apache.cassandra.index.sai.disk.SSTableIndex;
-import org.apache.cassandra.index.sai.iterators.KeyRangeConcatIterator;
+import org.apache.cassandra.index.sai.disk.v1.vector.PrimaryKeyWithScore;
 import org.apache.cassandra.index.sai.iterators.KeyRangeIntersectionIterator;
 import org.apache.cassandra.index.sai.iterators.KeyRangeIterator;
-import org.apache.cassandra.index.sai.iterators.KeyRangeOrderingIterator;
 import org.apache.cassandra.index.sai.iterators.KeyRangeUnionIterator;
+import org.apache.cassandra.index.sai.memory.MemtableIndex;
+import org.apache.cassandra.index.sai.utils.MergePrimaryKeyWithScoreIterator;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
+import org.apache.cassandra.index.sai.utils.RowWithSource;
+import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.net.ParamType;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.tracing.Tracing;
+import org.apache.cassandra.utils.CloseableIterator;
 import org.apache.cassandra.utils.InsertionOrderedNavigableSet;
-import org.apache.cassandra.utils.Pair;
 import org.apache.cassandra.utils.Throwables;
-
-import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_VECTOR_SEARCH_ORDER_CHUNK_SIZE;
 
 public class QueryController
 {
+    // Transforms a row to include its source table, which is then used for ANN query validation.
+    private final static Function<CellSourceIdentifier, Transformation<BaseRowIterator<?>>> SOURCE_TABLE_ROW_TRANSFORMER = (CellSourceIdentifier sourceTable) -> new Transformation<>()
+    {
+        @Override
+        protected Row applyToStatic(Row row)
+        {
+            return new RowWithSource(row, sourceTable);
+        }
+        @Override
+        protected Row applyToRow(Row row)
+        {
+            return new RowWithSource(row, sourceTable);
+        }
+    };
+
+    /**
+     * The maximum number of primary keys we will materialize when performing hybrid vector search. If this limit is
+     * exceeded, we switch to an order-by-then-filter execution path
+     */
+    public static int MAX_MATERIALIZED_KEYS = CassandraRelevantProperties.SAI_VECTOR_SEARCH_MAX_MATERIALIZE_KEYS.getInt();
+
     final QueryContext queryContext;
 
     private final ColumnFamilyStore cfs;
@@ -82,7 +106,6 @@ public class QueryController
     private final PrimaryKey.Factory keyFactory;
     private final PrimaryKey firstPrimaryKey;
     private final PrimaryKey lastPrimaryKey;
-    private final int orderChunkSize;
 
     private final NavigableSet<Clustering<?>> nextClusterings;
 
@@ -102,7 +125,6 @@ public class QueryController
         this.keyFactory = new PrimaryKey.Factory(cfs.getPartitioner(), cfs.getComparator());
         this.firstPrimaryKey = keyFactory.create(mergeRange.left.getToken());
         this.lastPrimaryKey = keyFactory.create(mergeRange.right.getToken());
-        this.orderChunkSize = SAI_VECTOR_SEARCH_ORDER_CHUNK_SIZE.getInt();
         this.nextClusterings = new InsertionOrderedNavigableSet<>(cfs.metadata().comparator);
     }
 
@@ -144,10 +166,15 @@ public class QueryController
         return ranges;
     }
 
+    public AbstractBounds<PartitionPosition> mergeRange()
+    {
+        return mergeRange;
+    }
+
     @Nullable
     public StorageAttachedIndex indexFor(RowFilter.Expression expression)
     {
-        return cfs.indexManager.getBestIndexFor(expression, StorageAttachedIndex.class).orElse(null);
+        return cfs.indexManager.getBestIndexFor(expression, StorageAttachedIndex.class, indexFilter.indexHints).orElse(null);
     }
 
     public boolean hasAnalyzer(RowFilter.Expression expression)
@@ -172,18 +199,59 @@ public class QueryController
         return partition.queryMemtableAndDisk(cfs, executionController);
     }
 
+    private static Runnable getIndexReleaser(Set<SSTableIndex> referencedIndexes)
+    {
+        return new Runnable()
+        {
+            boolean closed;
+            @Override
+            public void run()
+            {
+                if (closed)
+                    return;
+                closed = true;
+                referencedIndexes.forEach(SSTableIndex::releaseQuietly);
+            }
+        };
+    }
+
+    /**
+     * Get an iterator over the row(s) for this primary key. Restrict the search to the specified view. Apply the
+     * {@link #SOURCE_TABLE_ROW_TRANSFORMER} so that resulting cells have the source memtable/sstable. Expect one row
+     * for a fully qualified primary key or all rows within a partition for a static primary key.
+     *
+     * @param key primary key to fetch from storage.
+     * @param executionController the executionController to use when querying storage
+     * @return an iterator of rows matching the query
+     */
+    public UnfilteredRowIterator queryStorage(PrimaryKey key, ColumnFamilyStore.ViewFragment view, ReadExecutionController executionController)
+    {
+        if (key == null)
+            throw new IllegalArgumentException("non-null key required");
+
+        SinglePartitionReadCommand partition = SinglePartitionReadCommand.create(cfs.metadata(),
+                                                                                 command.nowInSec(),
+                                                                                 command.columnFilter(),
+                                                                                 RowFilter.none(),
+                                                                                 DataLimits.NONE,
+                                                                                 key.partitionKey(),
+                                                                                 makeFilter(List.of(key)));
+
+        return partition.queryMemtableAndDisk(cfs, view, SOURCE_TABLE_ROW_TRANSFORMER, executionController);
+    }
+
     /**
      * Build a {@link KeyRangeIterator.Builder} from the given list of {@link Expression}s.
      * <p>
      * This is achieved by creating an on-disk view of the query that maps the expressions to
      * the {@link SSTableIndex}s that will satisfy the expression.
      * <p>
-     * Each (expression, SSTable indexes) pair is then passed to
-     * {@link IndexSearchResultIterator#build(Expression, Collection, AbstractBounds, QueryContext, boolean, Runnable)}
-     * to search the in-memory index associated with the expression and the SSTable indexes, the results of
+     * Each {@link QueryViewBuilder.QueryExpressionView} is then passed to
+     * {@link IndexSearchResultIterator#build(QueryViewBuilder.QueryExpressionView, AbstractBounds, QueryContext, boolean, Runnable)}
+     * to search the in-memory indexes associated with the expression and the SSTable indexes, the results of
      * which are unioned and returned.
      * <p>
-     * The results from each call to {@link IndexSearchResultIterator#build(Expression, Collection, AbstractBounds, QueryContext, boolean, Runnable)}
+     * The results from each call to {@link IndexSearchResultIterator#build(QueryViewBuilder.QueryExpressionView, AbstractBounds, QueryContext, boolean, Runnable)}
      * are added to a {@link KeyRangeIntersectionIterator} and returned if strict filtering is allowed.
      * <p>
      * If strict filtering is not allowed, indexes are split into two groups according to the repaired status of their 
@@ -200,10 +268,9 @@ public class QueryController
         expressions = expressions.stream().filter(e -> e.getIndexOperator() != Expression.IndexOperator.ANN).collect(Collectors.toList());
 
         QueryViewBuilder.QueryView queryView = new QueryViewBuilder(expressions, mergeRange).build();
-        Runnable onClose = () -> queryView.referencedIndexes.forEach(SSTableIndex::releaseQuietly);
         KeyRangeIterator.Builder builder = command.rowFilter().isStrict()
-                                           ? KeyRangeIntersectionIterator.builder(expressions.size(), onClose)
-                                           : KeyRangeUnionIterator.builder(expressions.size(), onClose);
+                                           ? KeyRangeIntersectionIterator.builder(expressions.size(), queryView::close)
+                                           : KeyRangeUnionIterator.builder(expressions.size(), queryView::close);
 
         try
         {
@@ -214,22 +281,23 @@ public class QueryController
                 // If strict filtering is enabled, evaluate indexes for both repaired and un-repaired SSTables together.
                 // This usually means we are making this local index query in the context of a user query that reads 
                 // from a single replica and thus can safely perform local intersections.
-                for (Pair<Expression, Collection<SSTableIndex>> queryViewPair : queryView.view)
-                    builder.add(IndexSearchResultIterator.build(queryViewPair.left, queryViewPair.right, mergeRange, queryContext, true, () -> {}));
+                for (QueryViewBuilder.QueryExpressionView queryExpressionView : queryView.view)
+                    builder.add(IndexSearchResultIterator.build(queryExpressionView, mergeRange, queryContext, true, () -> {}));
             }
             else
             {
                 KeyRangeIterator.Builder repairedBuilder = KeyRangeIntersectionIterator.builder(expressions.size(), () -> {});
 
-                for (Pair<Expression, Collection<SSTableIndex>> queryViewPair : queryView.view)
+                for (QueryViewBuilder.QueryExpressionView queryExpressionView : queryView.view)
                 {
+                    Expression expression = queryExpressionView.expression;
                     // The initial sizes here reflect little more than an effort to avoid resizing for 
                     // partition-restricted searches w/ LCS:
                     List<SSTableIndex> repaired = new ArrayList<>(5);
                     List<SSTableIndex> unrepaired = new ArrayList<>(5);
 
                     // Split SSTable indexes into repaired and un-reparired:
-                    for (SSTableIndex index : queryViewPair.right)
+                    for (SSTableIndex index : queryExpressionView.sstableIndexes)
                         if (index.getSSTable().isRepaired())
                             repaired.add(index);
                         else
@@ -237,7 +305,7 @@ public class QueryController
 
                     // Always build an iterator for the un-repaired set, given this must include Memtable indexes...  
                     IndexSearchResultIterator unrepairedIterator =
-                            IndexSearchResultIterator.build(queryViewPair.left, unrepaired, mergeRange, queryContext, true, () -> {});
+                            IndexSearchResultIterator.build(expression, queryExpressionView.memtableIndexes, unrepaired, mergeRange, queryContext, true, () -> {});
 
                     // ...but ignore it if our combined results are empty.
                     if (unrepairedIterator.getMaxKeys() > 0)
@@ -253,7 +321,7 @@ public class QueryController
 
                     // ...then only add an iterator to the repaired intersection if repaired SSTable indexes exist. 
                     if (!repaired.isEmpty())
-                        repairedBuilder.add(IndexSearchResultIterator.build(queryViewPair.left, repaired, mergeRange, queryContext, false, () -> {}));
+                        repairedBuilder.add(IndexSearchResultIterator.build(expression, Collections.emptyList(), repaired, mergeRange, queryContext, false, () -> {}));
                 }
 
                 if (repairedBuilder.rangeCount() > 0)
@@ -269,9 +337,13 @@ public class QueryController
         return builder;
     }
 
-    private void maybeTriggerGuardrails(QueryViewBuilder.QueryView queryView)
+    void maybeTriggerGuardrails(QueryViewBuilder.QueryView queryView)
     {
-        int referencedIndexes = queryView.referencedIndexes.size();
+        int referencedIndexes = 0;
+
+        // We want to make sure that no individual column expression touches too many SSTable-attached indexes:
+        for (QueryViewBuilder.QueryExpressionView expressionSSTables : queryView.view)
+            referencedIndexes = Math.max(referencedIndexes, expressionSSTables.sstableIndexes.size());
 
         if (Guardrails.saiSSTableIndexesPerQuery.failsOn(referencedIndexes, null))
         {
@@ -309,107 +381,96 @@ public class QueryController
     }
 
     // This is an ANN only query
-    public KeyRangeIterator getTopKRows(RowFilter.Expression expression)
+    public CloseableIterator<PrimaryKeyWithScore> getTopKRows(QueryViewBuilder.QueryExpressionView queryExpressionView)
     {
-        assert expression.operator() == Operator.ANN;
-        StorageAttachedIndex index = indexFor(expression);
-        assert index != null;
-        Expression planExpression = Expression.create(index).add(Operator.ANN, expression.getIndexValue().duplicate());
-        // search memtable before referencing sstable indexes; otherwise we may miss newly flushed memtable index
-        KeyRangeIterator memtableResults = index.memtableIndexManager().searchMemtableIndexes(queryContext, planExpression, mergeRange);
-
-        QueryViewBuilder.QueryView queryView = new QueryViewBuilder(Collections.singleton(planExpression), mergeRange).build();
-        Runnable onClose = () -> queryView.referencedIndexes.forEach(SSTableIndex::releaseQuietly);
-
+        assert queryExpressionView.expression.operator == Expression.IndexOperator.ANN;
+        List<CloseableIterator<PrimaryKeyWithScore>> intermediateResults = new ArrayList<>();
         try
         {
-            List<KeyRangeIterator> sstableIntersections = queryView.view
-                                                                   .stream()
-                                                                   .map(this::createRowIdIterator)
-                                                                   .collect(Collectors.toList());
-
-            return IndexSearchResultIterator.build(sstableIntersections, memtableResults, queryView.referencedIndexes, queryContext, onClose);
+            for (MemtableIndex memtableIndex : queryExpressionView.memtableIndexes)
+                intermediateResults.add(memtableIndex.orderBy(queryContext, queryExpressionView.expression, mergeRange));
+            for (SSTableIndex sstableIndex : queryExpressionView.sstableIndexes)
+                intermediateResults.addAll(sstableIndex.orderBy(queryExpressionView.expression, mergeRange, queryContext));
+            return intermediateResults.isEmpty() ? CloseableIterator.empty()
+                                                 : new MergePrimaryKeyWithScoreIterator(intermediateResults);
         }
         catch (Throwable t)
         {
             // all sstable indexes in view have been referenced, need to clean up when exception is thrown
-            onClose.run();
-            throw t;
+            queryExpressionView.sstableIndexes.forEach(SSTableIndex::releaseQuietly);
+            intermediateResults.forEach(FileUtils::closeQuietly);
+            throw Throwables.cleaned(t);
         }
     }
 
     // This is a hybrid query. We apply all other predicates before ordering and limiting.
-    public KeyRangeIterator getTopKRows(KeyRangeIterator source, RowFilter.Expression expression)
+    public CloseableIterator<PrimaryKeyWithScore> getTopKRows(KeyRangeIterator source, QueryViewBuilder.QueryExpressionView queryExpressionView)
     {
-        return new KeyRangeOrderingIterator(source, orderChunkSize, list -> this.getTopKRows(list, expression));
+        List<PrimaryKey> primaryKeys = materializeKeysAndCloseSource(source);
+        if (primaryKeys == null)
+            return getTopKRows(queryExpressionView);
+        if (primaryKeys.isEmpty())
+            return CloseableIterator.empty();
+        return getTopKRows(primaryKeys, queryExpressionView);
     }
 
-    private KeyRangeIterator getTopKRows(List<PrimaryKey> rawSourceKeys, RowFilter.Expression expression)
+    private CloseableIterator<PrimaryKeyWithScore> getTopKRows(List<PrimaryKey> sourceKeys, QueryViewBuilder.QueryExpressionView queryExpressionView)
     {
-        VectorQueryContext vectorQueryContext = queryContext.vectorContext();
-        // Filter out PKs now. Each PK is passed to every segment of the ANN index, so filtering shadowed keys
-        // eagerly can save some work when going from PK to row id for on disk segments.
-        // Since the result is shared with multiple streams, we use an unmodifiable list.
-        List<PrimaryKey> sourceKeys = rawSourceKeys.stream().filter(vectorQueryContext::shouldInclude).collect(Collectors.toList());
-        StorageAttachedIndex index = indexFor(expression);
-        assert index != null : "Cannot do ANN ordering on an unindexed column";
-        Expression planExpression = Expression.create(index);
-        planExpression.add(Operator.ANN, expression.getIndexValue().duplicate());
-
-        // search memtable before referencing sstable indexes; otherwise we may miss newly flushed memtable index
-        KeyRangeIterator memtableResults = index.memtableIndexManager().limitToTopResults(queryContext, sourceKeys, planExpression);
-        QueryViewBuilder.QueryView queryView = new QueryViewBuilder(Collections.singleton(planExpression), mergeRange).build();
-        Runnable onClose = () -> queryView.referencedIndexes.forEach(SSTableIndex::releaseQuietly);
-
+        List<CloseableIterator<PrimaryKeyWithScore>> intermediateResults = new ArrayList<>();
         try
         {
-            List<KeyRangeIterator> sstableIntersections = queryView.view
-                                                                   .stream()
-                                                                   .flatMap(pair -> pair.right.stream())
-                                                                   .map(idx -> {
-                                                                       try
-                                                                       {
-                                                                           return idx.limitToTopKResults(queryContext, sourceKeys, planExpression);
-                                                                       }
-                                                                       catch (IOException e)
-                                                                       {
-                                                                           throw new UncheckedIOException(e);
-                                                                       }
-                                                                   })
-                                                                   .collect(Collectors.toList());
-
-            return IndexSearchResultIterator.build(sstableIntersections, memtableResults, queryView.referencedIndexes, queryContext, onClose);
+            for (MemtableIndex memtableIndex : queryExpressionView.memtableIndexes)
+                intermediateResults.add(memtableIndex.orderResultsBy(queryContext, sourceKeys, queryExpressionView.expression));
+            for (SSTableIndex sstableIndex : queryExpressionView.sstableIndexes)
+                intermediateResults.addAll(sstableIndex.orderResultsBy(queryContext, sourceKeys, queryExpressionView.expression));
+            return intermediateResults.isEmpty() ? CloseableIterator.empty()
+                                                 : new MergePrimaryKeyWithScoreIterator(intermediateResults);
         }
         catch (Throwable t)
         {
             // all sstable indexes in view have been referenced, need to clean up when exception is thrown
-            onClose.run();
-            throw t;
+            queryExpressionView.sstableIndexes.forEach(SSTableIndex::releaseQuietly);
+            intermediateResults.forEach(FileUtils::closeQuietly);
+            throw Throwables.cleaned(t);
         }
     }
 
     /**
-     * Create row id iterator from different indexes' on-disk searcher of the same sstable
+     * Materialize the keys from the given source iterator. If there is a meaningful {@link #mergeRange}, the keys
+     * are filtered to only include those within the range. Note: closes the source iterator.
+     * @param source The source iterator to fully consume by materializing its keys
+     * @return The list of materialized keys within the {@link #mergeRange}, or return null if source exceeded the
+     * materialized keys limit.
      */
-    private KeyRangeIterator createRowIdIterator(Pair<Expression, Collection<SSTableIndex>> indexExpression)
+    private List<PrimaryKey> materializeKeysAndCloseSource(KeyRangeIterator source)
     {
-        List<KeyRangeIterator> subIterators = indexExpression.right
-                           .stream()
-                           .map(index ->
-                                {
-                                    try
-                                    {
-                                        List<KeyRangeIterator> iterators = index.search(indexExpression.left, mergeRange, queryContext);
-                                        // concat the result from multiple segments for the same index
-                                        return KeyRangeConcatIterator.builder(iterators.size()).add(iterators).build();
-                                    }
-                                    catch (Throwable ex)
-                                    {
-                                        throw Throwables.cleaned(ex);
-                                    }
-                                }).collect(Collectors.toList());
+        try (source)
+        {
+            // Skip to the first key (which is really just a token) in the range if it is not the minimum token
+            if (!mergeRange.left.isMinimum())
+                source.skipTo(firstPrimaryKey);
 
-        return KeyRangeUnionIterator.build(subIterators);
+            if (!source.hasNext())
+                return List.of();
+
+            PrimaryKey maxToken = keyFactory.create(mergeRange.right.getToken());
+            boolean hasLimitingMaxToken = !maxToken.token().isMinimum() && maxToken.compareTo(source.getMaximum()) < 0;
+            List<PrimaryKey> primaryKeys = new ArrayList<>();
+            int count = 0;
+            while (source.hasNext())
+            {
+                PrimaryKey next = source.next();
+                if (hasLimitingMaxToken && next.compareTo(maxToken) > 0)
+                    break;
+                primaryKeys.add(next);
+                if (MAX_MATERIALIZED_KEYS < ++count)
+                {
+                    Tracing.trace("WHERE clause generated more than {} rows. Switching to ORDER BY then post filter.",  MAX_MATERIALIZED_KEYS);
+                    return null;
+                }
+            }
+            return primaryKeys;
+        }
     }
 
     // Note: This method assumes that the selects method has already been called for the
@@ -423,7 +484,7 @@ public class QueryController
                "PrimaryKey " + firstKey + " clustering does not match table. There should be a clustering of size " + cfs.metadata().comparator.size();
 
         ClusteringIndexFilter clusteringIndexFilter = command.clusteringIndexFilter(firstKey.partitionKey());
-        
+
         // If we have skinny partitions or the key is for a static row then we need to get the partition as
         // requested by the original query.
         if (cfs.metadata().comparator.size() == 0 || firstKey.kind() == PrimaryKey.Kind.STATIC)
@@ -434,7 +495,12 @@ public class QueryController
         {
             nextClusterings.clear();
             for (PrimaryKey key : keys)
-                nextClusterings.add(key.clustering());
+            {
+                // primary keys privided by SAI may contain NativeCustering
+                // filter logic may use ValueAccessor.factory() for slicing, which is not supported for NativeCustering
+                Clustering<?> clustering = key.clustering().ensureAccessorFactorySupport();
+                nextClusterings.add(clustering);
+            }
             return new ClusteringIndexNamesFilter(nextClusterings, clusteringIndexFilter.isReversed());
         }
     }

@@ -17,12 +17,12 @@
  */
 package org.apache.cassandra.db.marshal;
 
-import java.nio.ByteBuffer;
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Collection;
-import java.util.List;
 import java.util.Iterator;
+import java.util.List;
 import java.util.Objects;
 import java.util.function.Consumer;
 
@@ -103,6 +103,8 @@ public abstract class CollectionType<T> extends MultiElementType<T>
 
     protected abstract List<ByteBuffer> serializedValues(Iterator<Cell<?>> cells);
 
+    protected abstract List<byte[]> serializedValuesAsByteArrays(Iterator<Cell<?>> cells);
+
     @Override
     public abstract CollectionSerializer<T> getSerializer();
 
@@ -171,11 +173,24 @@ public abstract class CollectionType<T> extends MultiElementType<T>
         return true;
     }
 
+    @Override
+    public boolean isConstrainable()
+    {
+        return isFrozenCollection();
+    }
+
     public ByteBuffer serializeForNativeProtocol(Iterator<Cell<?>> cells)
     {
         assert isMultiCell();
         List<ByteBuffer> values = serializedValues(cells);
         return getSerializer().pack(values);
+    }
+
+    public byte[] serializeForNativeProtocolAsByteArrays(Iterator<Cell<?>> cells)
+    {
+        assert isMultiCell();
+        List<byte[]> values = serializedValuesAsByteArrays(cells);
+        return getSerializer().pack(values, ByteArrayAccessor.instance);
     }
 
     @Override
@@ -344,15 +359,15 @@ public abstract class CollectionType<T> extends MultiElementType<T>
     }
 
     @Override
-    public ByteBuffer pack(List<ByteBuffer> elements)
+    public <V> V pack(List<V> elements, ValueAccessor<V> accessor)
     {
-        return getSerializer().pack(elements);
+        return getSerializer().pack(elements, accessor);
     }
 
     @Override
-    public List<ByteBuffer> unpack(ByteBuffer input)
+    public <V> List<V> unpack(V value, ValueAccessor<V> accessor)
     {
-        return getSerializer().unpack(input);
+        return getSerializer().unpack(value, accessor);
     }
 
     /**

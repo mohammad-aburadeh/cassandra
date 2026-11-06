@@ -34,11 +34,13 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.LockSupport;
 import java.util.zip.CRC32;
 
+import com.codahale.metrics.Timer;
 import com.google.common.annotations.VisibleForTesting;
+
+import net.openhft.chronicle.core.util.ThrowingFunction;
+
 import org.cliffc.high_scale_lib.NonBlockingHashMap;
 
-import com.codahale.metrics.Timer;
-import net.openhft.chronicle.core.util.ThrowingFunction;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
@@ -51,6 +53,7 @@ import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.IntegerInterval;
+import org.apache.cassandra.utils.SyncUtil;
 import org.apache.cassandra.utils.concurrent.OpOrder;
 import org.apache.cassandra.utils.concurrent.WaitQueue;
 
@@ -165,6 +168,7 @@ public abstract class CommitLogSegment
             throw new FSWriteError(e, logFile);
         }
 
+        SyncUtil.trySyncDir(logFile.parent());
         this.buffer = createBuffer();
     }
 
@@ -387,7 +391,7 @@ public abstract class CommitLogSegment
         }
         catch (IOException e)
         {
-            if (!CommitLog.instance.handleCommitError("Failed to sync CDC Index: " + desc.cdcIndexFileName(), e))
+            if (!CommitLog.handleCommitError("Failed to sync CDC Index: " + desc.cdcIndexFileName(), e))
                 throw new RuntimeException(e);
         }
     }
@@ -638,6 +642,7 @@ public abstract class CommitLogSegment
         {
             TableMetadata m = Schema.instance.getTableMetadata(tableId);
             sb.append(m == null ? "<deleted>" : m.name).append(" (").append(tableId)
+              .append(", keyspace: ").append(m.keyspace)
               .append(", dirty: ").append(tableDirty.get(tableId))
               .append(", clean: ").append(tableClean.get(tableId))
               .append("), ");

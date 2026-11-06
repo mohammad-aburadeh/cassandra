@@ -19,31 +19,39 @@
 package org.apache.cassandra.tcm.membership;
 
 import java.io.IOException;
-import java.util.*;
+import java.util.Collection;
+import java.util.HashSet;
+import java.util.Map;
+import java.util.NavigableSet;
+import java.util.Objects;
+import java.util.Set;
+import java.util.UUID;
 import java.util.stream.Collectors;
 
 import javax.annotation.Nullable;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
-import com.google.common.collect.ImmutableList;
-import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Multimap;
 import com.google.common.collect.Sets;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import accord.utils.Invariants;
+import accord.utils.btree.BTreeSet;
+
 import org.apache.cassandra.db.TypeSizes;
+import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.tcm.MetadataValue;
 import org.apache.cassandra.tcm.serialization.MetadataSerializer;
 import org.apache.cassandra.tcm.serialization.Version;
-import org.apache.cassandra.net.MessagingService;
-import org.apache.cassandra.utils.Pair;
+import org.apache.cassandra.utils.SortedBiMultiValMap;
 import org.apache.cassandra.utils.UUIDSerializer;
 import org.apache.cassandra.utils.btree.BTreeBiMap;
 import org.apache.cassandra.utils.btree.BTreeMap;
@@ -51,16 +59,18 @@ import org.apache.cassandra.utils.btree.BTreeMultimap;
 
 import static org.apache.cassandra.db.TypeSizes.sizeof;
 import static org.apache.cassandra.tcm.membership.NodeVersion.CURRENT;
+import static org.apache.cassandra.tcm.membership.NodeVersion.CURRENT_METADATA_VERSION;
 
-public class Directory implements MetadataValue<Directory>
+public class Directory implements MetadataValue<Directory>, EndpointLookup, NodeIdLookup
 {
     public static final Serializer serializer = new Serializer();
 
     public static Directory EMPTY = new Directory();
 
-    private final int nextId;
+    public final int nextId;
     private final Epoch lastModified;
     private final BTreeBiMap<NodeId, InetAddressAndPort> peers;
+    private final BTreeSet<RemovedNode> removedNodes;
     private final BTreeMap<NodeId, Location> locations;
     public final BTreeMap<NodeId, NodeState> states;
     public final BTreeMap<NodeId, NodeVersion> versions;
@@ -70,12 +80,14 @@ public class Directory implements MetadataValue<Directory>
     private final BTreeMap<String, Multimap<String, InetAddressAndPort>> racksByDC;
     public final NodeVersion clusterMinVersion;
     public final NodeVersion clusterMaxVersion;
+    public final Version commonSerializationVersion;
 
     public Directory()
     {
         this(1,
              Epoch.EMPTY,
              BTreeBiMap.empty(),
+             BTreeSet.empty(RemovedNode::compareTo),
              BTreeMap.empty(),
              BTreeMap.empty(),
              BTreeMap.empty(),
@@ -88,6 +100,7 @@ public class Directory implements MetadataValue<Directory>
     private Directory(int nextId,
                       Epoch lastModified,
                       BTreeBiMap<NodeId, InetAddressAndPort> peers,
+                      BTreeSet<RemovedNode> removedNodes,
                       BTreeMap<NodeId, Location> locations,
                       BTreeMap<NodeId, NodeState> states,
                       BTreeMap<NodeId, NodeVersion> versions,
@@ -96,9 +109,45 @@ public class Directory implements MetadataValue<Directory>
                       BTreeMultimap<String, InetAddressAndPort> endpointsByDC,
                       BTreeMap<String, Multimap<String, InetAddressAndPort>> racksByDC)
     {
+        this(nextId, lastModified, peers, removedNodes, locations, states, versions, hostIds, addresses, endpointsByDC, racksByDC, clusterVersions(states, versions));
+    }
+
+    private Directory(int nextId,
+                      Epoch lastModified,
+                      BTreeBiMap<NodeId, InetAddressAndPort> peers,
+                      BTreeSet<RemovedNode> removedNodes,
+                      BTreeMap<NodeId, Location> locations,
+                      BTreeMap<NodeId, NodeState> states,
+                      BTreeMap<NodeId, NodeVersion> versions,
+                      BTreeBiMap<NodeId, UUID> hostIds,
+                      BTreeMap<NodeId, NodeAddresses> addresses,
+                      BTreeMultimap<String, InetAddressAndPort> endpointsByDC,
+                      BTreeMap<String, Multimap<String, InetAddressAndPort>> racksByDC,
+                      ClusterVersions clusterVersions)
+    {
+        this(nextId, lastModified, peers, removedNodes, locations, states, versions, hostIds, addresses, endpointsByDC, racksByDC,
+             clusterVersions.clusterMinVersion, clusterVersions.clusterMaxVersion, clusterVersions.commonSerializationVersion);
+    }
+
+    private Directory(int nextId,
+                      Epoch lastModified,
+                      BTreeBiMap<NodeId, InetAddressAndPort> peers,
+                      BTreeSet<RemovedNode> removedNodes,
+                      BTreeMap<NodeId, Location> locations,
+                      BTreeMap<NodeId, NodeState> states,
+                      BTreeMap<NodeId, NodeVersion> versions,
+                      BTreeBiMap<NodeId, UUID> hostIds,
+                      BTreeMap<NodeId, NodeAddresses> addresses,
+                      BTreeMultimap<String, InetAddressAndPort> endpointsByDC,
+                      BTreeMap<String, Multimap<String, InetAddressAndPort>> racksByDC,
+                      NodeVersion clusterMinVersion,
+                      NodeVersion clusterMaxVersion,
+                      Version commonSerializationVersion)
+    {
         this.nextId = nextId;
         this.lastModified = lastModified;
         this.peers = peers;
+        this.removedNodes = removedNodes;
         this.locations = locations;
         this.states = states;
         this.versions = versions;
@@ -106,9 +155,9 @@ public class Directory implements MetadataValue<Directory>
         this.addresses = addresses;
         this.endpointsByDC = endpointsByDC;
         this.racksByDC = racksByDC;
-        Pair<NodeVersion, NodeVersion> minMaxVer = minMaxVersions(states, versions);
-        clusterMinVersion = minMaxVer.left;
-        clusterMaxVersion = minMaxVer.right;
+        this.clusterMinVersion = clusterMinVersion;
+        this.clusterMaxVersion = clusterMaxVersion;
+        this.commonSerializationVersion = commonSerializationVersion;
     }
 
     @Override
@@ -125,6 +174,9 @@ public class Directory implements MetadataValue<Directory>
                ", hostIds=" + hostIds +
                ", endpointsByDC=" + endpointsByDC +
                ", racksByDC=" + racksByDC +
+               ", clusterMinVersion=" + clusterMinVersion +
+               ", clusterMaxVersion=" + clusterMaxVersion +
+               ", commonSerializationVersion=" + commonSerializationVersion +
                '}';
     }
 
@@ -145,7 +197,7 @@ public class Directory implements MetadataValue<Directory>
     @Override
     public Directory withLastModified(Epoch epoch)
     {
-        return new Directory(nextId, epoch, peers, locations, states, versions, hostIds, addresses, endpointsByDC, racksByDC);
+        return new Directory(nextId, epoch, peers, removedNodes, locations, states, versions, hostIds, addresses, endpointsByDC, racksByDC, clusterMinVersion, clusterMaxVersion, commonSerializationVersion);
     }
 
     public Directory withNonUpgradedNode(NodeAddresses addresses,
@@ -155,13 +207,22 @@ public class Directory implements MetadataValue<Directory>
                                          UUID hostId)
     {
         NodeId id = new NodeId(nextId);
-        return with(addresses, id, hostId, location, version).withNodeState(id, state).withRackAndDC(id);
+        Directory updated = with(addresses, id, hostId, location, version).withNodeState(id, state);
+        if (state == NodeState.JOINED)
+            updated = updated.withRackAndDC(id);
+        return updated;
     }
 
     @VisibleForTesting
     public Directory with(NodeAddresses addresses, Location location)
     {
         return with(addresses, location, CURRENT);
+    }
+
+    @VisibleForTesting
+    public Directory unsafeWithNodeForTesting(NodeId id, NodeAddresses addresses, Location location, NodeVersion nodeVersion)
+    {
+        return with(addresses, id, id.toUUID(), location, nodeVersion);
     }
 
     public Directory with(NodeAddresses addresses, Location location, NodeVersion nodeVersion)
@@ -184,6 +245,7 @@ public class Directory implements MetadataValue<Directory>
         return new Directory(nextId + 1,
                              lastModified,
                              peers.without(id).with(id, nodeAddresses.broadcastAddress),
+                             removedNodes,
                              locations.withForce(id, location),
                              states.withForce(id, NodeState.REGISTERED),
                              versions.withForce(id, nodeVersion),
@@ -195,14 +257,14 @@ public class Directory implements MetadataValue<Directory>
 
     public Directory withNodeState(NodeId id, NodeState state)
     {
-        return new Directory(nextId, lastModified, peers, locations, states.withForce(id, state), versions, hostIds, addresses, endpointsByDC, racksByDC);
+        return new Directory(nextId, lastModified, peers, removedNodes, locations, states.withForce(id, state), versions, hostIds, addresses, endpointsByDC, racksByDC);
     }
 
     public Directory withNodeVersion(NodeId id, NodeVersion version)
     {
         if (Objects.equals(versions.get(id), version))
             return this;
-        return new Directory(nextId, lastModified, peers, locations, states, versions.withForce(id, version), hostIds, addresses, endpointsByDC, racksByDC);
+        return new Directory(nextId, lastModified, peers, removedNodes, locations, states, versions.withForce(id, version), hostIds, addresses, endpointsByDC, racksByDC);
     }
 
     public Directory withNodeAddresses(NodeId id, NodeAddresses nodeAddresses)
@@ -224,43 +286,81 @@ public class Directory implements MetadataValue<Directory>
         BTreeMap<String, Multimap<String, InetAddressAndPort>> updatedEndpointsByRack = racksByDC.withForce(location(id).datacenter, rackEP);
 
         return new Directory(nextId, lastModified,
-                             peers.withForce(id,nodeAddresses.broadcastAddress), locations, states, versions, hostIds, addresses.withForce(id, nodeAddresses),
+                             peers.withForce(id, nodeAddresses.broadcastAddress),
+                             removedNodes,
+                             locations,
+                             states,
+                             versions,
+                             hostIds,
+                             addresses.withForce(id, nodeAddresses),
                              updatedEndpointsByDC,
-                             updatedEndpointsByRack);
+                             updatedEndpointsByRack,
+                             clusterMinVersion,
+                             clusterMaxVersion,
+                             commonSerializationVersion);
     }
 
     public Directory withRackAndDC(NodeId id)
     {
         InetAddressAndPort endpoint = peers.get(id);
         Location location = locations.get(id);
-
         BTreeMultimap<String, InetAddressAndPort> rackEP = (BTreeMultimap<String, InetAddressAndPort>) racksByDC.get(location.datacenter);
         if (rackEP == null)
             rackEP = BTreeMultimap.empty();
         rackEP = rackEP.with(location.rack, endpoint);
 
-        return new Directory(nextId, lastModified, peers, locations, states, versions, hostIds, addresses,
+        return new Directory(nextId, lastModified, peers, removedNodes, locations, states, versions, hostIds, addresses,
                              endpointsByDC.with(location.datacenter, endpoint),
-                             racksByDC.withForce(location.datacenter, rackEP));
+                             racksByDC.withForce(location.datacenter, rackEP),
+                             clusterMinVersion,
+                             clusterMaxVersion,
+                             commonSerializationVersion);
     }
 
     public Directory withoutRackAndDC(NodeId id)
     {
         InetAddressAndPort endpoint = peers.get(id);
         Location location = locations.get(id);
+        if (location == null)
+            return this;
         BTreeMultimap<String, InetAddressAndPort> rackEP = (BTreeMultimap<String, InetAddressAndPort>) racksByDC.get(location.datacenter);
+        if (rackEP == null)
+            return this;
         rackEP = rackEP.without(location.rack, endpoint);
         BTreeMap<String, Multimap<String, InetAddressAndPort>> newRacksByDC;
         if (rackEP.isEmpty())
             newRacksByDC = racksByDC.without(location.datacenter);
         else
             newRacksByDC = racksByDC.withForce(location.datacenter, rackEP);
-        return new Directory(nextId, lastModified, peers, locations, states, versions, hostIds, addresses,
+        return new Directory(nextId, lastModified, peers, removedNodes, locations, states, versions, hostIds, addresses,
                              endpointsByDC.without(location.datacenter, endpoint),
-                             newRacksByDC);
+                             newRacksByDC,
+                             clusterMinVersion,
+                             clusterMaxVersion,
+                             commonSerializationVersion);
     }
 
-    public Directory without(NodeId id)
+    public Directory withUpdatedRackAndDc(NodeId id, Location location)
+    {
+        if (!peers.containsKey(id))
+            throw new IllegalArgumentException(String.format("Node %s has no registered location to update", id));
+
+        return withoutRackAndDC(id).withLocation(id, location).withRackAndDC(id);
+    }
+
+    private Directory withLocation(NodeId id, Location location)
+    {
+        if (!locations.containsKey(id))
+            throw new IllegalArgumentException(String.format("Node %s has no registered location to update", id));
+
+        if (locations.get(id).equals(location))
+            return this;
+
+        return new Directory(nextId, lastModified, peers, removedNodes, locations.withForce(id, location), states, versions, hostIds,
+                             addresses, endpointsByDC, racksByDC, clusterMinVersion, clusterMaxVersion, commonSerializationVersion);
+    }
+
+    public Directory without(Epoch removedIn, NodeId id)
     {
         InetAddressAndPort endpoint = peers.get(id);
         Location location = locations.get(id);
@@ -272,6 +372,7 @@ public class Directory implements MetadataValue<Directory>
             return new Directory(nextId,
                                  lastModified,
                                  peers.without(id),
+                                 removedNodes.with(new RemovedNode(removedIn, id, peers.get(id))),
                                  locations.without(id),
                                  states.without(id),
                                  versions.without(id),
@@ -288,6 +389,7 @@ public class Directory implements MetadataValue<Directory>
         return new Directory(nextId,
                              lastModified,
                              peers.without(id),
+                             removedNodes.with(new RemovedNode(removedIn, id, peers.get(id))),
                              locations.without(id),
                              states.without(id),
                              versions.without(id),
@@ -297,6 +399,7 @@ public class Directory implements MetadataValue<Directory>
                              racksByDC.withForce(location.datacenter, rackEP));
     }
 
+    @Override
     public NodeId peerId(InetAddressAndPort endpoint)
     {
         return peers.inverse().get(endpoint);
@@ -307,6 +410,7 @@ public class Directory implements MetadataValue<Directory>
         return peers.inverse().containsKey(endpoint);
     }
 
+    @Override
     public InetAddressAndPort endpoint(NodeId id)
     {
         return peers.get(id);
@@ -323,14 +427,19 @@ public class Directory implements MetadataValue<Directory>
      * those cases use allJoinedEndpoints.
      * @return
      */
-    public ImmutableList<InetAddressAndPort> allAddresses()
+    public Set<InetAddressAndPort> allAddresses()
     {
-        return ImmutableList.copyOf(peers.values());
+        return peers.values();
     }
 
-    public ImmutableSet<NodeId> peerIds()
+    public NavigableSet<NodeId> peerIds()
     {
-        return ImmutableSet.copyOf(peers.keySet());
+        return peers.keySet();
+    }
+
+    public BTreeSet<RemovedNode> removedNodes()
+    {
+        return removedNodes;
     }
 
     public NodeAddresses getNodeAddresses(NodeId id)
@@ -360,7 +469,7 @@ public class Directory implements MetadataValue<Directory>
 
     public NodeState peerState(NodeId peer)
     {
-        return states.get(peer);
+        return peer == NodeId.UNREGISTERED ? null : states.get(peer);
     }
 
     public NodeVersion version(NodeId peer)
@@ -417,6 +526,30 @@ public class Directory implements MetadataValue<Directory>
                     .map(this::getNode)
                     .map(Node::toString)
                     .collect(Collectors.joining("\n"));
+    }
+
+    /**
+     * nodeId(address): {state, tokens, ser ver, cass ver, dc:rack}
+     */
+    public String conciseToString(SortedBiMultiValMap<Token, NodeId> tokenMap)
+    {
+        return peers.entrySet().stream().map((peerEntry) -> {
+            StringBuilder sb = new StringBuilder();
+            NodeId nodeId = peerEntry.getKey();
+            sb.append(nodeId.id()).append('(').append(peerEntry.getValue()).append("): ");
+            sb.append('{');
+            sb.append(states.get(nodeId).ordinal());
+            if (tokenMap != null)
+                sb.append(',').append(tokenMap.inverse().get(nodeId));
+            NodeVersion version = versions.get(nodeId);
+            if (version != null)
+                sb.append(',').append(version.serializationVersion).append(',').append(version.cassandraVersion);
+            Location loc = locations.get(nodeId);
+            if (loc != null)
+                sb.append(',').append(loc.datacenter).append(':').append(loc.rack);
+            sb.append('}');
+            return sb.toString();
+        }).collect(Collectors.joining(","));
     }
 
     private static class Node
@@ -487,7 +620,7 @@ public class Directory implements MetadataValue<Directory>
                 else
                 {
                     out.writeBoolean(true);
-                    UUIDSerializer.serializer.serialize(node.hostId, out, MessagingService.VERSION_51);
+                    UUIDSerializer.serializer.serialize(node.hostId, out, MessagingService.VERSION_60);
                 }
 
             }
@@ -500,7 +633,7 @@ public class Directory implements MetadataValue<Directory>
                 NodeState state = NodeState.values()[in.readInt()];
                 NodeVersion nodeVersion = NodeVersion.serializer.deserialize(in, version);
                 boolean hasHostId = in.readBoolean();
-                UUID hostId = hasHostId ? UUIDSerializer.serializer.deserialize(in, MessagingService.VERSION_51) : null;
+                UUID hostId = hasHostId ? UUIDSerializer.serializer.deserialize(in, MessagingService.VERSION_60) : null;
                 return new Node(id, addresses, location, state, nodeVersion, hostId);
             }
 
@@ -515,7 +648,7 @@ public class Directory implements MetadataValue<Directory>
                 size += NodeVersion.serializer.serializedSize(node.version, version);
                 size += TypeSizes.BOOL_SIZE;
                 if (node.hostId != null)
-                    size += UUIDSerializer.serializer.serializedSize(node.hostId, MessagingService.VERSION_51);
+                    size += UUIDSerializer.serializer.serializedSize(node.hostId, MessagingService.VERSION_60);
                 return size;
             }
         }
@@ -550,6 +683,17 @@ public class Directory implements MetadataValue<Directory>
                 }
             }
             Epoch.serializer.serialize(t.lastModified, out, version);
+
+            if (version.isAtLeast(Version.V7))
+            {
+                out.writeInt(t.removedNodes.size());
+                for (RemovedNode removedNode : t.removedNodes)
+                {
+                    out.writeLong(removedNode.removedIn.getEpoch());
+                    NodeId.serializer.serialize(removedNode.id, out, version);
+                    InetAddressAndPort.MetadataSerializer.serializer.serialize(removedNode.endpoint, out, version);
+                }
+            }
         }
 
         public Directory deserialize(DataInputPlus in, Version version) throws IOException
@@ -558,14 +702,23 @@ public class Directory implements MetadataValue<Directory>
             if (version.isAtLeast(Version.V1))
                 nextId = in.readInt();
             int count = in.readInt();
-            Directory newDir = new Directory();
 
+            BTreeBiMap<NodeId, InetAddressAndPort> peers = BTreeBiMap.empty();
+            BTreeMap<NodeId, Location> locations = BTreeMap.empty();
+            BTreeMap<NodeId, NodeState> states = BTreeMap.empty();
+            BTreeMap<NodeId, NodeVersion> versions = BTreeMap.empty();
+            BTreeBiMap<NodeId, UUID> hostIds = BTreeBiMap.empty();
+            BTreeMap<NodeId, NodeAddresses> addresses = BTreeMap.empty();
             for (int i = 0; i < count; i++)
             {
                 Node n = Node.serializer.deserialize(in, version);
-                // todo: bulk operations
-                newDir = newDir.with(n.addresses, n.id, n.hostId, n.location, n.version)
-                               .withNodeState(n.id, n.state);
+                NodeId id = n.id;
+                peers = peers.withForce(id, n.addresses.broadcastAddress);
+                locations = locations.withForce(id, n.location);
+                states = states.withForce(id, n.state);
+                versions = versions.withForce(id, n.version);
+                hostIds = hostIds.withForce(id, n.hostId);
+                addresses = addresses.withForce(id, n.addresses);
             }
 
             int dcCount = in.readInt();
@@ -594,7 +747,7 @@ public class Directory implements MetadataValue<Directory>
             if (version.isBefore(Version.V1))
             {
                 NodeId maxId = null;
-                for (NodeId id : newDir.peers.keySet())
+                for (NodeId id : peers.keySet())
                 {
                     if (maxId == null || id.compareTo(maxId) > 0)
                         maxId = id;
@@ -605,14 +758,29 @@ public class Directory implements MetadataValue<Directory>
                 else
                     nextId = maxId.id() + 1;
             }
+            BTreeSet<RemovedNode> removed = BTreeSet.empty(RemovedNode::compareTo);
+            if (version.isAtLeast(Version.V7))
+            {
+                int removedNodes = in.readInt();
+                for (int i = 0; i < removedNodes; i++)
+                {
+                    long epoch = in.readLong();
+                    NodeId nodeId = NodeId.serializer.deserialize(in, version);
+                    InetAddressAndPort addr = InetAddressAndPort.MetadataSerializer.serializer.deserialize(in, version);
+                    Invariants.require(!peers.containsKey(nodeId));
+                    removed = removed.with(new RemovedNode(Epoch.create(epoch), nodeId, addr));
+                }
+            }
+
             return new Directory(nextId,
                                  lastModified,
-                                 newDir.peers,
-                                 newDir.locations,
-                                 newDir.states,
-                                 newDir.versions,
-                                 newDir.hostIds,
-                                 newDir.addresses,
+                                 peers,
+                                 removed,
+                                 locations,
+                                 states,
+                                 versions,
+                                 hostIds,
+                                 addresses,
                                  dcEndpoints,
                                  racksByDC);
         }
@@ -645,6 +813,18 @@ public class Directory implements MetadataValue<Directory>
                 }
             }
             size += Epoch.serializer.serializedSize(t.lastModified, version);
+
+            if (version.isAtLeast(Version.V7))
+            {
+                size += TypeSizes.INT_SIZE;
+                for (RemovedNode removedNode : t.removedNodes)
+                {
+                    size += TypeSizes.LONG_SIZE;
+                    size += NodeId.serializer.serializedSize(removedNode.id, version);
+                    size += InetAddressAndPort.MetadataSerializer.serializer.serializedSize(removedNode.endpoint, version);
+                }
+            }
+
             return size;
         }
     }
@@ -657,13 +837,14 @@ public class Directory implements MetadataValue<Directory>
         Directory directory = (Directory) o;
 
         return Objects.equals(lastModified, directory.lastModified) &&
-               isEquivalent(directory);
+               equivalentTo(directory);
     }
 
-    private static Pair<NodeVersion, NodeVersion> minMaxVersions(BTreeMap<NodeId, NodeState> states, BTreeMap<NodeId, NodeVersion> versions)
+    private static ClusterVersions clusterVersions(BTreeMap<NodeId, NodeState> states, BTreeMap<NodeId, NodeVersion> versions)
     {
         NodeVersion minVersion = null;
         NodeVersion maxVersion = null;
+        int commonVersion = Integer.MAX_VALUE;
         for (Map.Entry<NodeId, NodeState> entry : states.entrySet())
         {
             if (entry.getValue() != NodeState.LEFT)
@@ -673,11 +854,15 @@ public class Directory implements MetadataValue<Directory>
                     minVersion = ver;
                 if (maxVersion == null || ver.compareTo(maxVersion) > 0)
                     maxVersion = ver;
+                if (ver.serializationVersion > Version.OLD.asInt() && ver.serializationVersion < commonVersion)
+                    commonVersion = ver.serializationVersion;
             }
         }
         if (minVersion == null)
-            return Pair.create(CURRENT, CURRENT);
-        return Pair.create(minVersion, maxVersion);
+            return new ClusterVersions(CURRENT, CURRENT, CURRENT_METADATA_VERSION);
+
+        return new ClusterVersions(minVersion, maxVersion,
+                                   commonVersion == Integer.MAX_VALUE ? NodeVersion.CURRENT_METADATA_VERSION : Version.fromInt(commonVersion));
     }
 
     @Override
@@ -692,7 +877,7 @@ public class Directory implements MetadataValue<Directory>
      * does not check equality of lastModified
      */
     @VisibleForTesting
-    public boolean isEquivalent(Directory directory)
+    public boolean equivalentTo(Directory directory)
     {
         return nextId == directory.nextId &&
                Objects.equals(peers, directory.peers) &&
@@ -701,7 +886,8 @@ public class Directory implements MetadataValue<Directory>
                Objects.equals(endpointsByDC, directory.endpointsByDC) &&
                Objects.equals(racksByDC, directory.racksByDC) &&
                Objects.equals(versions, directory.versions) &&
-               Objects.equals(addresses, directory.addresses);
+               Objects.equals(addresses, directory.addresses) &&
+               Objects.equals(removedNodes, directory.removedNodes);
     }
     
     private static final Logger logger = LoggerFactory.getLogger(Directory.class);
@@ -765,5 +951,51 @@ public class Directory implements MetadataValue<Directory>
         for (K k : Sets.difference(r.keySet(), l.keySet()))
             logger.warn("Value for key {} is only present in the right set: {}", k, r.get(k));
 
+    }
+
+    public static class RemovedNode implements Comparable<RemovedNode>
+    {
+        public final Epoch removedIn;
+        public final NodeId id;
+        public final InetAddressAndPort endpoint;
+
+        public RemovedNode(Epoch removedIn, NodeId id, InetAddressAndPort endpoint)
+        {
+            this.removedIn = removedIn;
+            this.id = id;
+            this.endpoint = endpoint;
+        }
+
+        public boolean equals(Object object)
+        {
+            if (this == object) return true;
+            if (object == null || getClass() != object.getClass()) return false;
+            RemovedNode that = (RemovedNode) object;
+            return Objects.equals(removedIn, that.removedIn) && Objects.equals(id, that.id) && Objects.equals(endpoint, that.endpoint);
+        }
+
+        public int hashCode()
+        {
+            return Objects.hash(removedIn, id, endpoint);
+        }
+
+        public int compareTo(RemovedNode o)
+        {
+            return id.compareTo(o.id);
+        }
+    }
+
+    private static class ClusterVersions
+    {
+        private final NodeVersion clusterMinVersion;
+        private final NodeVersion clusterMaxVersion;
+        private final Version commonSerializationVersion;
+        public ClusterVersions(NodeVersion clusterMinVersion, NodeVersion clusterMaxVersion, Version commonSerializationVersion)
+        {
+
+            this.clusterMinVersion = clusterMinVersion;
+            this.clusterMaxVersion = clusterMaxVersion;
+            this.commonSerializationVersion = commonSerializationVersion;
+        }
     }
 }

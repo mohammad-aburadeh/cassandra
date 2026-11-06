@@ -25,6 +25,7 @@ import java.util.Map;
 import java.util.function.Consumer;
 
 import com.google.common.collect.ImmutableSet;
+
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -33,7 +34,6 @@ import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.DeletionTime;
 import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.db.lifecycle.ILifecycleTransaction;
-import org.apache.cassandra.db.lifecycle.LifecycleNewTracker;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.io.FSWriteError;
 import org.apache.cassandra.io.sstable.AbstractRowIndexEntry;
@@ -74,22 +74,21 @@ public class BigTableWriter extends SortedTableWriter<BigFormatPartitionWriter, 
     private final Map<DecoratedKey, AbstractRowIndexEntry> cachedKeys = new HashMap<>();
     private final boolean shouldMigrateKeyCache;
 
-    public BigTableWriter(Builder builder, LifecycleNewTracker lifecycleNewTracker, SSTable.Owner owner)
+    public BigTableWriter(Builder builder, ILifecycleTransaction txn, SSTable.Owner owner)
     {
-        super(builder, lifecycleNewTracker, owner);
+        super(builder, txn, owner);
 
         this.rowIndexEntrySerializer = builder.getRowIndexEntrySerializer();
         checkNotNull(this.rowIndexEntrySerializer);
 
         this.shouldMigrateKeyCache = DatabaseDescriptor.shouldMigrateKeycacheOnCompaction()
-                                     && lifecycleNewTracker instanceof ILifecycleTransaction
-                                     && !((ILifecycleTransaction) lifecycleNewTracker).isOffline();
+                                     && !txn.isOffline();
     }
 
     @Override
     protected void onStartPartition(DecoratedKey key)
     {
-        notifyObservers(o -> o.startPartition(key, partitionWriter.getInitialPosition(), indexWriter.writer.position()));
+        notifyObservers(o -> o.startPartition(key, partitionWriter.getPartitionStartPosition(), indexWriter.writer.position()));
     }
 
     @Override
@@ -99,7 +98,7 @@ public class BigTableWriter extends SortedTableWriter<BigFormatPartitionWriter, 
         // serialized size to the index-writer position
         long indexFilePosition = ByteBufferUtil.serializedSizeWithShortLength(key.getKey()) + indexWriter.writer.position();
 
-        RowIndexEntry entry = RowIndexEntry.create(partitionWriter.getInitialPosition(),
+        RowIndexEntry entry = RowIndexEntry.create(partitionWriter.getPartitionStartPosition(),
                                                    indexFilePosition,
                                                    partitionLevelDeletion,
                                                    partitionWriter.getHeaderLength(),
@@ -114,7 +113,7 @@ public class BigTableWriter extends SortedTableWriter<BigFormatPartitionWriter, 
 
         if (shouldMigrateKeyCache)
         {
-            for (SSTableReader reader : ((ILifecycleTransaction) lifecycleNewTracker).originals())
+            for (SSTableReader reader : txn.originals())
             {
                 if (reader instanceof KeyCacheSupport<?> && ((KeyCacheSupport<?>) reader).getCachedPosition(key, false) != null)
                 {
@@ -231,16 +230,30 @@ public class BigTableWriter extends SortedTableWriter<BigFormatPartitionWriter, 
         return openInternal(null, openReason);
     }
 
+    @Override
+    public void setFirst(DecoratedKey key)
+    {
+        super.setFirst(key);
+        indexWriter.first = key;
+    }
+
+    @Override
+    public void setLast(DecoratedKey key)
+    {
+        super.setLast(key);
+        indexWriter.last = key;
+    }
+
     /**
      * Encapsulates writing the index and filter for an SSTable. The state of this object is not valid until it has been closed.
      */
-    protected static class IndexWriter extends SortedTableWriter.AbstractIndexWriter
+    public static class IndexWriter extends SortedTableWriter.AbstractIndexWriter
     {
         private final RowIndexEntry.IndexSerializer rowIndexEntrySerializer;
 
-        final SequentialWriter writer;
+        public final SequentialWriter writer;
         final FileHandle.Builder builder;
-        final IndexSummaryBuilder summary;
+        public final IndexSummaryBuilder summary;
         private DataPosition mark;
         private DecoratedKey first;
         private DecoratedKey last;
@@ -282,7 +295,8 @@ public class BigTableWriter extends SortedTableWriter<BigFormatPartitionWriter, 
             }
             long indexEnd = writer.position();
 
-            logger.trace("wrote index entry: {} at {}", indexEntry, indexStart);
+            if (logger.isTraceEnabled())
+                logger.trace("wrote index entry: {} at {}", indexEntry, indexStart);
 
             summary.maybeAddEntry(key, indexStart, indexEnd, dataEnd);
         }
@@ -387,11 +401,12 @@ public class BigTableWriter extends SortedTableWriter<BigFormatPartitionWriter, 
             checkState(!dataWriterOpened, "Data writer has been already opened.");
 
             SequentialWriter dataWriter = DataComponent.buildWriter(descriptor,
-                                                                    getTableMetadataRef().getLocal(),
+                                                                    getCompressionParams(),
                                                                     getIOOptions().writerOptions,
                                                                     getMetadataCollector(),
                                                                     ensuringInBuildInternalContext(operationType),
-                                                                    getIOOptions().flushCompression);
+                                                                    getIOOptions().flushCompression,
+                                                                    getCompressionDictionaryManager());
             this.dataWriterOpened = true;
             return dataWriter;
         }
@@ -431,14 +446,14 @@ public class BigTableWriter extends SortedTableWriter<BigFormatPartitionWriter, 
         }
 
         @Override
-        protected BigTableWriter buildInternal(LifecycleNewTracker lifecycleNewTracker, Owner owner)
+        protected BigTableWriter buildInternal(ILifecycleTransaction txn, Owner owner)
         {
             try
             {
-                this.operationType = lifecycleNewTracker.opType();
+                this.operationType = txn.opType();
                 this.mmappedRegionsCache = new MmappedRegionsCache();
                 this.rowIndexEntrySerializer = new RowIndexEntry.Serializer(descriptor.version, getSerializationHeader(), owner != null ? owner.getMetrics() : null);
-                return new BigTableWriter(this, lifecycleNewTracker, owner);
+                return new BigTableWriter(this, txn, owner);
             }
             catch (RuntimeException | Error ex)
             {

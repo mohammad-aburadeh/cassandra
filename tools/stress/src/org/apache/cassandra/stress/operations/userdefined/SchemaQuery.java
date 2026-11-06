@@ -28,8 +28,13 @@ import java.util.stream.Collectors;
 import com.datastax.driver.core.BoundStatement;
 import com.datastax.driver.core.PreparedStatement;
 import com.datastax.driver.core.ResultSet;
+
 import org.apache.cassandra.db.ConsistencyLevel;
-import org.apache.cassandra.stress.generate.*;
+import org.apache.cassandra.stress.generate.DistributionFixed;
+import org.apache.cassandra.stress.generate.PartitionGenerator;
+import org.apache.cassandra.stress.generate.PartitionIterator;
+import org.apache.cassandra.stress.generate.Row;
+import org.apache.cassandra.stress.generate.SeedManager;
 import org.apache.cassandra.stress.report.Timer;
 import org.apache.cassandra.stress.settings.StressSettings;
 import org.apache.cassandra.stress.util.JavaDriverClient;
@@ -94,7 +99,7 @@ public class SchemaQuery extends SchemaStatement
                     int argIndex = argumentIndex[i];
                     bindBuffer[i] = randomBuffer[argIndex < 0 ? 0 : random.nextInt(c)][i];
                 }
-                return statement.bind(bindBuffer);
+                return binder.bind(bindBuffer);
             case SAMEROW:
                 return bindRow(partitions.get(0).next());
             default:

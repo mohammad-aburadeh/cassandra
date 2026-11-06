@@ -4,6 +4,29 @@ Building and Testing with the helper sripts
 Information on building and testing beyond the use of ant.
 All scripts also print help if the first argument is `-h`.
 
+`build-jars.sh`, `check-code.sh` and `run-tests.sh` accept `-s` (`--summary`).
+That prints a summary of the failures in place of the full ant output, and keeps
+the full output in a log file under the build directory.  The scripts name that
+file when a run fails.
+
+Building JARs
+-------------
+
+Build in docker:
+
+    .build/docker/build-jars.sh
+
+
+Build without docker:
+
+    .build/build-jars.sh
+
+
+Remove the artifacts of a previous build first:
+
+    .build/build-jars.sh --clean
+
+
 Code Checks and Lints
 ---------------------
 
@@ -71,54 +94,65 @@ Running Tests
 
 Running unit tests with docker:
 
-    .build/docker/run-tests.sh test
+    .build/docker/run-tests.sh -a test
 
 
 Running unittests without docker:
 
-    .build/run-tests.sh test
+    .build/run-tests.sh -a test
 
 
 Running only a split of unittests, with docker:
 
-    .build/docker/run-tests.sh test 1/64
+    .build/docker/run-tests.sh -a test -c 1/64
 
 
 Running unittests with a specific jdk with docker:
 
-    .build/docker/run-tests.sh test 1/64 11
+    .build/docker/run-tests.sh -a test -c 1/64 -j 11
 
 
 Running only unit tests matching a regexp, with docker:
 
-    .build/docker/run-tests.sh test VerifyTest 11
-    .build/docker/run-tests.sh test "Compaction*Test$" 11
+    .build/docker/run-tests.sh -a test -t VerifyTest -j 11
+    .build/docker/run-tests.sh -a test -t "Compaction*Test$" -j 11
 
 
 Running other types of tests with docker:
 
-    .build/docker/run-tests.sh test
-    .build/docker/run-tests.sh stress-test
-    .build/docker/run-tests.sh fqltool-test
-    .build/docker/run-tests.sh microbench
-    .build/docker/run-tests.sh test-cdc
-    .build/docker/run-tests.sh test-compression
-    .build/docker/run-tests.sh test-oa
-    .build/docker/run-tests.sh test-system-keyspace-directory
-    .build/docker/run-tests.sh test-latest
-    .build/docker/run-tests.sh test-burn
-    .build/docker/run-tests.sh long-test
-    .build/docker/run-tests.sh cqlsh-test
-    .build/docker/run-tests.sh jvm-dtest
-    .build/docker/run-tests.sh jvm-dtest-upgrade
-    .build/docker/run-tests.sh dtest
-    .build/docker/run-tests.sh dtest-novnode
-    .build/docker/run-tests.sh dtest-latest
-    .build/docker/run-tests.sh dtest-large
-    .build/docker/run-tests.sh dtest-large-novnode
-    .build/docker/run-tests.sh dtest-upgrade
-    .build/docker/run-tests.sh dtest-upgrade-large
+    .build/docker/run-tests.sh -a test
+    .build/docker/run-tests.sh -a stress-test
+    .build/docker/run-tests.sh -a fqltool-test
+    .build/docker/run-tests.sh -a sstableloader-test
+    .build/docker/run-tests.sh -a microbench
+    .build/docker/run-tests.sh -a test-cdc
+    .build/docker/run-tests.sh -a test-compression
+    .build/docker/run-tests.sh -a test-oa
+    .build/docker/run-tests.sh -a test-system-keyspace-directory
+    .build/docker/run-tests.sh -a test-tries
+    .build/docker/run-tests.sh -a test-burn
+    .build/docker/run-tests.sh -a long-test
+    .build/docker/run-tests.sh -a cqlsh-test
+    .build/docker/run-tests.sh -a jvm-dtest
+    .build/docker/run-tests.sh -a jvm-dtest-upgrade
+    .build/docker/run-tests.sh -a dtest
+    .build/docker/run-tests.sh -a dtest-novnode
+    .build/docker/run-tests.sh -a dtest-offheap
+    .build/docker/run-tests.sh -a dtest-large
+    .build/docker/run-tests.sh -a dtest-large-novnode
+    .build/docker/run-tests.sh -a dtest-upgrade
+    .build/docker/run-tests.sh -a dtest-upgrade-large
 
+Repeating tests
+
+Just add the '-repeat' suffix to the test type and pass in the repeat arguments
+
+    .build/run-tests.sh -a jvm-dtest-repeat -t BooleanTest -e REPEATED_TESTS_COUNT=2
+    .build/docker/run-tests.sh -a jvm-dtest-repeat -t BooleanTest -e REPEATED_TESTS_COUNT=2 -j 11
+
+Fail fast with repeating tests is done with REPEATED_TESTS_STOP_ON_FAILURE
+
+    .build/run-tests.sh -a jvm-dtest-repeat -t BooleanTest -e REPEATED_TESTS_COUNT=2 -e REPEATED_TESTS_STOP_ON_FAILURE=false
 
 Running python dtests without docker:
 
@@ -133,6 +167,23 @@ Other test types without docker:
 Other python dtest types without docker:
 
     .build/run-python-dtests.sh dtest-upgrade-large
+
+Debugging test scripts:
+
+    DEBUG=true .build/docker/run-tests.sh -a test
+
+
+Testing the helper scripts
+--------------------------
+
+The tests of the helper scripts need no JDK build.  A stub `ant` and a stub `docker`
+replay canned output, so each suite runs in seconds.
+
+Run them:
+
+    python3 -m unittest discover -s .build/sh/test    # the log summarizers
+    .build/sh/test/stub-ant-cases.sh                  # .build/*.sh
+    .build/sh/test/stub-docker-cases.sh               # .build/docker/*.sh
 
 
 Running Sonar analysis (experimental)

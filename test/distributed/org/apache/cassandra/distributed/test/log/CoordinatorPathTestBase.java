@@ -64,28 +64,38 @@ import org.apache.cassandra.distributed.shared.NetworkTopology;
 import org.apache.cassandra.distributed.test.log.PlacementSimulator.Transformations;
 import org.apache.cassandra.gms.GossipDigestAck;
 import org.apache.cassandra.gms.GossipDigestSyn;
-import org.apache.cassandra.harry.sut.TokenPlacementModel;
-import org.apache.cassandra.harry.sut.TokenPlacementModel.Node;
-import org.apache.cassandra.harry.sut.TokenPlacementModel.NodeFactory;
+import org.apache.cassandra.harry.dsl.TestRunner;
+import org.apache.cassandra.harry.model.TokenPlacementModel;
+import org.apache.cassandra.harry.model.TokenPlacementModel.Node;
+import org.apache.cassandra.harry.model.TokenPlacementModel.NodeFactory;
 import org.apache.cassandra.harry.util.ByteUtils;
-import org.apache.cassandra.harry.util.TestRunner;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.SimpleSeedProvider;
-import org.apache.cassandra.tcm.*;
-import org.apache.cassandra.tcm.log.Entry;
-import org.apache.cassandra.tcm.log.LocalLog;
-import org.apache.cassandra.tcm.log.LogState;
-import org.apache.cassandra.tcm.log.LogStorage;
-import org.apache.cassandra.tcm.transformations.cms.Initialize;
-import org.apache.cassandra.tcm.transformations.Register;
 import org.apache.cassandra.net.IVerbHandler;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.NoPayload;
 import org.apache.cassandra.net.Verb;
+import org.apache.cassandra.tcm.AtomicLongBackedProcessor;
+import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.tcm.ClusterMetadataService;
+import org.apache.cassandra.tcm.Commit;
+import org.apache.cassandra.tcm.Epoch;
+import org.apache.cassandra.tcm.FetchCMSLog;
+import org.apache.cassandra.tcm.MetadataSnapshots;
+import org.apache.cassandra.tcm.Processor;
+import org.apache.cassandra.tcm.Retry;
+import org.apache.cassandra.tcm.Transformation;
+import org.apache.cassandra.tcm.discovery.Discovery;
+import org.apache.cassandra.tcm.log.Entry;
+import org.apache.cassandra.tcm.log.LocalLog;
+import org.apache.cassandra.tcm.log.LogState;
+import org.apache.cassandra.tcm.log.LogStorage;
 import org.apache.cassandra.tcm.membership.Location;
 import org.apache.cassandra.tcm.membership.NodeAddresses;
 import org.apache.cassandra.tcm.membership.NodeVersion;
 import org.apache.cassandra.tcm.ownership.UniformRangePlacement;
+import org.apache.cassandra.tcm.transformations.Register;
+import org.apache.cassandra.tcm.transformations.cms.Initialize;
 import org.apache.cassandra.utils.AssertUtil;
 import org.apache.cassandra.utils.Closeable;
 import org.apache.cassandra.utils.FBUtilities;
@@ -127,7 +137,9 @@ public abstract class CoordinatorPathTestBase extends FuzzTestBase
 
         try (Cluster cluster = builder().withNodes(1)
                                         .withConfig(cfg -> cfg.set("seed_provider", new ParameterizedClass(SimpleSeedProvider.class.getName(),
-                                                                                                           Collections.singletonMap("seeds", fakeCmsNode.id() + ":7012"))))
+                                                                                                           Collections.singletonMap("seeds", fakeCmsNode.id() + ":7012")))
+                                                              // Accord depends on Processor.reconstruct, but those verbs are not simulated, causing the tests to fail
+                                                              .set("accord.enabled", false))
                                         .withTokenSupplier(factory)
                                         .withNodeIdTopology(NetworkTopology.singleDcNetworkTopology(10, "dc0", "rack0"))
                                         .createWithoutStarting();
@@ -664,7 +676,7 @@ public abstract class CoordinatorPathTestBase extends FuzzTestBase
                                                                         true);
             ClusterMetadataService.setInstance(service);
             log.readyUnchecked();
-            log.bootstrap(cms.addr());
+            log.unsafeBootstrapForTesting(cms.addr());
             service.commit(new Initialize(log.metadata()));
             service.commit(new Register(new NodeAddresses(cms.addr()), new Location(cms.dc(), cms.rack()), NodeVersion.CURRENT));
 
@@ -732,7 +744,8 @@ public abstract class CoordinatorPathTestBase extends FuzzTestBase
                                        log,
                                        new Processor()
                                        {
-                                           public Commit.Result commit(Entry.Id entryId, Transformation event, Epoch lastKnown, Retry.Deadline retryPolicy)
+                                           @Override
+                                           public Commit.Result commit(Entry.Id entryId, Transformation event, Epoch lastKnown, Retry retryPolicy)
                                            {
                                                if (lastKnown == null)
                                                    lastKnown = log.waitForHighestConsecutive().epoch;
@@ -745,7 +758,8 @@ public abstract class CoordinatorPathTestBase extends FuzzTestBase
                                                return result;
                                            }
 
-                                           public ClusterMetadata fetchLogAndWait(Epoch waitFor, Retry.Deadline retryPolicy)
+                                           @Override
+                                           public ClusterMetadata fetchLogAndWait(Epoch waitFor, Retry retryPolicy)
                                            {
                                                Epoch since = log.waitForHighestConsecutive().epoch;
                                                LogState logState = driver.requestResponse(new FetchCMSLog(since, true));
@@ -827,7 +841,7 @@ public abstract class CoordinatorPathTestBase extends FuzzTestBase
             return nodes.values().stream().filter(predicate);
         }
 
-        public void waitForQuiescense()
+        public void waitForQuiescence()
         {
             Epoch waitFor = ClusterMetadataService.instance().log().waitForHighestConsecutive().epoch;
             realCluster.get(1).acceptsOnInstance((Long epoch) -> {
@@ -1001,9 +1015,9 @@ public abstract class CoordinatorPathTestBase extends FuzzTestBase
             SinglePartitionReadCommand sprc = (SinglePartitionReadCommand) command;
 
             Murmur3Partitioner.LongToken requestToken = (Murmur3Partitioner.LongToken) sprc.partitionKey().getToken();
-            assert node.cluster.state.get().isReadReplicaFor(requestToken.token, node.matcher) :
+            assert node.cluster.state.get().isReadReplicaFor(requestToken.getLongValue(), node.matcher) :
             String.format("Node %s is not a read replica for %s. Replicas: %s",
-                          node, requestToken.token, node.cluster.state.get().readReplicasFor(requestToken.token));
+                          node, requestToken.getLongValue(), node.cluster.state.get().readReplicasFor(requestToken.getLongValue()));
         }
 
         @Override
@@ -1044,7 +1058,7 @@ public abstract class CoordinatorPathTestBase extends FuzzTestBase
 
             Murmur3Partitioner.LongToken leftToken = (Murmur3Partitioner.LongToken) prrc.dataRange().keyRange().left.getToken();
             Murmur3Partitioner.LongToken rightToken = (Murmur3Partitioner.LongToken) prrc.dataRange().keyRange().right.getToken();
-            assert node.cluster.state.get().isReadReplicaFor(leftToken.token, rightToken.token, node.matcher);
+            assert node.cluster.state.get().isReadReplicaFor(leftToken.getLongValue(), rightToken.getLongValue(), node.matcher);
         }
 
         @Override
@@ -1081,8 +1095,8 @@ public abstract class CoordinatorPathTestBase extends FuzzTestBase
         {
             Mutation command = request.payload;
             Murmur3Partitioner.LongToken requestToken = (Murmur3Partitioner.LongToken) command.key().getToken();
-            assert node.cluster.state.get().isWriteTargetFor(requestToken.token, node.matcher) : String.format("Node %s is not a write target for %s. Write placements: %s",
-                                                                                                               node.node.idx(), requestToken, node.cluster.state.get().writePlacementsFor(requestToken.token));
+            assert node.cluster.state.get().isWriteTargetFor(requestToken.getLongValue(), node.matcher) : String.format("Node %s is not a write target for %s. Write placements: %s",
+                                                                                                               node.node.idx(), requestToken, node.cluster.state.get().writePlacementsFor(requestToken.getLongValue()));
         }
 
         public Message<NoPayload> respondTo(Message<Mutation> request)
@@ -1141,7 +1155,7 @@ public abstract class CoordinatorPathTestBase extends FuzzTestBase
 
     public static long token(Object... pk)
     {
-        return ((Murmur3Partitioner.LongToken) DatabaseDescriptor.getPartitioner().decorateKey(toBytes(pk)).getToken()).token;
+        return ((Murmur3Partitioner.LongToken) DatabaseDescriptor.getPartitioner().decorateKey(toBytes(pk)).getToken()).getLongValue();
     }
 
     public static ByteBuffer toBytes(Object... pk)

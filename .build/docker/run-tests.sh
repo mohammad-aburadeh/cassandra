@@ -15,59 +15,153 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+#
 # A wrapper script to run-tests.sh (or dtest-python.sh) in docker.
-#  Can split (or grep) the test list into multiple docker runs, collecting results.
+#
 
 [ $DEBUG ] && set -x
 
-# help
-if [ "$#" -lt 1 ] || [ "$#" -gt 3 ] || [ "$1" == "-h" ]; then
-    echo ""
-    echo "Usage: run-tests.sh test_type [split_chunk|test_regexp] [java_version]"
-    echo ""
-    echo "        default split_chunk is 1/1"
-    echo "        default java_version is what 'java.default' specifies in build.xml"
-    exit 1
-fi
-
-error() {
-    echo >&2 $2;
-    set -x
-    exit $1
-}
-
 # variables, with defaults
-[ "x${cassandra_dir}" != "x" ] || cassandra_dir="$(readlink -f $(dirname "$0")/../..)"
+[ "x${cassandra_dir}" != "x" ] || cassandra_dir="$(readlink -f $(dirname -- "$0")/../..)"
 [ "x${cassandra_dtest_dir}" != "x" ] || cassandra_dtest_dir="${cassandra_dir}/../cassandra-dtest"
 [ "x${build_dir}" != "x" ] || build_dir="${cassandra_dir}/build"
+# parameterise the maven repository host directory, as it cannot be shared across containers.
+# m2_dir fails under /tmp on macos
 [ "x${m2_dir}" != "x" ] || m2_dir="${HOME}/.m2/repository"
+[ "x${docker_timeout_hours}" != "x" ] || docker_timeout_hours="1"
 [ -d "${build_dir}" ] || { mkdir -p "${build_dir}" ; }
 [ -d "${m2_dir}" ] || { mkdir -p "${m2_dir}" ; }
+
+# source TARGET_TYPES from the non-docker scripts
+_target_test_types="$(grep '^TARGET_TYPES=' "${cassandra_dir}/.build/run-tests.sh" | cut -d'"' -f2)"
+_target_dtest_types="$(cd ${cassandra_dir}; bash <(sed -n "/^TARGET_TYPES=/,/^done$/p" .build/run-python-dtests.sh; echo 'echo ${TARGET_TYPES}'))"
+TARGET_TYPES="${_target_test_types} ${_target_dtest_types}"
+
+java_version_default=`grep 'property\s*name="java.default"' ${cassandra_dir}/build.xml 2>/dev/null |sed -ne 's/.*value="\([^"]*\)".*/\1/p'`
+java_version_supported=`grep 'property\s*name="java.supported"' ${cassandra_dir}/build.xml 2>/dev/null |sed -ne 's/.*value="\([^"]*\)".*/\1/p'`
+regx_java_version="(${java_version_supported//,/|})"
+
+print_help() {
+  echo ""
+  echo "Usage: $0 [-a|-t|-c|-j|-s|-h] [extra arguments]"
+  echo "   -a, --target <type>   Test target type: ${TARGET_TYPES}"
+  echo "   -t, --test <regexp>   Test name regexp to run."
+  echo "   -c, --chunk <X/Y>     Chunk to run in the form X/Y: Run chunk X from a total of Y chunks."
+  echo "   -j, --java <version>  Java version. Default java_version is what 'java.default' specifies in build.xml."
+  echo "   -s, --summary         Print a summary of failed tests instead of the full ant output."
+  echo "   [extra arguments] are passed to the downstream script, for example -i and -b for"
+  echo "                     .build/run-tests.sh. Both downstream scripts reject an option"
+  echo "                     they do not recognise."
+}
+
+error() {
+  echo >&2 $2;
+  set -x
+  exit $1
+}
+
+# legacy argument handling, for the form <target> [<test regexp|chunk>] [<java version>]
+if [[ " ${TARGET_TYPES} " =~ " ${1} " ]]; then
+  test_type="-a ${1}"
+  java_version_arg=""
+  if [[ -z ${2} ]]; then
+    test_list=""
+  elif [[ -n ${2} && "${2}" =~ ^[0-9]+/[0-9]+$ ]]; then
+    test_list="-c ${2}";
+  elif [[ -z ${3} && "${2}" =~ ^${regx_java_version}$ ]]; then
+    # <target> <java version>, as the sibling docker scripts take it. not a test name regexp
+    test_list=""; java_version_arg="-j ${2}"
+  else
+    test_list="-t ${2}";
+  fi
+  if [[ -n ${3} ]]; then java_version_arg="-j ${3}"; fi
+  echo "Using deprecated legacy arguments.  Please update to new parameter format: ${test_type} ${test_list} ${java_version_arg}"
+  $0 ${test_type} ${test_list} ${java_version_arg}
+  exit $?
+fi
+
+# getopts accepts single characters only, so parse by hand to offer long flags too.
+# an argument this script does not know goes to the downstream script, which rejects
+# any option that it does not know either. see print_help
+_require_arg() {
+  [ -n "${2}" ] || error 1 "Option ${1} requires an argument"
+}
+
+env_vars=""
+extra_args=""
+summary_arg=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -a|--target)
+        _require_arg "$1" "${2:-}"
+        test_target="$2"
+        [[ " ${TARGET_TYPES} " =~ " ${test_target/-repeat/} " ]] || error 1 "Invalid test target type '${test_target}'. Valid types: ${TARGET_TYPES}"
+        shift 2
+        ;;
+    -t|--test)
+        _require_arg "$1" "${2:-}"
+        test_name_regexp="$2"; shift 2
+        ;;
+    -c|--chunk)
+        _require_arg "$1" "${2:-}"
+        chunk="$2"; shift 2
+        ;;
+    -j|--java)
+        _require_arg "$1" "${2:-}"
+        java_version="$2"; shift 2
+        ;;
+    -e|--env)
+        _require_arg "$1" "${2:-}"
+        env_vars="${env_vars} -e $2"; shift 2
+        ;;
+    -s|--summary)
+        summary_arg="-s"; shift
+        ;;
+    -h|--help)
+        print_help; exit 0
+        ;;
+    *)  extra_args="${extra_args} $1"; shift
+        ;;
+  esac
+done
+
+# the dtest targets run .build/run-python-dtests.sh, which has no summary mode.
+# reject the flag here, before any docker work, instead of dropping it silently.
+# test_target can be unset, which would make the match read as an empty pattern
+if [ -n "${summary_arg}" ] && [ -n "${test_target:-}" ] \
+    && [[ " ${_target_dtest_types} " =~ " ${test_target/-repeat/} " ]] ; then
+  error 1 "--summary is not supported for '${test_target}', as run-python-dtests.sh has no summary mode"
+fi
 
 # pre-conditions
 command -v docker >/dev/null 2>&1 || { error 1 "docker needs to be installed"; }
 command -v bc >/dev/null 2>&1 || { error 1 "bc needs to be installed"; }
-command -v timeout >/dev/null 2>&1 || { error 1 "timeout needs to be installed"; }
 (docker info >/dev/null 2>&1) || { error 1 "docker needs to running"; }
 [ -f "${cassandra_dir}/build.xml" ] || { error 1 "${cassandra_dir}/build.xml must exist"; }
 [ -f "${cassandra_dir}/.build/run-tests.sh" ] || { error 1 "${cassandra_dir}/.build/run-tests.sh must exist"; }
 
 # arguments
-target=$1
+target=${test_target}
 split_chunk="1/1"
-[ "$#" -gt 1 ] && split_chunk=$2
-java_version=$3
+split_chunk=${chunk-'1/1'}
+test_name_regexp=${test_name_regexp}
+java_version=${java_version}
 
 test_script="run-tests.sh"
-java_version_default=`grep 'property\s*name="java.default"' ${cassandra_dir}/build.xml |sed -ne 's/.*value="\([^"]*\)".*/\1/p'`
-java_version_supported=`grep 'property\s*name="java.supported"' ${cassandra_dir}/build.xml |sed -ne 's/.*value="\([^"]*\)".*/\1/p'`
+
+# the docker scripts legacy argument handling take the java version positionally, this one takes -j
+# catch any unintended extra arguments that came through by mistake
+for extra_arg in ${extra_args} ; do
+    if [[ "${extra_arg}" =~ ^${regx_java_version}$ ]]; then
+        error 1 "Unrecognised argument '${extra_arg}'. Use '-j ${extra_arg}' to set the java version"
+    fi
+done
 
 if [ "x${java_version}" == "x" ] ; then
     echo "Defaulting to java ${java_version_default}"
     java_version="${java_version_default}"
 fi
 
-regx_java_version="(${java_version_supported//,/|})"
 if [[ ! "${java_version}" =~ $regx_java_version ]]; then
     error 1 "Error: Java version is not in ${java_version_supported}, it is set to ${java_version}"
 fi
@@ -84,7 +178,7 @@ docker --version
 pushd ${cassandra_dir}/.build >/dev/null
 
 # build test image
-dockerfile="ubuntu2004_test.docker"
+dockerfile="ubuntu-test.docker"
 image_tag="$(md5sum docker/${dockerfile} | cut -d' ' -f1)"
 image_name="apache/cassandra-${dockerfile/.docker/}:${image_tag}"
 docker_mounts="-v ${cassandra_dir}:/home/cassandra/cassandra -v "${build_dir}":/home/cassandra/cassandra/build -v ${m2_dir}:/home/cassandra/.m2/repository"
@@ -97,7 +191,7 @@ if ! ( [[ "$(docker images -q ${image_name} 2>/dev/null)" != "" ]] ) ; then
   if ! ( docker pull -q ${image_name} >/dev/null 2>/dev/null ) ; then
     # Create build images containing the build tool-chain, Java and an Apache Cassandra git working directory, with retry
     echo "Building docker image..."
-    until docker build -t ${image_name} -f docker/${dockerfile} .  ; do
+    until docker build -t ${image_name} -f docker/${dockerfile} --load .  ; do
       echo "docker build failed… trying again in 10s… "
       sleep 10
     done
@@ -135,32 +229,32 @@ esac
 
 # figure out resource limits, scripts, and mounts for the test type
 docker_flags="-m 5g --memory-swap 5g"
-case ${target} in
+case ${test_target/-repeat/} in
     "build_dtest_jars")
     ;;
-    "stress-test" | "fqltool-test" )
+    "stress-test" | "fqltool-test" | "sstableloader-test" )
         [[ ${mem} -gt $((1 * 1024 * 1024 * 1024 * ${jenkins_executors})) ]] || { error 1 "${target} require minimum docker memory 1g (per jenkins executor (${jenkins_executors})), found ${mem}"; }
     ;;
     # test-burn doesn't have enough tests in it to split beyond 8, and burn and long we want a bit more resources anyway
-    "microbench" | "test-burn" | "long-test" | "cqlsh-test" )
+    "test-burn" | "long-test" | "cqlsh-test" )
         [[ ${mem} -gt $((5 * 1024 * 1024 * 1024 * ${jenkins_executors})) ]] || { error 1 "${target} require minimum docker memory 6g (per jenkins executor (${jenkins_executors})), found ${mem}"; }
     ;;
-    "simulator-dtest")
+    "microbench" | "microbench-test" | "simulator-dtest")
         [[ ${mem} -gt $((15 * 1024 * 1024 * 1024 * ${jenkins_executors})) ]] || { error 1 "${target} require minimum docker memory 16g (per jenkins executor (${jenkins_executors})), found ${mem}"; }
         docker_flags="-m 15g --memory-swap 15g"
     ;;
-    "dtest" | "dtest-novnode" | "dtest-latest" | "dtest-large" | "dtest-large-novnode" | "dtest-large-latest" | "dtest-upgrade" | "dtest-upgrade-novnode"| "dtest-upgrade-large" | "dtest-upgrade-novnode-large")
+    "dtest" | "dtest-novnode" | "dtest-latest" | "dtest-large" | "dtest-large-novnode" | "dtest-large-latest" | "dtest-upgrade" | "dtest-upgrade-novnode"| "dtest-upgrade-large" | "dtest-upgrade-large-novnode" | "dtest-large-novnode-latest")
         [ -f "${cassandra_dtest_dir}/dtest.py" ] || { error 1 "${cassandra_dtest_dir}/dtest.py not found. please specify 'cassandra_dtest_dir' to point to the local cassandra-dtest source"; }
         test_script="run-python-dtests.sh"
         docker_mounts="${docker_mounts} -v ${cassandra_dtest_dir}:/home/cassandra/cassandra-dtest"
         [[ ${mem} -gt $((15 * 1024 * 1024 * 1024 * ${jenkins_executors})) ]] || { error 1 "${target} require minimum docker memory 16g (per jenkins executor (${jenkins_executors})), found ${mem}"; }
         docker_flags="-m 15g --memory-swap 15g"
     ;;
-    "test"| "test-cdc" | "test-compression" | "test-oa" | "test-system-keyspace-directory" | "test-latest" | "jvm-dtest" | "jvm-dtest-upgrade" | "jvm-dtest-novnode" | "jvm-dtest-upgrade-novnode")
+    "test" | "test-cdc" | "test-compression" | "test-oa" | "test-system-keyspace-directory" | "test-latest" | "jvm-dtest" | "jvm-dtest-upgrade" | "jvm-dtest-novnode" | "jvm-dtest-upgrade-novnode")
         [[ ${mem} -gt $((5 * 1024 * 1024 * 1024 * ${jenkins_executors})) ]] || { error 1 "${target} require minimum docker memory 6g (per jenkins executor (${jenkins_executors})), found ${mem}"; }
     ;;
     *)
-    error 1 "unrecognized test type \"${target}\""
+        error 1 "docker resource limits unconfigured for test type \"${target}\""
     ;;
 esac
 
@@ -187,10 +281,15 @@ chmod -R ag+rwx "${build_dir}"
 
 # define testtag.extra so tests can be aggregated together. (jdk is already appended in build.xml)
 case "${target}" in
-    "cqlsh-test" | "dtest" | "dtest-novnode" | "dtest-latest" | "dtest-large" | "dtest-large-novnode" | "dtest-upgrade" | "dtest-upgrade-large" | "dtest-upgrade-novnode" | "dtest-upgrade-novnode-large" )
+    "cqlsh-test" | "dtest" | "dtest-novnode" | "dtest-latest" | "dtest-large" | "dtest-large-novnode" | "dtest-upgrade" | "dtest-upgrade-large" | "dtest-upgrade-novnode" | "dtest-upgrade-large-novnode" )
         ANT_OPTS="-Dtesttag.extra=_$(arch)_python${python_version/./-}"
         # intentionally not TMP_DIR
+        # avoid Xmx/Xms/Xmn in the name, older cassandra-env.sh treats them in the gc log path as heap flags
         DTEST_TMPDIR_LOCAL="$(mktemp -d ${build_dir}/run-python-dtest.XXXXXX)"
+        while [[ "${DTEST_TMPDIR_LOCAL##*/}" == *Xm[xsn]* ]] ; do
+            rmdir "${DTEST_TMPDIR_LOCAL}"
+            DTEST_TMPDIR_LOCAL="$(mktemp -d ${build_dir}/run-python-dtest.XXXXXX)"
+        done
     ;;
     "jvm-dtest-novnode" | "jvm-dtest-upgrade-novnode" )
         ANT_OPTS="-Dtesttag.extra=_$(arch)_novnode"
@@ -236,16 +335,19 @@ logfile="${build_dir}/test/logs/docker_attach_${container_name}.log"
 # Docker commands:
 #  set java to java_version
 #  execute the run_script
+[ -n "${test_name_regexp}" ] && test_name_regexp_arg="-t ${test_name_regexp}" || split_chunk_arg="-c ${split_chunk}"
+
 docker_command="source \${CASSANDRA_DIR}/.build/docker/_set_java.sh ${java_version} ; \
-            \${CASSANDRA_DIR}/.build/docker/_docker_init_tests.sh ${target} ${split_chunk} ; exit \$?"
+            \${CASSANDRA_DIR}/.build/docker/_docker_init_tests.sh -a ${target} ${split_chunk_arg} ${test_name_regexp_arg} ${summary_arg} ${env_vars} ${extra_args} ; exit \$?"
 
 # start the container, timeout after 4 hours
-docker_id=$(docker run --name ${container_name} ${docker_flags} ${docker_envs} ${docker_mounts} ${docker_volume_opt} ${image_name} sleep 4h)
+docker_id=$(docker run --name ${container_name} ${docker_flags} ${docker_envs} ${docker_mounts} ${docker_volume_opt} ${image_name} sleep ${docker_timeout_hours}h)
 
-echo "Running container ${container_name} ${docker_id}"
+echo "Running container ${container_name} ${docker_id} using image ${image_name}"
 
 docker exec --user root ${container_name} bash -c "\${CASSANDRA_DIR}/.build/docker/_create_user.sh cassandra $(id -u) $(id -g)" | tee -a ${logfile}
 docker exec --user root ${container_name} update-alternatives --set python /usr/bin/python${python_version} | tee -a ${logfile}
+docker exec --user root ${container_name} update-alternatives --set python3 /usr/bin/python${python_version} | tee -a ${logfile}
 
 if [ -n "${DTEST_TMPDIR_LOCAL}" ] && [[ "${target}" =~ ^dtest-upgrade ]] ; then
     # prepopulate a tmp ccm repository directory, if running dtest-upgrade tests
@@ -259,8 +361,16 @@ docker exec --user cassandra ${container_name} bash -c "${docker_command}" | tee
 status=$?
 set +o pipefail
 
-if [ "$status" -ne 0 ] ; then
-    echo "${docker_id} failed (${status}), debug…"
+# the container's own memory cgroup counts OOM kills of anything inside it (e.g. a forked test JVM, which is otherwise
+# reported only as "exited abnormally"); read it now, the container is removed once stopped
+memory_events="${build_dir}/test/logs/memory_events_${container_name}.txt"
+docker exec ${container_name} sh -c "cat /sys/fs/cgroup/memory.events 2>/dev/null || cat /sys/fs/cgroup/memory/memory.oom_control" > "${memory_events}" 2>/dev/null || rm -f "${memory_events}"
+if grep -qE '^oom_kill [1-9]' "${memory_events}" 2>/dev/null ; then
+    echo "WARNING: OOM killer was active in ${container_name}: $(grep '^oom_kill ' "${memory_events}")" | tee -a ${logfile}
+fi
+
+if [ "$status" -ne 0 ] && [ -z $SKIP_DOCKER_DEBUG_ON_FAIL ] ; then
+    echo "${docker_id} failed (${status}), debug… (set SKIP_DOCKER_DEBUG_ON_FAIL to quiet)"
     docker inspect ${docker_id}
     echo "–––"
     docker logs ${docker_id}

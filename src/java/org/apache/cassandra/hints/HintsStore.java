@@ -18,6 +18,7 @@
 package org.apache.cassandra.hints;
 
 import java.io.IOException;
+import java.nio.channels.ClosedChannelException;
 import java.util.Deque;
 import java.util.HashSet;
 import java.util.Iterator;
@@ -30,11 +31,13 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedDeque;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.function.Predicate;
+
 import javax.annotation.Nullable;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Iterables;
+
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -174,6 +177,8 @@ final class HintsStore
 
     boolean isLive()
     {
+        if (hostId.equals(HintsService.RETRY_ON_DIFFERENT_SYSTEM_UUID))
+            return true;
         InetAddressAndPort address = address();
         return address != null && FailureDetector.instance.isAlive(address);
     }
@@ -191,6 +196,20 @@ final class HintsStore
     void offerLast(HintsDescriptor descriptor)
     {
         dispatchDequeue.offerLast(descriptor);
+    }
+
+    void deleteAllHintsUnsafe()
+    {
+        try
+        {
+            closeWriter();
+        }
+        catch (FSWriteError e)
+        {
+            if (!(e.getCause() instanceof ClosedChannelException))
+                throw e;
+        }
+        deleteAllHints();
     }
 
     void deleteAllHints()

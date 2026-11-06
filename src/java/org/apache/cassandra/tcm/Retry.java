@@ -18,205 +18,169 @@
 
 package org.apache.cassandra.tcm;
 
-import java.util.Random;
-import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 
 import com.codahale.metrics.Meter;
+
 import org.apache.cassandra.config.DatabaseDescriptor;
-import org.apache.cassandra.utils.Clock;
+import org.apache.cassandra.config.DurationSpec;
+import org.apache.cassandra.service.RetryStrategy;
+import org.apache.cassandra.service.TimeoutStrategy;
+import org.apache.cassandra.service.TimeoutStrategy.LatencySourceFactory;
+import org.apache.cassandra.service.WaitStrategy;
 
 import static com.google.common.util.concurrent.Uninterruptibles.sleepUninterruptibly;
-import static org.apache.cassandra.tcm.Retry.Jitter.MAX_JITTER_MS;
+import static org.apache.cassandra.utils.Clock.Global.nanoTime;
 
-public abstract class Retry
+// TODO (expected): unwrap this, use RetryStrategy directly
+public class Retry implements WaitStrategy
 {
-    protected static final int MAX_TRIES = DatabaseDescriptor.getCmsDefaultRetryMaxTries();
-    protected final int maxTries;
-    protected int tries;
+    private static final WaitStrategy DEFAULT_STRATEGY;
+    private static final WaitStrategy RETRY_INDEFINITELY;
+    static
+    {
+        DurationSpec.IntMillisecondsBound defaultBackoff = DatabaseDescriptor.getDefaultRetryBackoff();
+        DurationSpec.IntMillisecondsBound defaultMaxBackoff = DatabaseDescriptor.getDefaultMaxRetryBackoff();
+        String defaultSpec = DatabaseDescriptor.getCMSRetryDelay();
+        if (defaultSpec == null || (defaultBackoff != null || defaultMaxBackoff != null))
+        {
+            defaultSpec = (defaultBackoff == null ? "50ms" : defaultBackoff.toMilliseconds() + "ms")
+                          + "*attempts <=" + (defaultMaxBackoff == null ? "10s" : defaultMaxBackoff.toMilliseconds() + "ms")
+                          + ",retries=" + DatabaseDescriptor.getCmsDefaultRetryMaxTries();
+        }
+        DEFAULT_STRATEGY = RetryStrategy.parse(defaultSpec, LatencySourceFactory.none());
+
+        String spec = (defaultBackoff == null ? "100ms" : defaultBackoff.toMilliseconds() + "ms")
+                      + "*attempts <=" + (defaultMaxBackoff == null ? "10s" : defaultMaxBackoff.toMilliseconds() + "ms");
+        RETRY_INDEFINITELY = RetryStrategy.parse(spec, TimeoutStrategy.LatencySourceFactory.none());
+    }
+
+    public final long deadlineNanos;
     protected Meter retryMeter;
+    private final WaitStrategy delegate;
+    int attempts = 1;
 
-    public Retry(Meter retryMeter)
+    public Retry(long deadlineNanos, Meter retryMeter, WaitStrategy delegate)
     {
-        this(MAX_TRIES, retryMeter);
-    }
-
-    public Retry(int maxTries, Meter retryMeter)
-    {
-        this.maxTries = maxTries;
+        this.deadlineNanos = deadlineNanos;
         this.retryMeter = retryMeter;
+        this.delegate = delegate;
     }
 
-    public int currentTries()
+    /**
+     * To be used only when submitting a STARTUP transformation when a node is restarted with a new set of addresses or
+     * running a new release version.
+     */
+    static WaitStrategy unsafeRetryIndefinitely()
     {
-        return tries;
+        return RETRY_INDEFINITELY;
     }
 
-    public boolean reachedMax()
+    public Retry(long deadlineNanos, Meter retryMeter)
     {
-        return tries >= maxTries;
+        this(deadlineNanos, retryMeter, DEFAULT_STRATEGY);
     }
 
-    public void maybeSleep()
+    public int attempts()
     {
-        sleepUninterruptibly(computeSleepFor(), TimeUnit.MILLISECONDS);
+        return attempts;
     }
 
-    public long computeSleepFor()
+    public boolean hasExpired()
     {
-        tries++;
+        return nanoTime() >= deadlineNanos;
+    }
+
+    public boolean maybeSleep()
+    {
+        long wait = computeWait(attempts, TimeUnit.MILLISECONDS);
+        if (wait < 0)
+            return false;
+        sleepUninterruptibly(wait, TimeUnit.MILLISECONDS);
+        return true;
+    }
+
+    public long computeWait()
+    {
+        return computeWait(attempts, TimeUnit.MILLISECONDS);
+    }
+
+    @Override
+    public long computeWaitUntil(int attempts)
+    {
+        long wait = computeWaitInternal(attempts, TimeUnit.NANOSECONDS);
+        if (wait < 0)
+            return -1;
+        long now = nanoTime();
+        if (now >= deadlineNanos)
+            return -1;
+        return Math.min(deadlineNanos, wait + now);
+    }
+
+    @Override
+    public long computeWait(int attempts, TimeUnit units)
+    {
+        long wait = computeWaitInternal(attempts, TimeUnit.NANOSECONDS);
+        if (wait < 0)
+            return -1;
+
+        if (deadlineNanos == Long.MAX_VALUE)
+            return units.convert(wait, TimeUnit.NANOSECONDS);
+
+        long now = nanoTime();
+        wait = Math.min(deadlineNanos - now, wait);
+        if (wait <= 0)
+            return -1;
+        return units.convert(wait, TimeUnit.NANOSECONDS);
+    }
+
+    private long computeWaitInternal(int attempts, TimeUnit units)
+    {
         retryMeter.mark();
-        return sleepFor();
+        attempts = Math.max(attempts, ++this.attempts);
+        return delegate.computeWait(attempts, units);
     }
 
-    protected abstract long sleepFor();
-
-    public static class Jitter extends Retry
+    // imposes attempt limit
+    public static Retry withNoTimeLimit(Meter retryMeter)
     {
-        public static final int MAX_JITTER_MS = Math.toIntExact(DatabaseDescriptor.getDefaultRetryBackoff().to(TimeUnit.MILLISECONDS));
-        private final Random random;
-        private final int maxJitterMs;
-
-        public Jitter(Meter retryMeter)
-        {
-            this(MAX_TRIES, MAX_JITTER_MS, new Random(), retryMeter);
-        }
-
-        private Jitter(int maxTries, int maxJitterMs, Random random, Meter retryMeter)
-        {
-            super(maxTries, retryMeter);
-            this.random = random;
-            this.maxJitterMs = maxJitterMs;
-        }
-
-        public long sleepFor()
-        {
-            int actualBackoff = ThreadLocalRandom.current().nextInt(maxJitterMs / 2, maxJitterMs);
-            return random.nextInt(actualBackoff);
-        }
-
-        @Override
-        public String toString()
-        {
-            return "Jitter{" +
-                   ", maxTries=" + maxTries +
-                   ", tries=" + tries +
-                   ", maxJitterMs=" + maxJitterMs +
-                   '}';
-        }
+        return new Retry(Long.MAX_VALUE, retryMeter, DEFAULT_STRATEGY);
     }
 
-    public static class Backoff extends Retry
+    public static Retry withNoTimeLimit(Meter retryMeter, WaitStrategy delegate)
     {
-        private static final int RETRY_BACKOFF_MS = Math.toIntExact(DatabaseDescriptor.getDefaultRetryBackoff().to(TimeUnit.MILLISECONDS));
-        protected final int backoffMs;
-
-        public Backoff(Meter retryMeter)
-        {
-            this(MAX_TRIES, RETRY_BACKOFF_MS, retryMeter);
-        }
-
-        public Backoff(int maxTries, int backoffMs, Meter retryMeter)
-        {
-            super(maxTries, retryMeter);
-            this.backoffMs = backoffMs;
-        }
-
-        public long sleepFor()
-        {
-            return (long) tries * backoffMs;
-        }
-
-        @Override
-        public String toString()
-        {
-            return "Backoff{" +
-                   "backoffMs=" + backoffMs +
-                   ", maxTries=" + maxTries +
-                   ", tries=" + tries +
-                   '}';
-        }
+        return new Retry(Long.MAX_VALUE, retryMeter, delegate);
     }
 
-    public static class Deadline extends Retry
+    public static Retry until(long deadlineNanos, Meter retryMeter)
     {
-        public final long deadlineNanos;
-        protected final Retry delegate;
-
-        private Deadline(long deadlineNanos, Retry delegate)
-        {
-            super(delegate.maxTries, delegate.retryMeter);
-            assert deadlineNanos > 0 : String.format("Deadline should be strictly positive but was %d.", deadlineNanos);
-            this.deadlineNanos = deadlineNanos;
-            this.delegate = delegate;
-        }
-
-        public static Deadline at(long deadlineNanos, Retry delegate)
-        {
-            return new Deadline(deadlineNanos, delegate);
-        }
-
-        public static Deadline after(long timeoutNanos, Retry delegate)
-        {
-            return new Deadline(Clock.Global.nanoTime() + timeoutNanos, delegate);
-        }
-
-        /**
-         * Since we are using message expiration for communicating timeouts to CMS nodes, we have to be careful not
-         * to overflow the long, since messaging is using only 32 bits for deadlines. To achieve that, we are
-         * giving `timeoutNanos` every time we retry, but will retry indefinitely.
-         */
-        public static Deadline retryIndefinitely(long timeoutNanos, Meter retryMeter)
-        {
-            return new Deadline(Clock.Global.nanoTime() + timeoutNanos,
-                                new Retry.Jitter(Integer.MAX_VALUE, MAX_JITTER_MS, new Random(), retryMeter))
-            {
-                @Override
-                public boolean reachedMax()
-                {
-                    return false;
-                }
-
-                @Override
-                public long remainingNanos()
-                {
-                    return timeoutNanos;
-                }
-
-                public String toString()
-                {
-                    return String.format("RetryIndefinitely{tries=%d}", currentTries());
-                }
-            };
-        }
-
-        @Override
-        public boolean reachedMax()
-        {
-            return delegate.reachedMax() || Clock.Global.nanoTime() > deadlineNanos;
-        }
-
-        public long remainingNanos()
-        {
-            return Math.max(0, deadlineNanos - Clock.Global.nanoTime());
-        }
-
-        @Override
-        public int currentTries()
-        {
-            return delegate.currentTries();
-        }
-
-        @Override
-        public long sleepFor()
-        {
-            return delegate.sleepFor();
-        }
-
-        public String toString()
-        {
-            return String.format("Deadline{remainingMs=%d, tries=%d/%d}", TimeUnit.NANOSECONDS.toMillis(remainingNanos()), currentTries(), delegate.maxTries);
-        }
+        return new Retry(deadlineNanos, retryMeter, DEFAULT_STRATEGY);
     }
 
+    public static Retry until(long deadlineNanos, Meter retryMeter, WaitStrategy waitStrategy)
+    {
+        return new Retry(deadlineNanos, retryMeter, waitStrategy);
+    }
+
+    public static Retry untilElapsed(long timeoutNanos, Meter retryMeter)
+    {
+        return new Retry(nanoTime() + timeoutNanos, retryMeter, DEFAULT_STRATEGY);
+    }
+
+    public static Retry untilElapsed(long timeoutNanos, Meter retryMeter, WaitStrategy waitStrategy)
+    {
+        return new Retry(nanoTime() + timeoutNanos, retryMeter, waitStrategy);
+    }
+
+    public String toString()
+    {
+        if (deadlineNanos == Long.MAX_VALUE)
+            return "RetryIndefinitely{attempts=" + attempts + '}';
+        return String.format("Retry{remainingMs=%d, attempts=%d}", TimeUnit.NANOSECONDS.toMillis(remainingNanos()), attempts());
+    }
+
+    public long remainingNanos()
+    {
+        return Math.max(0, deadlineNanos - nanoTime());
+    }
 }

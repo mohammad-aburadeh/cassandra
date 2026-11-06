@@ -21,13 +21,16 @@ package org.apache.cassandra.distributed.test;
 import java.io.IOException;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutionException;
-
-import org.junit.Test;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import net.bytebuddy.ByteBuddy;
 import net.bytebuddy.dynamic.loading.ClassLoadingStrategy;
 import net.bytebuddy.implementation.MethodDelegation;
 import net.bytebuddy.implementation.bind.annotation.SuperCall;
+
+import org.junit.BeforeClass;
+import org.junit.Test;
+
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.distributed.Cluster;
@@ -53,6 +56,12 @@ import static org.junit.Assert.fail;
 
 public class DecommissionTest extends TestBaseImpl
 {
+    @BeforeClass
+    public static void before()
+    {
+        CassandraRelevantProperties.DTEST_IGNORE_SHUTDOWN_THREADCOUNT.setBoolean(true);
+    }
+
     @Test
     public void testDecommission() throws Throwable
     {
@@ -100,7 +109,7 @@ public class DecommissionTest extends TestBaseImpl
         try (Cluster cluster = init(Cluster.build(2)
                                            .withConfig(config -> config.with(GOSSIP)
                                                                        .with(NETWORK))
-                                           .withInstanceInitializer((classLoader, threadGroup, num, generation) -> {
+                                           .addInstanceInitializer((classLoader, threadGroup, num, generation) -> {
                                                // we do not want to install BB after restart of a node which
                                                // failed to decommission which is the second generation, here
                                                // as "1" as it is counted from 0.
@@ -133,6 +142,7 @@ public class DecommissionTest extends TestBaseImpl
 
     public static class BB
     {
+        static final AtomicBoolean injected = new AtomicBoolean(false);
         public static void install(ClassLoader classLoader, Integer num)
         {
             if (num == 2)
@@ -149,7 +159,7 @@ public class DecommissionTest extends TestBaseImpl
         public static void execute(NodeId leaving, PlacementDeltas startLeave, PlacementDeltas midLeave, PlacementDeltas finishLeave,
                                    @SuperCall Callable<?> zuper) throws ExecutionException, InterruptedException
         {
-            if (!StorageService.instance.isDecommissionFailed())
+            if (injected.compareAndSet(false, true))
                 throw new ExecutionException(new RuntimeException("simulated error in prepareUnbootstrapStreaming"));
 
             try

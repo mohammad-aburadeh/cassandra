@@ -24,20 +24,22 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
-import java.util.NoSuchElementException;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
-import java.util.concurrent.ConcurrentSkipListSet;
+import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Sets;
+
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -48,6 +50,7 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.config.DurationSpec;
 import org.apache.cassandra.exceptions.StartupException;
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.service.accord.AccordService;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.tcm.Epoch;
@@ -55,7 +58,6 @@ import org.apache.cassandra.tcm.Startup;
 import org.apache.cassandra.tcm.Transformation;
 import org.apache.cassandra.tcm.listeners.ChangeListener;
 import org.apache.cassandra.tcm.listeners.ClientNotificationListener;
-import org.apache.cassandra.tcm.listeners.InitializationListener;
 import org.apache.cassandra.tcm.listeners.LegacyStateListener;
 import org.apache.cassandra.tcm.listeners.LogListener;
 import org.apache.cassandra.tcm.listeners.MetadataSnapshotListener;
@@ -70,7 +72,7 @@ import org.apache.cassandra.utils.JVMStabilityInspector;
 import org.apache.cassandra.utils.concurrent.Condition;
 import org.apache.cassandra.utils.concurrent.WaitQueue;
 
-import static org.apache.cassandra.concurrent.InfiniteLoopExecutor.Daemon.NON_DAEMON;
+import static org.apache.cassandra.concurrent.ExecutorFactory.SystemThreadTag.NON_DAEMON;
 import static org.apache.cassandra.concurrent.InfiniteLoopExecutor.Interrupts.UNSYNCHRONIZED;
 import static org.apache.cassandra.concurrent.InfiniteLoopExecutor.SimulatorSafe.SAFE;
 import static org.apache.cassandra.tcm.Epoch.EMPTY;
@@ -101,6 +103,10 @@ public abstract class LocalLog implements Closeable
     // notification to them all.
     private final AtomicBoolean replayComplete = new AtomicBoolean();
 
+    private final AtomicBoolean paused = new AtomicBoolean();
+
+    private volatile boolean closed = false;
+
     public static LogSpec logSpec()
     {
         return new LogSpec();
@@ -119,7 +125,6 @@ public abstract class LocalLog implements Closeable
 
         private final Set<LogListener> listeners = new HashSet<>();
         private final Set<ChangeListener> changeListeners = new HashSet<>();
-        private final Set<ChangeListener.Async> asyncChangeListeners = new HashSet<>();
 
         private LogSpec()
         {
@@ -155,7 +160,7 @@ public abstract class LocalLog implements Closeable
         public LogSpec withDefaultListeners(boolean withDefaultListeners)
         {
             if (withDefaultListeners &&
-                !(listeners.isEmpty() && changeListeners.isEmpty() && asyncChangeListeners.isEmpty()))
+                !(listeners.isEmpty() && changeListeners.isEmpty()))
             {
                 throw new IllegalStateException("LogSpec can only require all listeners OR specific listeners");
             }
@@ -176,10 +181,7 @@ public abstract class LocalLog implements Closeable
         {
             if (defaultListeners)
                 throw new IllegalStateException("LogSpec can only require all listeners OR specific listeners");
-            if (listener instanceof ChangeListener.Async)
-                asyncChangeListeners.add((ChangeListener.Async) listener);
-            else
-                changeListeners.add(listener);
+            changeListeners.add(listener);
             return this;
         }
 
@@ -239,7 +241,7 @@ public abstract class LocalLog implements Closeable
      * However, snapshots should be applied out of order, and snapshots with higher epoch should be applied before snapshots
      * with a lower epoch in cases when there are multiple snapshots present.
      */
-    protected final ConcurrentSkipListSet<Entry> pending = new ConcurrentSkipListSet<>((Entry e1, Entry e2) -> {
+    protected final ConcurrentSkipListMap<Entry, Boolean> pending = new ConcurrentSkipListMap<>((Entry e1, Entry e2) -> {
         if (e1.transform.kind() == Transformation.Kind.FORCE_SNAPSHOT && e2.transform.kind() == Transformation.Kind.FORCE_SNAPSHOT)
             return e2.epoch.compareTo(e1.epoch);
 
@@ -255,7 +257,6 @@ public abstract class LocalLog implements Closeable
     protected final LogStorage storage;
     protected final Set<LogListener> listeners;
     protected final Set<ChangeListener> changeListeners;
-    protected final Set<ChangeListener.Async> asyncChangeListeners;
     protected final LogSpec spec;
 
     // for testing - used to inject filters which cause entries to be dropped before appending
@@ -275,19 +276,35 @@ public abstract class LocalLog implements Closeable
         this.storage = logSpec.storage;
         listeners = Sets.newConcurrentHashSet();
         changeListeners = Sets.newConcurrentHashSet();
-        asyncChangeListeners = Sets.newConcurrentHashSet();
         entryFilters = Lists.newCopyOnWriteArrayList();
     }
 
-    public void bootstrap(InetAddressAndPort addr)
+    @VisibleForTesting
+    public void unsafeBootstrapForTesting(InetAddressAndPort addr)
+    {
+        bootstrap(addr, "", (p) -> {});
+    }
+
+    /**
+     * Set up the initial state of the local ClusterMetadata, enacting the PreInitialize transform which sets up the
+     * distributed metadata log keyspace, its replication, and data placements.
+     * @param addr Address of the first CMS member, this should be the local node address
+     * @param datacenter DC of the first CMS member
+     */
+    public void bootstrap(InetAddressAndPort addr, String datacenter, Consumer<PreInitialize> postBootstrap)
     {
         ClusterMetadata metadata = metadata();
         assert metadata.epoch.isBefore(FIRST) : String.format("Metadata epoch %s should be before first", metadata.epoch);
-        Transformation transform = PreInitialize.withFirstCMS(addr);
+        PreInitialize transform = PreInitialize.withFirstCMS(addr, datacenter);
         append(new Entry(Entry.Id.NONE, FIRST, transform));
-        waitForHighestConsecutive();
-        metadata = metadata();
+        metadata = waitForHighestConsecutive();
         assert metadata.epoch.is(Epoch.FIRST) : String.format("Epoch: %s. CMS: %s", metadata.epoch, metadata.fullCMSMembers());
+        postBootstrap.accept(transform);
+    }
+
+    public LogStorage storage()
+    {
+        return storage;
     }
 
     public ClusterMetadata metadata()
@@ -319,7 +336,7 @@ public abstract class LocalLog implements Closeable
     public boolean hasGaps()
     {
         Epoch start = committed.get().epoch;
-        for (Entry entry : pending)
+        for (Entry entry : pending.keySet())
         {
             if (!entry.epoch.isDirectlyAfter(start))
                 return true;
@@ -329,19 +346,27 @@ public abstract class LocalLog implements Closeable
         return false;
     }
 
-    public Optional<Epoch> highestPending()
+    public boolean isClosed()
     {
-        try
-        {
-            return Optional.of(pending.last().epoch);
-        }
-        catch (NoSuchElementException eag)
-        {
-            return Optional.empty();
-        }
+        return closed;
     }
 
-    public LogState getCommittedEntries(Epoch since)
+    @Override
+    public final void close()
+    {
+        closed = true;
+        closeInternal();
+    }
+
+    protected abstract void closeInternal();
+
+    public Optional<Epoch> highestPending()
+    {
+        Map.Entry<Entry, Boolean> e = pending.lastEntry();
+        return e == null ? Optional.empty() : Optional.of(e.getKey().epoch);
+    }
+
+    public LogState getLocalEntries(Epoch since)
     {
         return storage.getLogState(since, false);
     }
@@ -365,10 +390,30 @@ public abstract class LocalLog implements Closeable
             {
                 if (logger.isDebugEnabled())
                     logger.debug("Appending entries to the pending buffer: {}", entries.stream().map(e -> e.epoch).collect(Collectors.toList()));
-                pending.addAll(entries);
+                entries.forEach(e -> pending.put(e, true));
             }
             processPending();
         }
+    }
+
+    /**
+     * Temporarily halts processing of the pending buffer. While paused, entries may be appended to the buffer but
+     * they will not be enacted. Currently only used sparingly during startup if any address changes for CMS members are
+     * detected. In this case, we pause just while a mapping from old to new addresses is being built.
+     */
+    public void pause()
+    {
+        paused.set(true);
+    }
+
+    public void unpause()
+    {
+        paused.set(false);
+    }
+
+    public boolean isPaused()
+    {
+        return paused.get();
     }
 
     public void append(Entry entry)
@@ -417,7 +462,7 @@ public abstract class LocalLog implements Closeable
         }
 
         logger.debug("Appending entry to the pending buffer: {}", entry.epoch);
-        pending.add(entry);
+        pending.put(entry, true);
     }
 
     public abstract ClusterMetadata awaitAtLeast(Epoch epoch) throws InterruptedException, TimeoutException;
@@ -443,14 +488,8 @@ public abstract class LocalLog implements Closeable
 
     private Entry peek()
     {
-        try
-        {
-            return pending.first();
-        }
-        catch (NoSuchElementException ignore)
-        {
-            return null;
-        }
+        Map.Entry<Entry, Boolean> e = pending.firstEntry();
+        return e == null ? null : e.getKey();
     }
 
     /**
@@ -468,6 +507,12 @@ public abstract class LocalLog implements Closeable
      */
     void processPendingInternal()
     {
+        if (paused.get())
+        {
+            logger.info("Metadata log entry processing is paused, returning without scanning pending buffer");
+            return;
+        }
+
         while (true)
         {
             Entry pendingEntry = peek();
@@ -477,8 +522,15 @@ public abstract class LocalLog implements Closeable
 
             ClusterMetadata prev = committed.get();
             // ForceSnapshot + Bootstrap entries can "jump" epoch
-            boolean isPreInit = pendingEntry.transform.kind() == Transformation.Kind.PRE_INITIALIZE_CMS;
-            boolean isSnapshot = pendingEntry.transform.kind() == Transformation.Kind.FORCE_SNAPSHOT;
+            Transformation.Kind kind = pendingEntry.transform.kind();
+            boolean isPreInit = kind == Transformation.Kind.PRE_INITIALIZE_CMS;
+            boolean isInit = kind == Transformation.Kind.INITIALIZE_CMS;
+            boolean isSnapshot = kind == Transformation.Kind.FORCE_SNAPSHOT ;
+            // only a PRE_INITIALIZE_CMS or a snapshot is allowed to skip over gaps.
+            // Note: INITIALIZE_CMS is not allowed to do this as during upgrades it can allow us to jump over the
+            // PRE_INITIALIZE_CMS entry if the INITIALIZE_CMS is received first. This then creates a gap at Epoch.FIRST
+            // which can never be resolved. In turn, that makes it impossible to build a LogState for replay purposes
+            // with a correct and consecutive set of entries if the node is bounced before applying a later snapshot.
             if (pendingEntry.epoch.isDirectlyAfter(prev.epoch)
                 || ((isPreInit || isSnapshot) && pendingEntry.epoch.isAfter(prev.epoch)))
             {
@@ -492,7 +544,7 @@ public abstract class LocalLog implements Closeable
                     }
                     catch (Throwable t)
                     {
-                        logger.error(String.format("Caught an exception while processing entry %s. This can mean that this node is configured differently from CMS.", prev), t);
+                        logger.error("Caught an exception while processing entry {}. This can mean that this node is configured differently from CMS.", prev, t);
                         throw new StopProcessingException(t);
                     }
 
@@ -514,7 +566,7 @@ public abstract class LocalLog implements Closeable
                     if (replayComplete.get() && pendingEntry.transform.kind() != Transformation.Kind.FORCE_SNAPSHOT)
                         storage.append(pendingEntry.maybeUnwrapExecuted());
 
-                    notifyPreCommit(prev, next, isSnapshot);
+                    notifyPreCommit(prev, next, isSnapshot || isInit);
 
                     if (committed.compareAndSet(prev, next))
                     {
@@ -530,7 +582,7 @@ public abstract class LocalLog implements Closeable
                                                                       next.epoch, prev.epoch, metadata().epoch));
                     }
 
-                    notifyPostCommit(prev, next, isSnapshot);
+                    notifyPostCommit(prev, next, isSnapshot || isInit);
                 }
                 catch (StopProcessingException t)
                 {
@@ -549,13 +601,13 @@ public abstract class LocalLog implements Closeable
             }
             else if (!pendingEntry.epoch.isAfter(metadata().epoch))
             {
-                logger.debug(String.format("An already appended entry %s discovered in the pending buffer, ignoring. Max consecutive: %s",
-                                           pendingEntry.epoch, prev.epoch));
+                logger.debug("An already appended entry {} discovered in the pending buffer, ignoring. Max consecutive: {}",
+                             pendingEntry.epoch, prev.epoch);
                 pending.remove(pendingEntry);
             }
             else
             {
-                Entry tmp = pending.first();
+                Entry tmp = pending.firstKey();
                 if (tmp.epoch.is(pendingEntry.epoch))
                 {
                     logger.debug("Smallest entry is non-consecutive {} to {}", pendingEntry.epoch, prev.epoch);
@@ -591,10 +643,7 @@ public abstract class LocalLog implements Closeable
 
     public void addListener(ChangeListener listener)
     {
-        if (listener instanceof ChangeListener.Async)
-            this.asyncChangeListeners.add((ChangeListener.Async) listener);
-        else
-            this.changeListeners.add(listener);
+        this.changeListeners.add(listener);
     }
 
     public void removeListener(ChangeListener listener)
@@ -614,16 +663,12 @@ public abstract class LocalLog implements Closeable
     {
         for (ChangeListener listener : changeListeners)
             listener.notifyPreCommit(before, after, fromSnapshot);
-        for (ChangeListener.Async listener : asyncChangeListeners)
-            ScheduledExecutors.optionalTasks.submit(() -> listener.notifyPreCommit(before, after, fromSnapshot));
     }
 
     private void notifyPostCommit(ClusterMetadata before, ClusterMetadata after, boolean fromSnapshot)
     {
         for (ChangeListener listener : changeListeners)
             listener.notifyPostCommit(before, after, fromSnapshot);
-        for (ChangeListener.Async listener : asyncChangeListeners)
-            ScheduledExecutors.optionalTasks.submit(() -> listener.notifyPostCommit(before, after, fromSnapshot));
     }
 
     public void addFilter(Predicate<Entry> filter)
@@ -675,7 +720,6 @@ public abstract class LocalLog implements Closeable
             logger.info("Adding specified listeners to LocalLog");
             spec.listeners.forEach(this::addListener);
             spec.changeListeners.forEach(this::addListener);
-            spec.asyncChangeListeners.forEach(this::addListener);
         }
 
         logger.info("Notifying all registered listeners of both pre and post commit event");
@@ -729,7 +773,7 @@ public abstract class LocalLog implements Closeable
                     {
                         throw new TimeoutException(String.format("Timed out waiting for follower to run at least once. " +
                                                                  "Pending is %s and current is now at epoch %s.",
-                                                                 pending.stream().map((re) -> re.epoch).collect(Collectors.toList()),
+                                                                 pending.keySet().stream().map((re) -> re.epoch).collect(Collectors.toList()),
                                                                  metadata().epoch));
                     }
                 }
@@ -765,7 +809,7 @@ public abstract class LocalLog implements Closeable
         }
 
         @Override
-        public void close()
+        protected void closeInternal()
         {
             executor.shutdownNow();
 
@@ -903,7 +947,7 @@ public abstract class LocalLog implements Closeable
             return metadata();
         }
 
-        public void close()
+        protected void closeInternal()
         {
         }
     }
@@ -912,22 +956,22 @@ public abstract class LocalLog implements Closeable
     {
         listeners.clear();
         changeListeners.clear();
-        asyncChangeListeners.clear();
 
         addListener(snapshotListener());
-        addListener(new InitializationListener());
         addListener(new SchemaListener(spec.loadSSTables));
         addListener(new LegacyStateListener());
         addListener(new PlacementsChangeListener());
         addListener(new MetadataSnapshotListener());
         addListener(new ClientNotificationListener());
         addListener(new UpgradeMigrationListener());
+        if (DatabaseDescriptor.getAccordTransactionsEnabled())
+            addListener(AccordService.MetadataChangeListener.instance);
     }
 
     private LogListener snapshotListener()
     {
         return (entry, metadata) -> {
-            if (ClusterMetadataService.state() != ClusterMetadataService.State.LOCAL)
+            if (entry.epoch.isEqualOrBefore(Epoch.FIRST) || ClusterMetadataService.state() != ClusterMetadataService.State.LOCAL)
                 return;
 
             if ((entry.epoch.getEpoch() % DatabaseDescriptor.getMetadataSnapshotFrequency()) == 0)

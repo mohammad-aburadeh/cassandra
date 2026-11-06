@@ -23,14 +23,17 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.db.ConsistencyLevel;
+import org.apache.cassandra.db.MessageParams;
 import org.apache.cassandra.db.Mutation;
-import org.apache.cassandra.locator.IEndpointSnitch;
+import org.apache.cassandra.db.WriteType;
+import org.apache.cassandra.locator.Locator;
 import org.apache.cassandra.locator.NetworkTopologyStrategy;
 import org.apache.cassandra.locator.Replica;
 import org.apache.cassandra.locator.ReplicaPlan;
 import org.apache.cassandra.net.Message;
-import org.apache.cassandra.db.ConsistencyLevel;
-import org.apache.cassandra.db.WriteType;
+import org.apache.cassandra.net.ParamType;
+import org.apache.cassandra.service.writes.thresholds.WriteWarningContext;
 import org.apache.cassandra.transport.Dispatcher;
 
 /**
@@ -38,7 +41,7 @@ import org.apache.cassandra.transport.Dispatcher;
  */
 public class DatacenterSyncWriteResponseHandler<T> extends AbstractWriteResponseHandler<T>
 {
-    private static final IEndpointSnitch snitch = DatabaseDescriptor.getEndpointSnitch();
+    private static final Locator locator = DatabaseDescriptor.getLocator();
 
     private final Map<String, AtomicInteger> responses = new HashMap<String, AtomicInteger>();
     private final AtomicInteger acks = new AtomicInteger(0);
@@ -64,14 +67,14 @@ public class DatacenterSyncWriteResponseHandler<T> extends AbstractWriteResponse
         }
         else
         {
-            responses.put(DatabaseDescriptor.getLocalDataCenter(), new AtomicInteger(ConsistencyLevel.quorumFor(replicaPlan.replicationStrategy())));
+            responses.put(locator.local().datacenter, new AtomicInteger(ConsistencyLevel.quorumFor(replicaPlan.replicationStrategy())));
         }
 
         // During bootstrap, we have to include the pending endpoints or we may fail the consistency level
         // guarantees (see #833)
         for (Replica pending : replicaPlan.pending())
         {
-            responses.get(snitch.getDatacenter(pending)).incrementAndGet();
+            responses.get(locator.location(pending.endpoint()).datacenter).incrementAndGet();
         }
     }
 
@@ -79,9 +82,22 @@ public class DatacenterSyncWriteResponseHandler<T> extends AbstractWriteResponse
     {
         try
         {
-            String dataCenter = message == null
-                                ? DatabaseDescriptor.getLocalDataCenter()
-                                : snitch.getDatacenter(message.from());
+            Map<ParamType, Object> params;
+            String dataCenter;
+
+            if (message != null)
+            {
+                params = message.header.params();
+                dataCenter = locator.location(message.from()).datacenter;
+            }
+            else
+            {
+                params = MessageParams.capture();
+                dataCenter = locator.local().datacenter;
+            }
+
+            if (WriteWarningContext.isSupported(params.keySet()))
+                getWarningContext().updateCounters(params);
 
             responses.get(dataCenter).getAndDecrement();
             acks.incrementAndGet();

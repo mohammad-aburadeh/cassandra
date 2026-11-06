@@ -22,6 +22,7 @@ import java.io.DataOutputStream;
 import java.io.IOException;
 import java.net.InetAddress;
 import java.util.Collection;
+import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.function.Supplier;
@@ -30,6 +31,7 @@ import java.util.stream.Collectors;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Iterables;
+
 import org.apache.commons.lang3.StringUtils;
 
 import org.apache.cassandra.db.TypeSizes;
@@ -138,9 +140,29 @@ public class VersionedValue implements Comparable<VersionedValue>
         return "Value(" + value + ',' + version + ')';
     }
 
+    @Override
+    public boolean equals(Object o)
+    {
+        if (this == o) return true;
+        if (o == null || getClass() != o.getClass()) return false;
+        VersionedValue that = (VersionedValue) o;
+        return version == that.version && value.equals(that.value);
+    }
+
+    @Override
+    public int hashCode()
+    {
+        return Objects.hash(version, value);
+    }
+
     public byte[] toBytes()
     {
         return value.getBytes(ISO_8859_1);
+    }
+
+    public String[] splitValue()
+    {
+        return value.split(DELIMITER_STR, -1);
     }
 
     private static String versionString(String... args)

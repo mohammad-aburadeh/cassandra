@@ -18,6 +18,7 @@
 
 package org.apache.cassandra.db.guardrails;
 
+import java.util.Map;
 import java.util.Set;
 
 import javax.annotation.Nullable;
@@ -127,6 +128,21 @@ public interface GuardrailsConfig
     Set<String> getTablePropertiesDisallowed();
 
     /**
+     * @return The keyspace properties that are warned about when creating or altering a keyspace.
+     */
+    Set<String> getKeyspacePropertiesWarned();
+
+    /**
+     * @return The keyspace properties that are ignored when creating or altering a keyspace.
+     */
+    Set<String> getKeyspacePropertiesIgnored();
+
+    /**
+     * @return The keyspace properties that are disallowed when creating or altering a keyspace.
+     */
+    Set<String> getKeyspacePropertiesDisallowed();
+
+    /**
      * Returns whether user-provided timestamps are allowed.
      *
      * @return {@code true} if user-provided timestamps are allowed, {@code false} otherwise.
@@ -183,14 +199,26 @@ public interface GuardrailsConfig
     boolean getBulkLoadEnabled();
 
     /**
-     * @return The threshold to warn when page size exceeds given size.
+     * @return The threshold to warn when a requested row page size exceeds the given number of rows.
      */
     int getPageSizeWarnThreshold();
 
     /**
-     * @return The threshold to fail when page size exceeds given size.
+     * @return The threshold to fail when a requested row page size exceeds the given number of rows.
      */
     int getPageSizeFailThreshold();
+
+    /**
+     * @return The threshold to warn when a requested byte page size exceeds the given size. {@code null} disables it.
+     */
+    @Nullable
+    DataStorageSpec.LongBytesBound getPageSizeInBytesWarnThreshold();
+
+    /**
+     * @return The threshold to fail when a requested byte page size exceeds the given size. {@code null} disables it.
+     */
+    @Nullable
+    DataStorageSpec.LongBytesBound getPageSizeInBytesFailThreshold();
 
     /**
      * Returns whether list operations that require read before write are allowed.
@@ -280,6 +308,45 @@ public interface GuardrailsConfig
     DataStorageSpec.LongBytesBound getColumnValueSizeFailThreshold();
 
     /**
+     * @return The threshold to warn when writing ascii column values larger than threshold.
+     */
+    @Nullable
+    DataStorageSpec.LongBytesBound getColumnAsciiValueSizeWarnThreshold();
+
+
+    /**
+     * @return The threshold to prevent writing ascii column values larger than threshold.
+     */
+    @Nullable
+    DataStorageSpec.LongBytesBound getColumnAsciiValueSizeFailThreshold();
+
+    /**
+     * @return The threshold to whan when writing blob column values larger than threshold.
+     */
+    @Nullable
+    DataStorageSpec.LongBytesBound getColumnBlobValueSizeWarnThreshold();
+
+
+    /**
+     * @return The threshold to prevent writing column blob values larger than threshold.
+     */
+    @Nullable
+    DataStorageSpec.LongBytesBound getColumnBlobValueSizeFailThreshold();
+
+    /**
+     * @return The threshold to warn when writing text column values larger than threshold.
+     */
+    @Nullable
+    DataStorageSpec.LongBytesBound getColumnTextAndVarcharValueSizeWarnThreshold();
+
+
+    /**
+     * @return The threshold to prevent writing text column values larger than threshold.
+     */
+    @Nullable
+    DataStorageSpec.LongBytesBound getColumnTextAndVarcharValueSizeFailThreshold();
+
+    /**
      * @return The threshold to warn when encountering a collection with larger data size than threshold.
      */
     @Nullable
@@ -290,6 +357,42 @@ public interface GuardrailsConfig
      */
     @Nullable
     DataStorageSpec.LongBytesBound getCollectionSizeFailThreshold();
+
+    /**
+     * @return The threshold to warn when encountering a map collection with larger data size than threshold.
+     */
+    @Nullable
+    DataStorageSpec.LongBytesBound getCollectionMapSizeWarnThreshold();
+
+    /**
+     * @return The threshold to prevent map collections with larger data size than threshold.
+     */
+    @Nullable
+    DataStorageSpec.LongBytesBound getCollectionMapSizeFailThreshold();
+
+    /**
+     * @return The threshold to warn when encountering a set collection with larger data size than threshold.
+     */
+    @Nullable
+    DataStorageSpec.LongBytesBound getCollectionSetSizeWarnThreshold();
+
+    /**
+     * @return The threshold to prevent set collections with larger data size than threshold.
+     */
+    @Nullable
+    DataStorageSpec.LongBytesBound getCollectionSetSizeFailThreshold();
+
+    /**
+     * @return The threshold to warn when encountering a list collection with larger data size than threshold.
+     */
+    @Nullable
+    DataStorageSpec.LongBytesBound getCollectionListSizeWarnThreshold();
+
+    /**
+     * @return The threshold to prevent list collections with larger data size than threshold.
+     */
+    @Nullable
+    DataStorageSpec.LongBytesBound getCollectionListSizeFailThreshold();
 
     /**
      * @return The threshold to warn when encountering more elements in a collection than threshold.
@@ -346,6 +449,19 @@ public interface GuardrailsConfig
     int getDataDiskUsagePercentageFailThreshold();
 
     /**
+     * @return Whether a single node replicating a given keyspace being full should block writes for the entire
+     * keyspace. Returns {@code true} if this behavior is enabled, {@code false} otherwise.
+     */
+    boolean getDataDiskUsageKeyspaceWideProtectionEnabled();
+
+    /**
+     * Enables or disables blocking writes for a keyspace when any node replicating that keyspace is full.
+     *
+     * @param enabled {@code true} to block writes keyspace-wide once a replica is full, {@code false} to disable.
+     */
+    void setDataDiskUsageKeyspaceWideProtectionEnabled(boolean enabled);
+
+    /**
      * @return The max disk size of the data directories when calculating disk usage thresholds, {@code null} means
      * disabled.
      */
@@ -361,6 +477,11 @@ public interface GuardrailsConfig
      * @return The threshold to fail when replication factor is lesser than threshold.
      */
     int getMinimumReplicationFactorFailThreshold();
+
+    /**
+     * @return The threshold to fail when the CMS size (aggregate replication factor across DCs) is below the threshold.
+     */
+    int getMinimumCmsSizeFailThreshold();
 
     /**
      * @return The threshold to warn when replication factor is greater than threshold.
@@ -502,6 +623,24 @@ public interface GuardrailsConfig
     void setSaiStringTermSizeThreshold(@Nullable DataStorageSpec.LongBytesBound warn, @Nullable DataStorageSpec.LongBytesBound fail);
 
     /**
+     * @return the warning threshold for the size of blob terms written to an SAI index
+     */
+    DataStorageSpec.LongBytesBound getSaiBlobTermSizeWarnThreshold();
+
+    /**
+     * @return the failure threshold for the size of blob terms written to an SAI index
+     */
+    DataStorageSpec.LongBytesBound getSaiBlobTermSizeFailThreshold();
+
+    /**
+     * Sets warning and failure thresholds for the size of blob terms written to an SAI index
+     *
+     * @param warn value to set for warn threshold
+     * @param fail value to set for fail threshold
+     */
+    void setSaiBlobTermSizeThreshold(@Nullable DataStorageSpec.LongBytesBound warn, @Nullable DataStorageSpec.LongBytesBound fail);
+
+    /**
      * @return the warning threshold for the size of frozen terms written to an SAI index
      */
     DataStorageSpec.LongBytesBound getSaiFrozenTermSizeWarnThreshold();
@@ -554,7 +693,98 @@ public interface GuardrailsConfig
     void setNonPartitionRestrictedQueryEnabled(boolean enabled);
 
     /**
-     * @return configuration for password validation guardrail.
+     * @return configuration for password policy guardrail.
      */
-    CustomGuardrailConfig getPasswordValidatorConfig();
+    CustomGuardrailConfig getPasswordPolicyConfig();
+
+    /**
+     * @return configuration for role name policy guardrail.
+     */
+    CustomGuardrailConfig getRoleNamePolicyConfig();
+
+    /**
+     * Sets whether a user will be warned when creating a table with a dictionary-based compressor which
+     * does not have any limit how often dictionaries can be trained.
+     *
+     * @param value value to set
+     */
+    void setUnsetTrainingMinFrequencyWarned(boolean value);
+
+    /**
+     *
+     * @return true if a user will be warned when training compression dictionaries for tables backed by
+     * dictionary compressor as frequently as needed, without any limits, false otherwise.
+     */
+    boolean getUnsetTrainingMinFrequencyWarned();
+
+    /**
+     * Sets whether it is allowed to create a table with a dictionary-based compressor which
+     * does not have any limit how often dictionaries can be trained.
+     *
+     * @param value value to set
+     */
+    void setUnsetTrainingMinFrequencyEnabled(boolean value);
+
+    /**
+     *
+     * @return true if it is possible to train compression dictionaries for tables backed by
+     * dictionary compressor as frequently as needed, without any limits, false otherwise.
+     */
+    boolean getUnsetTrainingMinFrequencyEnabled();
+
+    /**
+     * @return a map of driver name to minimum version that triggers a warning when the client's
+     * driver version is below the specified minimum.
+     */
+    Map<String, String> getMinimumClientDriverVersionsWarned();
+
+    /**
+     * @return a map of driver name to minimum version that triggers a failure when the client's
+     * driver version is below the specified minimum.
+     */
+    Map<String, String> getMinimumClientDriverVersionsDisallowed();
+
+    /**
+     * @return {@code true} if a warning is logged when a prepared statement is created without parameters,
+     * {@code false} otherwise.
+     */
+    boolean getPreparedStatementsRequireParametersWarned();
+
+    /**
+     * @return {@code true} if creating a prepared statement without parameters is rejected,
+     * {@code false} otherwise.
+     */
+    boolean getPreparedStatementsRequireParametersEnabled();
+
+    /**
+     * Sets whether to log a warning when a prepared statement is created without parameters.
+     *
+     * @param warned {@code true} to enable the warning, {@code false} to disable it.
+     */
+    void setPreparedStatementsRequireParametersWarned(boolean warned);
+
+    /**
+     * Sets whether to reject creating a prepared statement without parameters.
+     *
+     * @param enabled {@code true} to reject, {@code false} to allow.
+     */
+    void setPreparedStatementsRequireParametersEnabled(boolean enabled);
+
+    /**
+     * @return the warning threshold for the Zstd compressor level
+     */
+    int getZstdCompressionLevelWarnThreshold();
+
+    /**
+     * @return the failure threshold for the Zstd compressor level
+     */
+    int getZstdCompressionLevelFailThreshold();
+
+    /**
+     * Sets warning and failure thresholds for the Zstd compressor levels.
+     *
+     * @param warn value to set for warn threshold
+     * @param fail value to set for fail threshold
+     */
+    void setZstdCompressionLevelThreshold(int warn, int fail);
 }

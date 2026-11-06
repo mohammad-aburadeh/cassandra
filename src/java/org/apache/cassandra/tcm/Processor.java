@@ -18,36 +18,15 @@
 
 package org.apache.cassandra.tcm;
 
-import java.util.concurrent.TimeUnit;
-
-import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.metrics.TCMMetrics;
 import org.apache.cassandra.tcm.log.Entry;
 
+import static java.util.concurrent.TimeUnit.NANOSECONDS;
+import static org.apache.cassandra.config.DatabaseDescriptor.getCmsAwaitTimeout;
+
 public interface Processor
 {
-    /**
-     * Method is _only_ responsible to commit the transformation to the cluster metadata. Implementers _have to ensure_
-     * local visibility and enactment of the metadata!
-     */
-    default Commit.Result commit(Entry.Id entryId, Transformation transform, Epoch lastKnown)
-    {
-        // When the cluster is bounced, it may happen that regular nodes come up earlier than CMS nodes, or CMS
-        // nodes come up and fail to finish the startup since other CMS nodes are not up yet, and therefore can not
-        // submit the STARTUP message. This allows the bounces affecting majority of CMS nodes to finish successfully.
-        if (transform.kind() == Transformation.Kind.STARTUP)
-        {
-            return commit(entryId, transform, lastKnown,
-                          Retry.Deadline.retryIndefinitely(DatabaseDescriptor.getCmsAwaitTimeout().to(TimeUnit.NANOSECONDS),
-                                                           TCMMetrics.instance.commitRetries));
-        }
-
-        return commit(entryId, transform, lastKnown,
-                      Retry.Deadline.after(DatabaseDescriptor.getCmsAwaitTimeout().to(TimeUnit.NANOSECONDS),
-                                           new Retry.Jitter(TCMMetrics.instance.commitRetries)));
-    }
-
-    Commit.Result commit(Entry.Id entryId, Transformation transform, Epoch lastKnown, Retry.Deadline retryPolicy);
+    Commit.Result commit(Entry.Id entryId, Transformation transform, Epoch lastKnown, Retry retryPolicy);
 
     /**
      * Fetches log from CMS up to the highest currently known epoch.
@@ -66,8 +45,8 @@ public interface Processor
     default ClusterMetadata fetchLogAndWait(Epoch waitFor)
     {
         return fetchLogAndWait(waitFor,
-                               Retry.Deadline.after(DatabaseDescriptor.getCmsAwaitTimeout().to(TimeUnit.NANOSECONDS),
-                                                    new Retry.Jitter(TCMMetrics.instance.fetchLogRetries)));
+                               Retry.untilElapsed(getCmsAwaitTimeout().to(NANOSECONDS), TCMMetrics.instance.fetchLogRetries));
     }
-    ClusterMetadata fetchLogAndWait(Epoch waitFor, Retry.Deadline retryPolicy);
+
+    ClusterMetadata fetchLogAndWait(Epoch waitFor, Retry retryPolicy);
 }

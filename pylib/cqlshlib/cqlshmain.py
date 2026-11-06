@@ -25,6 +25,7 @@ import subprocess
 import sys
 import time
 import traceback
+from typing import Any
 import warnings
 import webbrowser
 from contextlib import contextmanager
@@ -120,6 +121,16 @@ try:
 except OSError:
     print('\nWarning: Cannot create directory at `%s`. Command history will not be saved. Please check what was the environment property CQL_HISTORY set to.\n' % HISTORY_DIR)
 
+OLD_HISTORY = os.path.expanduser(os.path.join('~', '.cqlsh_history'))
+if os.path.exists(OLD_HISTORY):
+    if os.path.exists(HISTORY):
+        print('\nWarning: .cqlsh_history files were found at both the old location ({0})'
+              + ' and the new location ({1}), the old file will not be migrated to the new'
+              + ' location, and the new location will be used for now.  You should manually'
+              + ' consolidate these files at the new location, and remove the old file.'
+              .format(OLD_HISTORY, HISTORY))
+    else:
+        os.rename(OLD_HISTORY, HISTORY)
 
 # END history config
 
@@ -272,7 +283,8 @@ class Shell(cmd.Cmd):
                  protocol_version=None,
                  connect_timeout=DEFAULT_CONNECT_TIMEOUT_SECONDS,
                  is_subshell=False,
-                 auth_provider=None):
+                 auth_provider=None,
+                 disable_history=False):
         cmd.Cmd.__init__(self, completekey=completekey)
         self.hostname = hostname
         self.port = port
@@ -354,6 +366,14 @@ class Shell(cmd.Cmd):
         self.check_build_versions()
 
         if tty:
+            # Inform users about history logging if not disabled
+            if not disable_history and readline is not None:
+                print()
+                print("ATTENTION: All commands will be saved to history file: %s" % HISTORY)
+                print("This may include sensitive information such as passwords.")
+                print("To disable history, use --disable-history or set 'disabled = true' in the [history] section of cqlshrc.")
+                print("See https://cassandra.apache.org/doc/latest/tools/cqlsh.html for more information.")
+                print()
             self.reset_prompt()
             self.report_connection()
             print('Use HELP for help.')
@@ -383,7 +403,7 @@ class Shell(cmd.Cmd):
             baseversion = baseversion[0:extra]
         if baseversion != build_version:
             print("WARNING: cqlsh was built against {}, but this server is {}.  All features may not work!"
-                  .format(build_version, baseversion))  # ToDo: use file=sys.stderr)
+                  .format(build_version, baseversion), file=sys.stderr)
 
     @property
     def batch_mode(self):
@@ -540,7 +560,7 @@ class Shell(cmd.Cmd):
             ksname = self.current_keyspace
         ksmeta = self.get_keyspace_meta(ksname)
         if tablename not in ksmeta.tables:
-            if ksname == 'system_auth' and tablename in ['roles', 'role_permissions', 'generated_password']:
+            if ksname == 'system_auth' and tablename in ['roles', 'role_permissions', 'generated_values']:
                 self.get_fake_auth_table_meta(ksname, tablename)
             else:
                 raise ColumnFamilyNotFound("Column family {} not found".format(tablename))
@@ -563,10 +583,11 @@ class Shell(cmd.Cmd):
             table_meta.columns['role'] = ColumnMetadata(table_meta, 'role', cassandra.cqltypes.UTF8Type)
             table_meta.columns['resource'] = ColumnMetadata(table_meta, 'resource', cassandra.cqltypes.UTF8Type)
             table_meta.columns['permission'] = ColumnMetadata(table_meta, 'permission', cassandra.cqltypes.UTF8Type)
-        elif tablename == 'generated_password':
+        elif tablename == 'generated_values':
             ks_meta = KeyspaceMetadata(ksname, True, None, None)
-            table_meta = TableMetadata(ks_meta, 'generated_password')
+            table_meta = TableMetadata(ks_meta, 'generated_values')
             table_meta.columns['generated_password'] = ColumnMetadata(table_meta, 'generated_password', cassandra.cqltypes.UTF8Type)
+            table_meta.columns['generated_role_name'] = ColumnMetadata(table_meta, 'generated_role_name', cassandra.cqltypes.UTF8Type)
         else:
             raise ColumnFamilyNotFound("Column family {} not found".format(tablename))
 
@@ -890,6 +911,25 @@ class Shell(cmd.Cmd):
         result = None
         try:
             result = future.result()
+            # If we just dropped the keyspace we are currently in, clear current_keyspace so the
+            # prompt falls back to the default 'cqlsh>' (CASSANDRA-21548). Only DROP statements are
+            # candidates, so cheaply skip parsing everything else. For a candidate we parse with the
+            # cqlsh grammar (handles whitespace, IF EXISTS and quoting), require it to actually be
+            # DROP KEYSPACE (DROP TABLE also binds ksname), and normalise the dropped name via
+            # cql_unprotect_name so it matches how do_use stores current_keyspace (quoted identifiers
+            # stay case-sensitive, unquoted ones fold to lower case).
+            qs = getattr(statement, 'query_string', str(statement))
+            if qs.lstrip().lower().startswith('drop'):
+                try:
+                    parsed = ruleset.cql_parse(qs)[1]
+                except IndexError:
+                    parsed = None
+                if (parsed is not None and len(parsed.matched) >= 2
+                        and parsed.matched[0][1].upper() == 'DROP'
+                        and parsed.matched[1][1].upper() == 'KEYSPACE'):
+                    dropped_ks = self.cql_unprotect_name(parsed.get_binding('ksname', None))
+                    if self.current_keyspace is not None and self.current_keyspace == dropped_ks:
+                        self.current_keyspace = None
         except CQL_ERRORS as err:
             err_msg = err.message if hasattr(err, 'message') else str(err)
             self.printerr(str(err.__class__.__name__) + ": " + err_msg)
@@ -911,16 +951,18 @@ class Shell(cmd.Cmd):
         if result is None:
             return False, None
 
+        lowered_query = statement.query_string.lower()
+
         if statement.query_string[:6].lower() == 'select':
             self.print_result(result, self.parse_for_select_meta(statement.query_string))
-        elif statement.query_string.lower().startswith("list users") or statement.query_string.lower().startswith("list roles"):
+        elif lowered_query.startswith("list users") or lowered_query.startswith("list roles"):
             self.print_result(result, self.get_table_meta('system_auth', 'roles'))
-        elif statement.query_string.lower().startswith("list"):
+        elif lowered_query.startswith("list"):
             self.print_result(result, self.get_table_meta('system_auth', 'role_permissions'))
-        elif statement.query_string.lower().startswith("create user") or statement.query_string.lower().startswith("create role"):
-            self.print_result(result, self.get_table_meta('system_auth', 'generated_password'))
-        elif statement.query_string.lower().startswith("alter user") or statement.query_string.lower().startswith("alter role"):
-            self.print_result(result, self.get_table_meta('system_auth', 'generated_password'))
+        elif lowered_query.startswith("create role") or lowered_query.startswith("create generated role"):
+            self.print_result(result, self.get_table_meta('system_auth', 'generated_values'))
+        elif lowered_query.startswith("alter role"):
+            self.print_result(result, self.get_table_meta('system_auth', 'generated_values'))
         elif result:
             # CAS INSERT/UPDATE
             self.writeresult("")
@@ -1524,7 +1566,8 @@ class Shell(cmd.Cmd):
         To inspect the current capture configuration, use CAPTURE with no
         arguments.
         """
-        fname = parsed.get_binding('fname')
+        fname = parsed.get_binding('switch')
+
         if fname is None:
             if self.shunted_query_out is not None:
                 print("Currently capturing query output to %r." % (self.query_out.name,))
@@ -1892,8 +1935,8 @@ class Shell(cmd.Cmd):
             delims += '.'
             readline.set_completer_delims(delims)
 
-    def save_history(self):
-        if readline is not None:
+    def save_history(self, history_disabled=False):
+        if readline is not None and not history_disabled:
             try:
                 readline.write_history_file(HISTORY)
             except IOError:
@@ -2033,7 +2076,7 @@ def read_options(cmdlineargs, parser, config_file, cql_dir, environment=os.envir
     argvalues.request_timeout = option_with_default(configs.getint, 'connection', 'request_timeout', Shell.DEFAULT_REQUEST_TIMEOUT_SECONDS)
     argvalues.execute = None
     argvalues.insecure_password_without_warning = False
-
+    argvalues.disable_history = option_with_default(configs.getboolean, 'history', 'disabled', False)
     options, arguments = parser.parse_known_args(cmdlineargs, argvalues)
 
     # Credentials from cqlshrc will be expanded,
@@ -2204,6 +2247,8 @@ def main(cmdline, pkgpath):
                         help='Specify the default request timeout in seconds (default: %(default)s seconds).')
     parser.add_argument("-t", "--tty", action='store_true', dest='tty',
                         help='Force tty mode (command prompt).')
+    parser.add_argument('--disable-history', default=False, action='store_true',
+                        help='Disable saving of history (existing history will still be loaded)')
 
     # This is a hidden option to suppress the warning when the -p/--password command line option is used.
     # Power users may use this option if they know no other people has access to the system where cqlsh is run or don't care about security.
@@ -2229,6 +2274,18 @@ def main(cmdline, pkgpath):
         config_file = default_cqlshrc
 
     cql_dir = os.path.dirname(config_file)
+
+    old_config_file = os.path.expanduser(os.path.join('~', '.cqlshrc'))
+    if os.path.exists(old_config_file):
+        if os.path.exists(config_file):
+            print('\nWarning: cqlshrc config files were found at both the old location ({0})'
+                  + ' and the new location ({1}), the old config file will not be migrated to the new'
+                  + ' location, and the new location will be used for now.  You should manually'
+                  + ' consolidate the config files at the new location and remove the old file.'
+                  .format(old_config_file, config_file))
+        else:
+            os.rename(old_config_file, config_file)
+
     (options, hostname, port) = read_options(cmdline, parser, config_file, cql_dir)
 
     docspath = get_docspath(pkgpath)
@@ -2328,7 +2385,8 @@ def main(cmdline, pkgpath):
                           config_file=config_file,
                           cred_file=options.credentials,
                           username=options.username,
-                          password=options.password))
+                          password=options.password),
+                      disable_history=options.disable_history)
     except KeyboardInterrupt:
         sys.exit('Connection aborted.')
     except CQL_ERRORS as e:
@@ -2349,7 +2407,7 @@ def main(cmdline, pkgpath):
 
     shell.init_history()
     shell.cmdloop()
-    shell.save_history()
+    shell.save_history(options.disable_history)
 
     if shell.batch_mode and shell.statement_error:
         sys.exit(2)

@@ -22,20 +22,21 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Random;
+
 import org.junit.Test;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.distributed.test.ExecUtil;
-import org.apache.cassandra.harry.sut.TokenPlacementModel;
-import org.apache.cassandra.tcm.ClusterMetadataService;
-import org.apache.cassandra.tcm.Epoch;
-import org.apache.cassandra.tcm.log.Entry;
-import org.apache.cassandra.tcm.log.LogState;
-import org.apache.cassandra.tcm.FetchCMSLog;
-import org.apache.cassandra.tcm.transformations.CustomTransformation;
+import org.apache.cassandra.harry.model.TokenPlacementModel;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.tcm.ClusterMetadataService;
+import org.apache.cassandra.tcm.Epoch;
+import org.apache.cassandra.tcm.FetchCMSLog;
+import org.apache.cassandra.tcm.log.Entry;
+import org.apache.cassandra.tcm.log.LogState;
+import org.apache.cassandra.tcm.transformations.CustomTransformation;
 import org.apache.cassandra.utils.FBUtilities;
 
 import static org.apache.cassandra.db.SystemKeyspace.SNAPSHOT_TABLE_NAME;
@@ -103,9 +104,9 @@ public class SystemKeyspaceStorageTest extends CoordinatorPathTestBase
             repeat(10, () -> {
                 repeat(100, () -> {
                     Epoch since = allEpochs.get(rng.nextInt(allEpochs.size()));
-                    for (boolean consistentReplay : new boolean[]{ true, false })
+                    for (boolean consistentFetch : new boolean[]{ true, false })
                     {
-                        LogState logState = simulatedCluster.node(2).requestResponse(new FetchCMSLog(since, consistentReplay));
+                        LogState logState = simulatedCluster.node(2).requestResponse(new FetchCMSLog(since, consistentFetch));
                         // if we return a snapshot it is always the most recent one
                         // we don't return a snapshot if there is only 1 snapshot after `since`
                         Epoch start = since;
@@ -124,7 +125,9 @@ public class SystemKeyspaceStorageTest extends CoordinatorPathTestBase
                             if (logState.entries.isEmpty()) // no entries, snapshot should have the same epoch as since
                                 assertEquals(since, start);
                             else // first epoch in entries should be snapshot epoch + 1
+                            {
                                 assertEquals(start.nextEpoch(), logState.entries.get(0).epoch);
+                            }
                         }
 
                         for (Entry entry : logState.entries)
@@ -174,7 +177,7 @@ public class SystemKeyspaceStorageTest extends CoordinatorPathTestBase
             }
             catch (Throwable throwable)
             {
-                throw new AssertionError(throwable);
+                throw new AssertionError(String.format("Failed on %dth/%d repetition", i, num), throwable);
             }
         }
     }

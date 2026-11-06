@@ -20,7 +20,16 @@ package org.apache.cassandra.locator;
 
 import java.io.IOException;
 import java.net.UnknownHostException;
-import java.util.*;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Iterator;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Random;
+import java.util.Set;
 import java.util.stream.Collectors;
 
 import com.google.common.collect.HashMultimap;
@@ -28,46 +37,48 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Multimap;
 
-import org.junit.*;
+import org.junit.After;
+import org.junit.Assert;
+import org.junit.Rule;
+import org.junit.Test;
 import org.junit.rules.ExpectedException;
-
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import org.apache.cassandra.CassandraTestBase;
+import org.apache.cassandra.CassandraTestBase.DisableMBeanRegistration;
+import org.apache.cassandra.CassandraTestBase.PrepareServerNoRegister;
 import org.apache.cassandra.ServerTestUtils;
 import org.apache.cassandra.Util;
-import org.apache.cassandra.config.DatabaseDescriptor;
-import org.apache.cassandra.dht.*;
+import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.dht.Murmur3Partitioner.LongToken;
 import org.apache.cassandra.dht.OrderPreservingPartitioner.StringToken;
+import org.apache.cassandra.dht.Range;
+import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper;
 import org.apache.cassandra.exceptions.ConfigurationException;
-import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.service.ClientWarn;
 import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.tcm.RegistrationStatus;
 import org.apache.cassandra.tcm.compatibility.TokenRingUtils;
+import org.apache.cassandra.tcm.membership.Directory;
 import org.apache.cassandra.tcm.membership.Location;
+import org.apache.cassandra.tcm.membership.NodeId;
 import org.apache.cassandra.tcm.ownership.VersionedEndpoints;
 import org.apache.cassandra.utils.FBUtilities;
 
 import static org.apache.cassandra.locator.NetworkTopologyStrategy.REPLICATION_FACTOR;
 import static org.apache.cassandra.locator.Replica.fullReplica;
 import static org.apache.cassandra.locator.Replica.transientReplica;
+import static org.apache.cassandra.locator.SimpleLocationProvider.LOCATION;
 import static org.junit.Assert.assertTrue;
 
-public class NetworkTopologyStrategyTest
+@PrepareServerNoRegister
+@DisableMBeanRegistration
+public class NetworkTopologyStrategyTest extends CassandraTestBase
 {
     private static final String KEYSPACE = "ks1";
     private static final Logger logger = LoggerFactory.getLogger(NetworkTopologyStrategyTest.class);
-
-    @BeforeClass
-    public static void setupDD()
-    {
-        DatabaseDescriptor.daemonInitialization();
-        DatabaseDescriptor.setPartitionerUnsafe(OrderPreservingPartitioner.instance);
-        DatabaseDescriptor.setTransientReplicationEnabledUnsafe(true);
-        ClusterMetadataService.setInstance(ClusterMetadataTestHelper.instanceForTest());
-    }
 
     @After
     public void teardown()
@@ -76,10 +87,9 @@ public class NetworkTopologyStrategyTest
     }
 
     @Test
+    @UseOrderPreservingPartitioner
     public void testProperties() throws IOException, ConfigurationException
     {
-        IEndpointSnitch snitch = new PropertyFileSnitch();
-        DatabaseDescriptor.setEndpointSnitch(snitch);
         createDummyTokens(true);
 
         ClusterMetadataTestHelper.createKeyspace("CREATE KEYSPACE " + KEYSPACE + " WITH REPLICATION = {" +
@@ -102,10 +112,9 @@ public class NetworkTopologyStrategyTest
     }
 
     @Test
+    @UseOrderPreservingPartitioner
     public void testPropertiesWithEmptyDC() throws IOException, ConfigurationException
     {
-        IEndpointSnitch snitch = new PropertyFileSnitch();
-        DatabaseDescriptor.setEndpointSnitch(snitch);
         createDummyTokens(false);
 
         Map<String, String> configOptions = new HashMap<>();
@@ -126,14 +135,12 @@ public class NetworkTopologyStrategyTest
     }
 
     @Test
+    @UseOrderPreservingPartitioner
     public void testLargeCluster() throws UnknownHostException, ConfigurationException
     {
         int[] dcRacks = new int[]{2, 4, 8};
         int[] dcEndpoints = new int[]{128, 256, 512};
         int[] dcReplication = new int[]{2, 6, 6};
-
-        IEndpointSnitch snitch = new RackInferringSnitch();
-        DatabaseDescriptor.setEndpointSnitch(snitch);
 
         Map<String, String> configOptions = new HashMap<String, String>();
         Multimap<InetAddressAndPort, Token> tokens = HashMultimap.create();
@@ -152,7 +159,8 @@ public class NetworkTopologyStrategyTest
                     StringToken token = new StringToken(String.format("%02x%02x%02x", ep, rack, dc));
                     logger.debug("adding node {} at {}", address, token);
                     tokens.put(address, token);
-                    ClusterMetadataTestHelper.addEndpoint(address, token, snitch.getDatacenter(address), snitch.getRack(address));
+                    Location location = RackInferringSnitch.inferLocation(address);
+                    ClusterMetadataTestHelper.addEndpoint(address, token, location.datacenter, location.rack);
                 }
             }
         }
@@ -203,39 +211,49 @@ public class NetworkTopologyStrategyTest
     }
 
     @Test
+    @UseMurmur3Partitioner
     public void testCalculateEndpoints() throws UnknownHostException
     {
         final int NODES = 100;
         final int VNODES = 64;
         final int RUNS = 10;
-        try (WithPartitioner m3p = new WithPartitioner(Murmur3Partitioner.instance))
+        Map<String, Integer> datacenters = ImmutableMap.of("rf1", 1, "rf3", 3, "rf5_1", 5, "rf5_2", 5, "rf5_3", 5);
+        List<InetAddressAndPort> nodes = new ArrayList<>(NODES);
+        for (byte i = 0; i < NODES; ++i)
+            nodes.add(InetAddressAndPort.getByAddress(new byte[]{ 127, 0, 0, i }));
+        for (int run = 0; run < RUNS; ++run)
         {
-            Map<String, Integer> datacenters = ImmutableMap.of("rf1", 1, "rf3", 3, "rf5_1", 5, "rf5_2", 5, "rf5_3", 5);
-            List<InetAddressAndPort> nodes = new ArrayList<>(NODES);
-            for (byte i = 0; i < NODES; ++i)
-                nodes.add(InetAddressAndPort.getByAddress(new byte[]{ 127, 0, 0, i }));
-            for (int run = 0; run < RUNS; ++run)
-            {
-                ServerTestUtils.resetCMS();
-                Random rand = new Random(run);
-                IEndpointSnitch snitch = generateSnitch(datacenters, nodes, rand);
-                DatabaseDescriptor.setEndpointSnitch(snitch);
+            ServerTestUtils.resetCMS();
+            Random rand = new Random(run);
+            Locator locator = generateLocator(datacenters, nodes, rand);
 
-                for (int i = 0; i < NODES; ++i)  // Nodes
+            for (int i = 0; i < NODES; ++i)  // Nodes
+            {
+                Set<Token> tokens = new HashSet<>();
+                while (tokens.size() < VNODES) // tokens/vnodes per node
                 {
-                    Set<Token> tokens = new HashSet<>();
-                    while (tokens.size() < VNODES) // tokens/vnodes per node
-                    {
-                        tokens.add(Murmur3Partitioner.instance.getRandomToken(rand));
-                    }
-                    ClusterMetadataTestHelper.addEndpoint(nodes.get(i), tokens, snitch.getDatacenter(nodes.get(i)), snitch.getRack(nodes.get(i)));
+                    tokens.add(Murmur3Partitioner.instance.getRandomToken(rand));
                 }
-                testEquivalence(ClusterMetadata.current(), snitch, datacenters, rand);
+                // Here we fake the registration status because we want all the nodes to be registered in cluster
+                // metadata using the locations we setup in generateLocator. This registration occurs as a part of
+                // the addEndpoint call here and behaves as expected for all nodes _except_ the one with the address
+                // which matches the local broadcast address (i.e. 127.0.0.1, which is #2 in the list of nodes).
+                // The location we want this to be registered with is {DC: rf5_1, rack: 3}, but while
+                // RegistrationStatus.instance indicates that the node is yet to be registered, the Locator will
+                // correctly return the initialization location obtained from
+                // DatabaseDescriptor::getInitialLocationProvider, which ultimately resolves to
+                // SimpleLocationProvider (because test/conf/cassandra.yaml specifies use of SimpleSnitch) and so
+                // we register that one node with the location {DC: datacenter1, rack: rack1}.
+                // This is purely an artefact of the contrived testing setup and in more realistic scenarios,
+                // including the majority of tests, isn't an issue.
+                RegistrationStatus.instance.onRegistration();
+                ClusterMetadataTestHelper.addEndpoint(nodes.get(i), tokens, locator.location(nodes.get(i)));
             }
+            testEquivalence(ClusterMetadata.current(), locator, datacenters, rand);
         }
     }
 
-    void testEquivalence(ClusterMetadata metadata, IEndpointSnitch snitch, Map<String, Integer> datacenters, Random rand)
+    void testEquivalence(ClusterMetadata metadata, Locator locator, Map<String, Integer> datacenters, Random rand)
     {
         NetworkTopologyStrategy nts = new NetworkTopologyStrategy("ks",
                                                                   datacenters.entrySet()
@@ -244,7 +262,7 @@ public class NetworkTopologyStrategyTest
         for (int i=0; i<1000; ++i)
         {
             Token token = Murmur3Partitioner.instance.getRandomToken(rand);
-            List<InetAddressAndPort> expected = calculateNaturalEndpoints(token, metadata, datacenters, snitch);
+            List<InetAddressAndPort> expected = calculateNaturalEndpoints(token, metadata, datacenters, locator);
             List<InetAddressAndPort> actual = new ArrayList<>(nts.calculateNaturalReplicas(token, metadata).endpoints());
             if (endpointsDiffer(expected, actual))
             {
@@ -270,10 +288,11 @@ public class NetworkTopologyStrategyTest
         return !s1.equals(s2);
     }
 
-    IEndpointSnitch generateSnitch(Map<String, Integer> datacenters, Collection<InetAddressAndPort> nodes, Random rand)
+    Locator generateLocator(Map<String, Integer> datacenters, Collection<InetAddressAndPort> nodes, Random rand)
     {
-        final Map<InetAddressAndPort, String> nodeToRack = new HashMap<>();
-        final Map<InetAddressAndPort, String> nodeToDC = new HashMap<>();
+        final Map<NodeId, String> nodeToRack = new HashMap<>();
+        final Map<NodeId, String> nodeToDC = new HashMap<>();
+        final Map<InetAddressAndPort, NodeId> epToId = new HashMap<>();
         Map<String, List<String>> racksPerDC = new HashMap<>();
         datacenters.forEach((dc, rf) -> racksPerDC.put(dc, randomRacks(rf, rand)));
         int rf = datacenters.values().stream().mapToInt(x -> x).sum();
@@ -285,27 +304,33 @@ public class NetworkTopologyStrategyTest
                 dcs[pos++] = dce.getKey();
         }
 
+        int id = 0;
         for (InetAddressAndPort node : nodes)
         {
             String dc = dcs[rand.nextInt(rf)];
             List<String> racks = racksPerDC.get(dc);
             String rack = racks.get(rand.nextInt(racks.size()));
-            nodeToRack.put(node, rack);
-            nodeToDC.put(node, dc);
+            NodeId nodeId = new NodeId(++id);
+            nodeToRack.put(nodeId, rack);
+            nodeToDC.put(nodeId, dc);
+            epToId.put(node, nodeId);
         }
 
-        return new AbstractNetworkTopologySnitch()
+        Directory dir = new Directory()
         {
-            public String getRack(InetAddressAndPort endpoint)
+            @Override
+            public NodeId peerId(InetAddressAndPort endpoint)
             {
-                return nodeToRack.get(endpoint);
+                return epToId.get(endpoint);
             }
 
-            public String getDatacenter(InetAddressAndPort endpoint)
+            @Override
+            public Location location(NodeId id)
             {
-                return nodeToDC.get(endpoint);
+                return new Location(nodeToDC.get(id), nodeToRack.get(id));
             }
         };
+        return Locator.usingDirectory(dir);
     }
 
     private List<String> randomRacks(int rf, Random rand)
@@ -318,7 +343,7 @@ public class NetworkTopologyStrategyTest
     }
 
     // Copy of older endpoints calculation algorithm for comparison
-    public static List<InetAddressAndPort> calculateNaturalEndpoints(Token searchToken, ClusterMetadata metadata, Map<String, Integer> datacenters, IEndpointSnitch snitch)
+    public static List<InetAddressAndPort> calculateNaturalEndpoints(Token searchToken, ClusterMetadata metadata, Map<String, Integer> datacenters, Locator locator)
     {
         // we want to preserve insertion order so that the first added endpoint becomes primary
         Set<InetAddressAndPort> replicas = new LinkedHashSet<>();
@@ -349,7 +374,8 @@ public class NetworkTopologyStrategyTest
         {
             Token next = tokenIter.next();
             InetAddressAndPort ep = metadata.directory.endpoint(metadata.tokenMap.owner(next));
-            String dc = snitch.getDatacenter(ep);
+            Location location = locator.location(ep);
+            String dc = location.datacenter;
             // have we already found all replicas for this dc?
             if (!datacenters.containsKey(dc) || hasSufficientReplicas(dc, dcReplicas, allEndpoints, datacenters))
                 continue;
@@ -361,7 +387,7 @@ public class NetworkTopologyStrategyTest
             }
             else
             {
-                String rack = snitch.getRack(ep);
+                String rack = location.rack;
                 // is this a new rack?
                 if (seenRacks.get(dc).contains(rack))
                 {
@@ -420,38 +446,32 @@ public class NetworkTopologyStrategyTest
     }
 
     @Test
+    @UseMurmur3Partitioner
     public void testTransientReplica() throws Exception
     {
-        try (WithPartitioner m3p = new WithPartitioner(Murmur3Partitioner.instance))
-        {
-            IEndpointSnitch snitch = new SimpleSnitch();
-            DatabaseDescriptor.setEndpointSnitch(snitch);
+        List<InetAddressAndPort> endpoints = Lists.newArrayList(InetAddressAndPort.getByName("127.0.0.1"),
+                                                                InetAddressAndPort.getByName("127.0.0.2"),
+                                                                InetAddressAndPort.getByName("127.0.0.3"),
+                                                                InetAddressAndPort.getByName("127.0.0.4"));
 
-            List<InetAddressAndPort> endpoints = Lists.newArrayList(InetAddressAndPort.getByName("127.0.0.1"),
-                                                                    InetAddressAndPort.getByName("127.0.0.2"),
-                                                                    InetAddressAndPort.getByName("127.0.0.3"),
-                                                                    InetAddressAndPort.getByName("127.0.0.4"));
+        ClusterMetadataTestHelper.addEndpoint(endpoints.get(0), tk(100), LOCATION);
+        ClusterMetadataTestHelper.addEndpoint(endpoints.get(1), tk(200), LOCATION);
+        ClusterMetadataTestHelper.addEndpoint(endpoints.get(2), tk(300), LOCATION);
+        ClusterMetadataTestHelper.addEndpoint(endpoints.get(3), tk(400), LOCATION);
 
-            ClusterMetadataTestHelper.addEndpoint(endpoints.get(0), tk(100), SimpleSnitch.DATA_CENTER_NAME, SimpleSnitch.RACK_NAME);
-            ClusterMetadataTestHelper.addEndpoint(endpoints.get(1), tk(200), SimpleSnitch.DATA_CENTER_NAME, SimpleSnitch.RACK_NAME);
-            ClusterMetadataTestHelper.addEndpoint(endpoints.get(2), tk(300), SimpleSnitch.DATA_CENTER_NAME, SimpleSnitch.RACK_NAME);
-            ClusterMetadataTestHelper.addEndpoint(endpoints.get(3), tk(400), SimpleSnitch.DATA_CENTER_NAME, SimpleSnitch.RACK_NAME);
-
-            Map<String, String> configOptions = new HashMap<>();
-            configOptions.put(SimpleSnitch.DATA_CENTER_NAME, "3/1");
-            NetworkTopologyStrategy strategy = new NetworkTopologyStrategy(KEYSPACE, configOptions);
-
-            Util.assertRCEquals(EndpointsForRange.of(fullReplica(endpoints.get(0), range(400, 100)),
-                                                     fullReplica(endpoints.get(1), range(400, 100)),
-                                                     transientReplica(endpoints.get(2), range(400, 100))),
-                                strategy.calculateNaturalReplicas(tk(99), ClusterMetadata.current()));
+        Map<String, String> configOptions = new HashMap<>();
+        configOptions.put(LOCATION.datacenter, "3/1");
+        NetworkTopologyStrategy strategy = new NetworkTopologyStrategy(KEYSPACE, configOptions);
+        Util.assertRCEquals(EndpointsForRange.of(fullReplica(endpoints.get(0), range(400, 100)),
+                                                 fullReplica(endpoints.get(1), range(400, 100)),
+                                                 transientReplica(endpoints.get(2), range(400, 100))),
+                            strategy.calculateNaturalReplicas(tk(99), ClusterMetadata.current()));
 
 
-            Util.assertRCEquals(EndpointsForRange.of(fullReplica(endpoints.get(1), range(100, 200)),
-                                                     fullReplica(endpoints.get(2), range(100, 200)),
-                                                     transientReplica(endpoints.get(3), range(100, 200))),
-                                strategy.calculateNaturalReplicas(tk(101), ClusterMetadata.current()));
-        }
+        Util.assertRCEquals(EndpointsForRange.of(fullReplica(endpoints.get(1), range(100, 200)),
+                                                 fullReplica(endpoints.get(2), range(100, 200)),
+                                                 transientReplica(endpoints.get(3), range(100, 200))),
+                            strategy.calculateNaturalReplicas(tk(101), ClusterMetadata.current()));
     }
 
     @Rule
@@ -471,6 +491,7 @@ public class NetworkTopologyStrategyTest
     }
 
     @Test
+    @UseOrderPreservingPartitioner
     public void shouldWarnOnHigherReplicationFactorThanNodesInDC()
     {
         HashMap<String, String> configOptions = new HashMap<>();

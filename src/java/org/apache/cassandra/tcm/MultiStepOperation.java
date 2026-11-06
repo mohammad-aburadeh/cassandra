@@ -19,17 +19,21 @@
 package org.apache.cassandra.tcm;
 
 import java.util.List;
+import java.util.Set;
 
 import com.google.common.collect.ImmutableSet;
 
+import org.apache.cassandra.tcm.membership.Directory;
+import org.apache.cassandra.tcm.membership.NodeId;
 import org.apache.cassandra.tcm.sequences.AddToCMS;
 import org.apache.cassandra.tcm.sequences.BootstrapAndJoin;
 import org.apache.cassandra.tcm.sequences.BootstrapAndReplace;
+import org.apache.cassandra.tcm.sequences.DropAccordTable;
 import org.apache.cassandra.tcm.sequences.LockedRanges;
 import org.apache.cassandra.tcm.sequences.Move;
+import org.apache.cassandra.tcm.sequences.ProgressBarrier;
 import org.apache.cassandra.tcm.sequences.ReconfigureCMS;
 import org.apache.cassandra.tcm.sequences.SequenceState;
-import org.apache.cassandra.tcm.sequences.ProgressBarrier;
 import org.apache.cassandra.tcm.sequences.UnbootstrapAndLeave;
 import org.apache.cassandra.tcm.serialization.AsymmetricMetadataSerializer;
 import org.apache.cassandra.tcm.serialization.MetadataSerializer;
@@ -40,7 +44,7 @@ import org.apache.cassandra.tcm.serialization.MetadataSerializer;
  * For example, in order to join, the joining node has to execute the following steps:
  *   * PrepareJoin, which introduces node's tokens, but makes no changes to range ownership, and creates BootstrapAndJoin
  *     in-progress sequence
- *   * StartJoin, which adds the bootstrapping node to the write placements for the ranges it gains
+ *   * StartJoin, which adds the bootstrapping node to the write placements for  the ranges it gains
  *   * MidJoin, which adds the bootstrapping node to the read placements for the ranges it has gained, and removes
  *     owners of these ranges from the read placements
  *   * FinishJoin, which removes owners of the gained ranges from the write placements.
@@ -67,7 +71,8 @@ public abstract class MultiStepOperation<CONTEXT>
         LEAVE(UnbootstrapAndLeave.serializer),
         REMOVE(UnbootstrapAndLeave.serializer),
 
-        RECONFIGURE_CMS(ReconfigureCMS.serializer)
+        RECONFIGURE_CMS(ReconfigureCMS.serializer),
+        DROP_ACCORD_TABLE(DropAccordTable.serializer),
         ;
 
         public final AsymmetricMetadataSerializer<MultiStepOperation<?>, ? extends MultiStepOperation<?>> serializer;
@@ -126,7 +131,7 @@ public abstract class MultiStepOperation<CONTEXT>
 
     /**
      * Returns the {@link Transformation.Kind} of the next step due to be executed in the sequence. Used when executing
-     * a {@link Transformation} which is part of a sequence (specifically, subclasses of
+     * a {@link Transformation} which is part of a sequence (often, this is an implementation of
      * {@link org.apache.cassandra.tcm.transformations.ApplyPlacementDeltas}) to validate that it is being applied at
      * the correct point (i.e. that the type of the transform matches the expected next)
      * matches the If all steps
@@ -152,6 +157,17 @@ public abstract class MultiStepOperation<CONTEXT>
      * Apply the remaining steps of this MSO - resulting metadata will have epoch = metadata.epoch + 1
      */
     public abstract Transformation.Result applyTo(ClusterMetadata metadata);
+
+    /**
+     * Return the id of any peer known to be involved in the execution of the operation.
+     * For example, in the case of a new node bootstrapping this would include all current and proposed replicas of the
+     * affected ranges.
+     * Important: this currently requires a Directory to be supplied as many MSO implementations are endpoint-centric
+     * The directory is used to convert endpoints to node ids, but this will become unnecessary as placements & deltas
+     * evolve away from endpoints to use ids directly.
+     * @return Node ids of the peers involved in the operation
+     */
+    public abstract Set<NodeId> affectedPeers(Directory directory);
 
     /**
      * Helper method for the standard applyTo implementations where we just execute a list of transformations, starting at `next`

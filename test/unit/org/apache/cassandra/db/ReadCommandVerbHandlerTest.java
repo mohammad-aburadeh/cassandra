@@ -92,7 +92,7 @@ public class ReadCommandVerbHandlerTest
     {
         MessagingService.instance().inboundSink.clear();
         MessagingService.instance().outboundSink.clear();
-        MessagingService.instance().outboundSink.add((message, to) -> false);
+        MessagingService.instance().outboundSink.add((message, to, type) -> false);
         MessagingService.instance().inboundSink.add((message) -> false);
 
         handler = new ReadCommandVerbHandler();
@@ -173,6 +173,7 @@ public class ReadCommandVerbHandlerTest
                   false,
                   0,
                   false,
+                  PotentialTxnConflicts.DISALLOW,
                   metadata,
                   FBUtilities.nowInSeconds(),
                   ColumnFilter.all(metadata),

@@ -30,8 +30,11 @@ import java.util.regex.MatchResult;
 import java.util.regex.Pattern;
 
 import com.google.common.annotations.VisibleForTesting;
+
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+
+import accord.topology.EpochReady;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.Keyspace;
@@ -44,13 +47,17 @@ import org.apache.cassandra.locator.RangesAtEndpoint;
 import org.apache.cassandra.locator.Replica;
 import org.apache.cassandra.schema.ReplicationParams;
 import org.apache.cassandra.schema.Schema;
+import org.apache.cassandra.service.accord.AccordService;
 import org.apache.cassandra.streaming.StreamOperation;
+import org.apache.cassandra.streaming.StreamResultFuture;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.ownership.DataPlacement;
-import org.apache.cassandra.tcm.ownership.DataPlacements;
 import org.apache.cassandra.tcm.ownership.MovementMap;
+import org.apache.cassandra.utils.concurrent.Future;
+import org.apache.cassandra.utils.concurrent.FutureCombiner;
 import org.apache.cassandra.utils.concurrent.UncheckedInterruptedException;
 
+import static org.apache.cassandra.schema.SchemaConstants.METADATA_KEYSPACE_NAME;
 import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
 
 public class Rebuild
@@ -104,17 +111,18 @@ public class Rebuild
             RangeStreamer streamer = new RangeStreamer(metadata,
                                                        StreamOperation.REBUILD,
                                                        false, // no strict consistency when rebuilding
-                                                       DatabaseDescriptor.getEndpointSnitch(),
+                                                       DatabaseDescriptor.getNodeProximity(),
                                                        StorageService.instance.streamStateStore,
                                                        false,
                                                        DatabaseDescriptor.getStreamingConnectionsPerHost(),
                                                        rebuildMovements,
-                                                       null);
+                                                       null,
+                                                       true);
             if (sourceDc != null)
-                streamer.addSourceFilter(new RangeStreamer.SingleDatacenterFilter(DatabaseDescriptor.getEndpointSnitch(), sourceDc));
+                streamer.addSourceFilter(new RangeStreamer.SingleDatacenterFilter(metadata.locator, sourceDc));
 
             if (excludeLocalDatacenterNodes)
-                streamer.addSourceFilter(new RangeStreamer.ExcludeLocalDatacenterFilter(DatabaseDescriptor.getEndpointSnitch()));
+                streamer.addSourceFilter(new RangeStreamer.ExcludeLocalDatacenterFilter(metadata.locator));
 
             if (keyspace == null)
             {
@@ -153,7 +161,13 @@ public class Rebuild
                 streamer.addKeyspaceToFetch(keyspace);
             }
 
-            streamer.fetchAsync().get();
+            StreamResultFuture streamResult = streamer.fetchAsync();
+
+            Future<?> accordReady = AccordService.instance().epochReadyFor(metadata, EpochReady::reads);
+            Future<?> ready = FutureCombiner.allOf(streamResult, accordReady);
+
+            // wait for result
+            ready.get();
         }
         catch (InterruptedException e)
         {
@@ -218,21 +232,23 @@ public class Rebuild
     private static MovementMap movementMap(ClusterMetadata metadata, String keyspace, String tokens)
     {
         MovementMap.Builder movementMapBuilder = MovementMap.builder();
-        DataPlacements placements = metadata.placements;
         if (keyspace == null)
         {
-            placements.forEach((params, placement) -> movementMapBuilder.put(params, addMovementsForParams(placement, null)));
+            metadata.placements().forEach((params, placement) -> movementMapBuilder.put(params, addMovementsForParams(placement, null)));
+            // Special case to include the system metadata keyspace
+            ReplicationParams metaParams = Keyspace.open(METADATA_KEYSPACE_NAME).getMetadata().params.replication;
+            movementMapBuilder.put(metaParams, addMovementsForParams(metadata.placement(metaParams), null));
         }
         else if (tokens == null)
         {
             ReplicationParams params = Keyspace.open(keyspace).getMetadata().params.replication;
-            movementMapBuilder.put(params, addMovementsForParams(placements.get(params), null));
+            movementMapBuilder.put(params, addMovementsForParams(metadata.placement(params), null));
         }
         else
         {
             ReplicationParams params = Keyspace.open(keyspace).getMetadata().params.replication;
             RangesAtEndpoint ranges = rangesForRebuildWithTokens(tokens, keyspace);
-            movementMapBuilder.put(params, addMovementsForParams(placements.get(params), ranges));
+            movementMapBuilder.put(params, addMovementsForParams(metadata.placement(params), ranges));
         }
         return movementMapBuilder.build();
     }

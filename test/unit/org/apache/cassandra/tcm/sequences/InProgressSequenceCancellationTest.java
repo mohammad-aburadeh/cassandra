@@ -19,13 +19,14 @@
 package org.apache.cassandra.tcm.sequences;
 
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.Random;
 import java.util.Set;
 
 import com.google.common.collect.ImmutableSet;
+
 import org.junit.BeforeClass;
 import org.junit.Test;
-
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -34,25 +35,22 @@ import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.dht.Token;
-import org.apache.cassandra.locator.EndpointsForRange;
+import org.apache.cassandra.schema.KeyspaceParams;
+import org.apache.cassandra.schema.ReplicationParams;
+import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.tcm.Transformation;
-import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.membership.Directory;
 import org.apache.cassandra.tcm.membership.Location;
 import org.apache.cassandra.tcm.membership.NodeAddresses;
 import org.apache.cassandra.tcm.membership.NodeId;
 import org.apache.cassandra.tcm.membership.NodeState;
 import org.apache.cassandra.tcm.membership.NodeVersion;
-import org.apache.cassandra.tcm.ownership.DataPlacement;
 import org.apache.cassandra.tcm.ownership.DataPlacements;
 import org.apache.cassandra.tcm.ownership.PlacementDeltas;
-import org.apache.cassandra.tcm.ownership.ReplicaGroups;
 import org.apache.cassandra.tcm.transformations.PrepareJoin;
 import org.apache.cassandra.tcm.transformations.PrepareLeave;
 import org.apache.cassandra.tcm.transformations.PrepareReplace;
-import org.apache.cassandra.schema.KeyspaceParams;
-import org.apache.cassandra.schema.ReplicationParams;
 
 import static org.apache.cassandra.tcm.membership.MembershipUtils.nodeAddresses;
 import static org.apache.cassandra.tcm.ownership.OwnershipUtils.deltas;
@@ -99,30 +97,32 @@ public class InProgressSequenceCancellationTest
                                                              KeyspaceParams.simple(5).replication,
                                                              KeyspaceParams.simple(10).replication);
         NodeAddresses addresses = nodeAddresses(random);
-        Directory directory = new Directory().with(addresses, new Location("dc", "rack"));
+        Directory directory = directory(addresses, replication, random);
         NodeId nodeId = directory.peerId(addresses.broadcastAddress);
         LockedRanges.Key key = LockedRanges.keyFor(epoch(random));
         // Initial placements, i.e. state before the sequence was initiated - what we want to return to
-        DataPlacements placements = placements(ranges(random), replication, random);
+        DataPlacements placements = placements(directory, ranges(random), replication, random);
         // Ranges locked by other operations
         LockedRanges locked = lockedRanges(placements, random);
 
         // state of metadata before starting the sequence
+        // note: don't allow epoch to be Epoch.FIRST as this is a
+        // special case for calculating meta strategy placements.
         ClusterMetadata before = metadata(directory).transformer()
                                                     .with(placements)
                                                     .withNodeState(nodeId, NodeState.REGISTERED)
                                                     .with(locked)
-                                                    .build().metadata;
+                                                    .build().metadata.forceEpoch(epoch(random));
 
         // Placements after PREPARE_JOIN
-        DataPlacements afterPrepare = placements(ranges(random), replication, random);
-        PlacementDeltas prepareDeltas = deltas(placements, afterPrepare);
+        DataPlacements afterPrepare = placements(directory, ranges(random), replication, random);
+        PlacementDeltas prepareDeltas = deltas(before, placements, afterPrepare);
         // Placements after START_JOIN
-        DataPlacements afterStart = placements(ranges(random), replication, random);
-        PlacementDeltas startDeltas = deltas(afterPrepare, afterStart);
+        DataPlacements afterStart = placements(directory, ranges(random), replication, random);
+        PlacementDeltas startDeltas = deltas(before, afterPrepare, afterStart);
         // Placements after MID_JOIN
-        DataPlacements afterMid = placements(ranges(random), replication, random);
-        PlacementDeltas midDeltas = deltas(afterStart, afterMid);
+        DataPlacements afterMid = placements(directory, ranges(random), replication, random);
+        PlacementDeltas midDeltas = deltas(before, afterStart, afterMid);
         // No need to create a deltas or placements for after FINISH_JOIN because it's too late to cancel by then
         PlacementDeltas finishDeltas = PlacementDeltas.empty();
 
@@ -174,27 +174,29 @@ public class InProgressSequenceCancellationTest
                                                              KeyspaceParams.simple(10).replication);
 
         NodeAddresses addresses = nodeAddresses(random);
-        Directory directory = new Directory().with(addresses, new Location("dc", "rack"));
+        Directory directory = directory(addresses, replication, random);
         NodeId nodeId = directory.peerId(addresses.broadcastAddress);
         LockedRanges.Key key = LockedRanges.keyFor(epoch(random));
         // Initial placements, i.e. state before the sequence was initiated - what we want to return to
-        DataPlacements placements = placements(ranges(random), replication, random);
+        DataPlacements placements = placements(directory, ranges(random), replication, random);
         // Ranges locked by other operations
         LockedRanges locked = lockedRanges(placements, random);
         // state of metadata before starting the sequence
+        // note: don't allow epoch to be Epoch.FIRST as this is a
+        // special case for calculating meta strategy placements.
         ClusterMetadata before = metadata(directory).transformer()
                                                     .with(placements)
                                                     .withNodeState(nodeId, NodeState.JOINED)
                                                     .with(locked)
-                                                    .build().metadata;
+                                                    .build().metadata.forceEpoch(epoch(random));
 
 
         // PREPARE_LEAVE does not modify placements, so first transformation is START_LEAVE
-        DataPlacements afterStart = placements(ranges(random), replication, random);
-        PlacementDeltas startDeltas = deltas(placements, afterStart);
+        DataPlacements afterStart = placements(directory, ranges(random), replication, random);
+        PlacementDeltas startDeltas = deltas(before, placements, afterStart);
         // Placements after MID_LEAVE
-        DataPlacements afterMid = placements(ranges(random), replication, random);
-        PlacementDeltas midDeltas = deltas(afterStart, afterMid);
+        DataPlacements afterMid = placements(directory, ranges(random), replication, random);
+        PlacementDeltas midDeltas = deltas(before, afterStart, afterMid);
 
         UnbootstrapAndLeave plan = new UnbootstrapAndLeave(Epoch.EMPTY,
                                                            key,
@@ -240,11 +242,11 @@ public class InProgressSequenceCancellationTest
                                                              KeyspaceParams.simple(10).replication);
 
         NodeAddresses addresses = nodeAddresses(random);
-        Directory directory = new Directory().with(addresses, new Location("dc", "rack"));
+        Directory directory = directory(addresses, replication, random);
         NodeId nodeId = directory.peerId(addresses.broadcastAddress);
         LockedRanges.Key key = LockedRanges.keyFor(epoch(random));
         // Initial placements, i.e. state before the sequence was initiated - what we want to return to
-        DataPlacements placements = placements(ranges(random), replication, random);
+        DataPlacements placements = placements(directory, ranges(random), replication, random);
         // Ranges locked by other operations
         LockedRanges locked = lockedRanges(placements, random);
         // State of metadata before starting the sequence
@@ -269,11 +271,11 @@ public class InProgressSequenceCancellationTest
         before = before.transformer().join(replacedId).build().metadata;
 
         // PREPARE_REPLACE does not modify placements, so first transformation is START_REPLACE
-        DataPlacements afterStart = placements(ranges(random), replication, random);
-        PlacementDeltas startDeltas = deltas(placements, afterStart);
+        DataPlacements afterStart = placements(directory, ranges(random), replication, random);
+        PlacementDeltas startDeltas = deltas(before, placements, afterStart);
         // Placements after MID_REPLACE
-        DataPlacements afterMid = placements(ranges(random), replication, random);
-        PlacementDeltas midDeltas = deltas(afterStart, afterMid);
+        DataPlacements afterMid = placements(directory, ranges(random), replication, random);
+        PlacementDeltas midDeltas = deltas(before, afterStart, afterMid);
 
         BootstrapAndReplace plan = new BootstrapAndReplace(Epoch.EMPTY,
                                                            key,
@@ -302,43 +304,36 @@ public class InProgressSequenceCancellationTest
         assertEquals(plan, after.inProgressSequences.get(nodeId));
     }
 
+    /*
+     * deltas are now NodeId based while placements are still endpoint based, so we need to have all endpoints
+     * in the placements registered in the directory
+     */
+    public static Directory directory(NodeAddresses addresses, Set<ReplicationParams> replication, Random random)
+    {
+        int totalRf = 0;
+        for (ReplicationParams params : replication)
+            totalRf += Integer.parseInt(params.options.get("replication_factor"));
+        Directory dir = new Directory().with(addresses, new Location("dc", "rack"));
+        Set<NodeAddresses> allEndpoints = new HashSet<>();
+        while (allEndpoints.size() < totalRf)
+            allEndpoints.add(nodeAddresses(random));
+
+        for (NodeAddresses address : allEndpoints)
+            if (!dir.isRegistered(address.broadcastAddress))
+                dir = dir.with(address, new Location("dc", "rack"));
+        return dir;
+    }
+
     private void assertRelevantMetadata(ClusterMetadata first, ClusterMetadata second)
     {
-        assertPlacementsEquivalent(first.placements, second.placements);
-        assertTrue(first.directory.isEquivalent(second.directory));
-        assertTrue(first.tokenMap.isEquivalent(second.tokenMap));
+        assertTrue(first.placements().equivalentTo(second.placements()));
+        assertTrue(first.directory.equivalentTo(second.directory));
+        assertTrue(first.tokenMap.equivalentTo(second.tokenMap));
         assertEquals(first.lockedRanges.locked.keySet(), second.lockedRanges.locked.keySet());
     }
 
     private static ClusterMetadata metadata(Directory directory)
     {
         return new ClusterMetadata(Murmur3Partitioner.instance, directory);
-    }
-
-    private void assertPlacementsEquivalent(DataPlacements first, DataPlacements second)
-    {
-        assertEquals(first.keys(), second.keys());
-
-        first.asMap().forEach((params, placement) -> {
-            DataPlacement otherPlacement = second.get(params);
-            ReplicaGroups r1 = placement.reads;
-            ReplicaGroups r2 = otherPlacement.reads;
-            assertEquals(r1.ranges, r2.ranges);
-            r1.forEach((range, e1) -> {
-                EndpointsForRange e2 = r2.forRange(range).get();
-                assertEquals(e1.size(),e2.size());
-                assertTrue(e1.get().stream().allMatch(e2::contains));
-            });
-
-            ReplicaGroups w1 = placement.reads;
-            ReplicaGroups w2 = otherPlacement.reads;
-            assertEquals(w1.ranges, w2.ranges);
-            w1.forEach((range, e1) -> {
-                EndpointsForRange e2 = w2.forRange(range).get();
-                assertEquals(e1.size(),e2.size());
-                assertTrue(e1.get().stream().allMatch(e2::contains));
-            });
-
-        });
     }
 }

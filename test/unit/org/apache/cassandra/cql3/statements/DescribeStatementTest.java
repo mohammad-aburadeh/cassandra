@@ -22,15 +22,16 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 
-import com.google.common.collect.ImmutableList;
-import com.google.common.collect.ImmutableMap;
-import org.apache.commons.lang3.ArrayUtils;
-import org.junit.Test;
-
 import com.datastax.driver.core.ResultSet;
 import com.datastax.driver.core.Row;
 import com.datastax.driver.core.SimpleStatement;
 import com.datastax.driver.core.exceptions.InvalidQueryException;
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
+
+import org.apache.commons.lang3.ArrayUtils;
+import org.junit.Test;
+
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.cql3.CqlBuilder;
@@ -45,6 +46,7 @@ import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.transport.ProtocolVersion;
 
 import static java.lang.String.format;
+import static org.apache.cassandra.schema.SchemaConstants.ACCORD_KEYSPACE_NAME;
 import static org.apache.cassandra.schema.SchemaConstants.AUTH_KEYSPACE_NAME;
 import static org.apache.cassandra.schema.SchemaConstants.DISTRIBUTED_KEYSPACE_NAME;
 import static org.apache.cassandra.schema.SchemaConstants.METADATA_KEYSPACE_NAME;
@@ -53,6 +55,8 @@ import static org.apache.cassandra.schema.SchemaConstants.SYSTEM_KEYSPACE_NAME;
 import static org.apache.cassandra.schema.SchemaConstants.TRACE_KEYSPACE_NAME;
 import static org.apache.cassandra.schema.SchemaConstants.VIRTUAL_SCHEMA;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
@@ -263,11 +267,25 @@ public class DescribeStatementTest extends CQLTester
                           "    PRIMARY KEY (keyspace_name, table_name, column_name)\n" +
                           ") WITH CLUSTERING ORDER BY (table_name ASC, column_name ASC)\n" +
                           "    AND comment = 'virtual column definitions';\n" +
-                          "*/"));
+                          "*/\n" +
+                          "COMMENT ON TABLE system_virtual_schema.columns IS 'virtual column definitions';"));
     }
 
     @Test
     public void testDescribe() throws Throwable
+    {
+        DatabaseDescriptor.getAutoRepairConfig().setAutoRepairSchedulingEnabled(false);
+        helperTestDescribe();
+    }
+
+    @Test
+    public void testDescribeWithAutoRepair() throws Throwable
+    {
+        DatabaseDescriptor.getAutoRepairConfig().setAutoRepairSchedulingEnabled(true);
+        helperTestDescribe();
+    }
+
+    public void helperTestDescribe() throws Throwable
     {
         try
         {
@@ -289,11 +307,11 @@ public class DescribeStatementTest extends CQLTester
             row(KEYSPACE, "keyspace", KEYSPACE,
                 "CREATE KEYSPACE " + KEYSPACE +
                 " WITH replication = {'class': 'SimpleStrategy', 'replication_factor': '1'}" +
-                "  AND durable_writes = true;"),
+                "  AND durable_writes = true  AND fast_path = 'simple';"),
             row(KEYSPACE_PER_TEST, "keyspace", KEYSPACE_PER_TEST,
                 "CREATE KEYSPACE " + KEYSPACE_PER_TEST +
                 " WITH replication = {'class': 'SimpleStrategy', 'replication_factor': '1'}" +
-                "  AND durable_writes = true;"),
+                "  AND durable_writes = true  AND fast_path = 'simple';"),
             row("test", "keyspace", "test", keyspaceOutput()),
             row("test", "table", "has_all_types", allTypesTable()),
             row("test", "table", "\"Test\"", testTableOutput()),
@@ -312,6 +330,7 @@ public class DescribeStatementTest extends CQLTester
             Object[][] testKeyspacesOutput = rows(row(KEYSPACE, "keyspace", KEYSPACE),
                                                   row(KEYSPACE_PER_TEST, "keyspace", KEYSPACE_PER_TEST),
                                                   row(SYSTEM_KEYSPACE_NAME, "keyspace", SYSTEM_KEYSPACE_NAME),
+                                                  row(ACCORD_KEYSPACE_NAME, "keyspace", ACCORD_KEYSPACE_NAME),
                                                   row(AUTH_KEYSPACE_NAME, "keyspace", AUTH_KEYSPACE_NAME),
                                                   row(METADATA_KEYSPACE_NAME, "keyspace", METADATA_KEYSPACE_NAME),
                                                   row(DISTRIBUTED_KEYSPACE_NAME, "keyspace", DISTRIBUTED_KEYSPACE_NAME),
@@ -451,12 +470,12 @@ public class DescribeStatementTest extends CQLTester
             assertRowsNet(executeDescribeNet(describeKeyword + " CLUSTER"),
                           row("Test Cluster",
                               trimIfPresent(DatabaseDescriptor.getPartitionerName(), "org.apache.cassandra.dht."),
-                              DatabaseDescriptor.getEndpointSnitch().getClass().getName()));
+                              DatabaseDescriptor.getNodeProximity().getClass().getName()));
 
             assertRowsNet(executeDescribeNet("system_virtual_schema", describeKeyword + " CLUSTER"),
                           row("Test Cluster",
                               trimIfPresent(DatabaseDescriptor.getPartitionerName(), "org.apache.cassandra.dht."),
-                              DatabaseDescriptor.getEndpointSnitch().getClass().getName()));
+                              DatabaseDescriptor.getNodeProximity().getClass().getName()));
         }
         ClusterMetadata metadata = ClusterMetadata.current();
         Token token = metadata.tokenMap.tokens().get(0);
@@ -465,7 +484,7 @@ public class DescribeStatementTest extends CQLTester
         assertRowsNet(executeDescribeNet(KEYSPACE_PER_TEST, "DESCRIBE CLUSTER"),
                       row("Test Cluster",
                           trimIfPresent(DatabaseDescriptor.getPartitionerName(), "org.apache.cassandra.dht."),
-                          DatabaseDescriptor.getEndpointSnitch().getClass().getName(),
+                          DatabaseDescriptor.getNodeProximity().getClass().getName(),
                           ImmutableMap.of(token.toString(), ImmutableList.of(addressAndPort.toString()))));
     }
 
@@ -492,7 +511,7 @@ public class DescribeStatementTest extends CQLTester
                                       "    v2 int,\n" +
                                       "    v3 int,\n" +
                                       "    PRIMARY KEY ((pk1, pk2), c)\n" +
-                                      ") WITH ID = " + id + "\n" +
+                                      ") WITH ID = " + id.toLongString() + "\n" +
                                       "    AND CLUSTERING ORDER BY (c ASC)\n" +
                                       "    AND " + tableParametersCql();
 
@@ -556,9 +575,9 @@ public class DescribeStatementTest extends CQLTester
 
         try
         {
-
             assertRowsNet(executeDescribeNet("DESCRIBE TABLE " + KEYSPACE_PER_TEST + "." + table),
-                          row(KEYSPACE_PER_TEST, "table", table, tableCreateStatement));
+                          row(KEYSPACE_PER_TEST, "table", table, tableCreateStatement),
+                          row(KEYSPACE_PER_TEST, "materialized_view", "mv", mvCreateStatement));
 
             assertRowsNet(executeDescribeNet("DESCRIBE MATERIALIZED VIEW " + KEYSPACE_PER_TEST + ".mv"),
                           row(KEYSPACE_PER_TEST, "materialized_view", "mv", mvCreateStatement));
@@ -581,7 +600,7 @@ public class DescribeStatementTest extends CQLTester
                                       "    v1 text,\n" +
                                       "    v2 int,\n" +
                                       "    v3 int\n" +
-                                      ") WITH ID = " + id + "\n" +
+                                      ") WITH ID = " + id.toLongString() + "\n" +
                                       "    AND " + tableParametersCql();
 
         assertRowsNet(executeDescribeNet("DESCRIBE TABLE " + KEYSPACE_PER_TEST + "." + table + " WITH INTERNALS"),
@@ -694,7 +713,8 @@ public class DescribeStatementTest extends CQLTester
             assertRowsNet(executeDescribeNet(KEYSPACE_PER_TEST, "DESCRIBE KEYSPACE " + KEYSPACE_PER_TEST),
                           row(KEYSPACE_PER_TEST, "keyspace", KEYSPACE_PER_TEST, "CREATE KEYSPACE " + KEYSPACE_PER_TEST +
                                                                                 " WITH replication = {'class': 'SimpleStrategy', 'replication_factor': '1'}" +
-                                                                                "  AND durable_writes = true;"),
+                                                                                "  AND durable_writes = true" +
+                                                                                "  AND fast_path = 'simple';"),
                           row(KEYSPACE_PER_TEST, "type", type2, "CREATE TYPE " + KEYSPACE_PER_TEST + "." + type2 + " (\n" +
                                                                 "    x text,\n" +
                                                                 "    y text\n" +
@@ -799,7 +819,8 @@ public class DescribeStatementTest extends CQLTester
 
         String expectedKeyspaceStmt = "CREATE KEYSPACE " + KEYSPACE_PER_TEST +
                                       " WITH replication = {'class': 'SimpleStrategy', 'replication_factor': '1'}" +
-                                      "  AND durable_writes = true;";
+                                      "  AND durable_writes = true" +
+                                      "  AND fast_path = 'simple';";
 
         String expectedTableStmt = "CREATE TABLE " + KEYSPACE_PER_TEST + "." + table + " (\n" +
                                    "    id int PRIMARY KEY,\n" +
@@ -820,6 +841,67 @@ public class DescribeStatementTest extends CQLTester
 
         assertRowsNet(executeDescribeNet("DESCRIBE INDEX " + KEYSPACE_PER_TEST + "." + indexWithOptions),
                       row(KEYSPACE_PER_TEST, "index", indexWithOptions, expectedIndexStmtWithOptions));
+    }
+
+    @Test
+    public void testDescribeCreateLikeTable() throws Throwable
+    {
+        requireNetwork();
+        DatabaseDescriptor.setDynamicDataMaskingEnabled(true);
+        String sourceTable = createTable(KEYSPACE_PER_TEST,
+                                        "CREATE TABLE %s (" +
+                                        "  pk1 text, " +
+                                        "  pk2 int MASKED WITH DEFAULT, " +
+                                        "  ck1 int, " +
+                                        "  ck2 double," +
+                                        "  s1 float static, " +
+                                        "  v1 int, " +
+                                        "  v2 int, " +
+                                        "PRIMARY KEY ((pk1, pk2), ck1, ck2 ))");
+        TableMetadata source = getTableMetadata(KEYSPACE_PER_TEST, currentTable());
+        assertNotNull(source);
+        String targetTable = createTableLike("CREATE TABLE %s LIKE %s", sourceTable, KEYSPACE_PER_TEST, KEYSPACE_PER_TEST);
+        TableMetadata target = getTableMetadata(KEYSPACE_PER_TEST, currentTable());
+        assertNotNull(target);
+        assertTrue(equalsWithoutTableNameAndDropCns(source, target, true, true, true));
+        assertNotEquals(source.id, target.id);
+        assertNotEquals(source.name, target.name);
+
+        String sourceTableCreateStatement = "CREATE TABLE " + KEYSPACE_PER_TEST + "." + sourceTable + " (\n" +
+                                            "    pk1 text,\n" +
+                                            "    pk2 int MASKED WITH system.mask_default(),\n" +
+                                            "    ck1 int,\n" +
+                                            "    ck2 double,\n" +
+                                            "    s1 float static,\n" +
+                                            "    v1 int,\n" +
+                                            "    v2 int,\n" +
+                                            "    PRIMARY KEY ((pk1, pk2), ck1, ck2)\n" +
+                                            ") WITH ID = " + source.id.toLongString() + "\n" +
+                                            "    AND CLUSTERING ORDER BY (ck1 ASC, ck2 ASC)\n" +
+                                            "    AND " + tableParametersCql();
+        String targetTableCreateStatement = "CREATE TABLE " + KEYSPACE_PER_TEST + "." + targetTable + " (\n" +
+                                            "    pk1 text,\n" +
+                                            "    pk2 int MASKED WITH system.mask_default(),\n" +
+                                            "    ck1 int,\n" +
+                                            "    ck2 double,\n" +
+                                            "    s1 float static,\n" +
+                                            "    v1 int,\n" +
+                                            "    v2 int,\n" +
+                                            "    PRIMARY KEY ((pk1, pk2), ck1, ck2)\n" +
+                                            ") WITH ID = " + target.id.toLongString() + "\n" +
+                                            "    AND CLUSTERING ORDER BY (ck1 ASC, ck2 ASC)\n" +
+                                            "    AND " + tableParametersCql();
+
+        assertRowsNet(executeDescribeNet("DESCRIBE TABLE " + KEYSPACE_PER_TEST + "." + sourceTable + " WITH INTERNALS"),
+                      row(KEYSPACE_PER_TEST,
+                          "table",
+                          sourceTable,
+                          sourceTableCreateStatement));
+        assertRowsNet(executeDescribeNet("DESCRIBE TABLE " + KEYSPACE_PER_TEST + "." + targetTable + " WITH INTERNALS"),
+                      row(KEYSPACE_PER_TEST,
+                          "table",
+                          targetTable,
+                          targetTableCreateStatement));
     }
 
     @Test
@@ -853,7 +935,7 @@ public class DescribeStatementTest extends CQLTester
                                       "    v1 text,\n" +
                                       "    v2 text MASKED WITH system.mask_inner(1, null),\n" +
                                       "    PRIMARY KEY ((pk1, pk2), ck1, ck2)\n" +
-                                      ") WITH ID = " + tableMetadata.id + "\n" +
+                                      ") WITH ID = " + tableMetadata.id.toLongString() + "\n" +
                                       "    AND CLUSTERING ORDER BY (ck1 ASC, ck2 ASC)\n" +
                                       "    AND " + tableParametersCql();
 
@@ -971,6 +1053,174 @@ public class DescribeStatementTest extends CQLTester
         }
     }
 
+    @Test
+    public void testDescribeKeyspaceWithCommentsAndSecurityLabels() throws Throwable
+    {
+        try
+        {
+            execute("CREATE KEYSPACE test_comments WITH REPLICATION = {'class' : 'SimpleStrategy', 'replication_factor' : 1}");
+            String describeStatement = "DESCRIBE KEYSPACE test_comments";
+            String dropStatement = "DROP KEYSPACE IF EXISTS test_comments";
+            testDescribeOnSchemaElement("KEYSPACE", "test_comments", describeStatement, dropStatement);
+        }
+        finally
+        {
+            execute("DROP KEYSPACE IF EXISTS test_comments");
+        }
+    }
+
+    @Test
+    public void testDescribeTableWithCommentsAndSecurityLabels() throws Throwable
+    {
+        try
+        {
+            execute("CREATE TABLE " + KEYSPACE_PER_TEST + ".table_comment_test (id int PRIMARY KEY, name text)");
+            testDescribeOnSchemaElement("TABLE",
+                                        KEYSPACE_PER_TEST + ".table_comment_test",
+                                        "DESCRIBE TABLE " + KEYSPACE_PER_TEST + ".table_comment_test",
+                                        "DROP TABLE IF EXISTS " + KEYSPACE_PER_TEST + ".table_comment_test");
+        }
+        finally
+        {
+            execute("DROP TABLE IF EXISTS " + KEYSPACE_PER_TEST + ".table_comment_test");
+        }
+    }
+
+    @Test
+    public void testDescribeColumnWithCommentsAndSecurityLabels() throws Throwable
+    {
+        try
+        {
+            execute("CREATE TABLE " + KEYSPACE_PER_TEST + ".column_test (id int PRIMARY KEY, test_column text)");
+            testDescribeOnSchemaElement("COLUMN",
+                                        KEYSPACE_PER_TEST + ".column_test.test_column",
+                                        "DESCRIBE TABLE " + KEYSPACE_PER_TEST + ".column_test",
+                                        "ALTER TABLE " + KEYSPACE_PER_TEST + ".column_test DROP test_column");
+        }
+        finally
+        {
+            execute("DROP TABLE IF EXISTS " + KEYSPACE_PER_TEST + ".column_test");
+        }
+    }
+
+    @Test
+    public void testDescribeUserTypeWithCommentsAndSecurityLabels() throws Throwable
+    {
+        try
+        {
+            String type = createType(KEYSPACE_PER_TEST, "CREATE TYPE %s (name text, age int, address text)");
+            testDescribeOnSchemaElement("TYPE", KEYSPACE_PER_TEST + "." + type, "DESCRIBE TYPE " + KEYSPACE_PER_TEST + "." + type, "DROP TYPE IF EXISTS " + KEYSPACE_PER_TEST + "." + type);
+        }
+        finally
+        {
+            // Cleanup is handled by the base test class
+        }
+    }
+
+    @Test
+    public void testDescribeUserTypeWithFieldCommentsAndSecurityLabels() throws Throwable
+    {
+        try
+        {
+            String type = createType(KEYSPACE_PER_TEST, "CREATE TYPE %s (latitude double, longitude double)");
+            testDescribeOnSchemaElement("FIELD", KEYSPACE_PER_TEST + "." + type + ".latitude", "DESCRIBE TYPE " + KEYSPACE_PER_TEST + "." + type, "DROP TYPE " + KEYSPACE_PER_TEST + "." + type);
+
+        }
+        finally
+        {
+            // Cleanup is handled by the base test class
+        }
+    }
+
+
+    @Test
+    public void testDescribeEscapesSingleQuotesInKeyspaceComment() throws Throwable
+    {
+        String commentWithQuotes ="a''; DROP KEYSPACE " + KEYSPACE_PER_TEST + ";";
+        execute(String.format("COMMENT ON KEYSPACE %s IS '%s'", KEYSPACE_PER_TEST, commentWithQuotes));
+        String describeOutput = executeDescribeNet("DESCRIBE KEYSPACE " + KEYSPACE_PER_TEST).one().getString("create_statement");
+
+        // Verify that single quotes are properly escaped (doubled) in the output
+        assertTrue("DESCRIBE output should contain escaped single quotes in comment",
+                  describeOutput.contains("COMMENT ON KEYSPACE " + KEYSPACE_PER_TEST + " IS 'a''; DROP KEYSPACE " + KEYSPACE_PER_TEST + ";';"));
+    }
+
+    /**
+     * Helper method to set comment and security label on a schema element and test DESCRIBE output.
+     * Handles special cases for FIELD and COLUMN which don't have their own DESCRIBE commands.
+     */
+    private void testDescribeOnSchemaElement(String objectType, String objectName, String describeCommand, String dropStatement) throws Throwable
+    {
+        String commentStatement = String.format("COMMENT ON %s %s IS 'testComment'", objectType, objectName);
+        String securitylabelStatement = String.format("SECURITY LABEL ON %s %s IS 'sensitive'", objectType, objectName);
+
+        testSetCommentAndLabel(describeCommand, commentStatement, securitylabelStatement);
+        testUnsetCommentAndLabel(describeCommand, objectType, objectName, commentStatement, securitylabelStatement);
+        testDropRemovesCommentAndLabel(objectType, objectName, commentStatement, securitylabelStatement, dropStatement);
+    }
+
+    private void testSetCommentAndLabel(String describeCommand, String commentStatement, String securitylabelStatement) throws Throwable
+    {
+        execute(commentStatement);
+        execute(securitylabelStatement);
+
+        String schema = describeSchemaElement(describeCommand);
+        assertTrue(schema.contains(commentStatement));
+        assertTrue(schema.contains(securitylabelStatement));
+        String fullSchema = describeFullSchema();
+        assertTrue(fullSchema.contains(commentStatement));
+        assertTrue(fullSchema.contains(securitylabelStatement));
+    }
+
+    private void testUnsetCommentAndLabel(String describeCommand, String objectType, String objectName,
+                                          String commentStatement, String securitylabelStatement) throws Throwable
+    {
+        String unsetCommentStatement = String.format("COMMENT ON %s %s IS NULL", objectType, objectName);
+        String unsetSecurityLabelStatement = String.format("SECURITY LABEL ON %s %s IS NULL", objectType, objectName);
+        execute(unsetCommentStatement);
+        execute(unsetSecurityLabelStatement);
+
+        String schema = describeSchemaElement(describeCommand);
+        String fullSchema = describeFullSchema();
+        assertFalse(schema.contains(unsetSecurityLabelStatement));
+        assertFalse(schema.contains(unsetCommentStatement));
+        assertFalse(fullSchema.contains(commentStatement));
+        assertFalse(fullSchema.contains(securitylabelStatement));
+    }
+
+    private void testDropRemovesCommentAndLabel(String objectType, String objectName,
+                                                String commentStatement, String securitylabelStatement,
+                                                String dropStatement) throws Throwable
+    {
+        execute(commentStatement);
+        execute(securitylabelStatement);
+        execute(dropStatement);
+
+        String unsetCommentStatement = String.format("COMMENT ON %s %s IS NULL", objectType, objectName);
+        String unsetSecurityLabelStatement = String.format("SECURITY LABEL ON %s %s IS NULL", objectType, objectName);
+        String fullSchema = describeFullSchema();
+        assertFalse(fullSchema.contains(unsetSecurityLabelStatement));
+        assertFalse(fullSchema.contains(unsetCommentStatement));
+        assertFalse(fullSchema.contains(commentStatement));
+        assertFalse(fullSchema.contains(securitylabelStatement));
+    }
+
+    private String describeSchemaElement(String describeCommand) throws Throwable
+    {
+        return executeDescribeNet(describeCommand).one().getString("create_statement");
+    }
+
+    private String describeFullSchema() throws Throwable
+    {
+        ResultSet result = executeDescribeNet("DESCRIBE SCHEMA");
+        StringBuilder fullSchema = new StringBuilder();
+        for (Row row : result.all())
+        {
+            fullSchema.append(row.getString("create_statement")).append("\n");
+        }
+        return fullSchema.toString();
+    }
+
     private static String allTypesTable()
     {
         return "CREATE TABLE test.has_all_types (\n" +
@@ -1056,25 +1306,62 @@ public class DescribeStatementTest extends CQLTester
 
     private static String tableParametersCql()
     {
-        return "additional_write_policy = '99p'\n" +
-               "    AND allow_auto_snapshot = true\n" +
-               "    AND bloom_filter_fp_chance = 0.01\n" +
-               "    AND caching = {'keys': 'ALL', 'rows_per_partition': 'NONE'}\n" +
-               "    AND cdc = false\n" +
-               "    AND comment = ''\n" +
-               "    AND compaction = " + cqlQuoted(CompactionParams.DEFAULT.asMap()) + "\n" +
-               "    AND compression = {'chunk_length_in_kb': '16', 'class': 'org.apache.cassandra.io.compress.LZ4Compressor'}\n" +
-               "    AND memtable = 'default'\n" +
-               "    AND crc_check_chance = 1.0\n" +
-               "    AND default_time_to_live = 0\n" +
-               "    AND extensions = {}\n" +
-               "    AND gc_grace_seconds = 864000\n" +
-               "    AND incremental_backups = true\n" +
-               "    AND max_index_interval = 2048\n" +
-               "    AND memtable_flush_period_in_ms = 0\n" +
-               "    AND min_index_interval = 128\n" +
-               "    AND read_repair = 'BLOCKING'\n" +
-               "    AND speculative_retry = '99p';";
+        return tableParametersCql("");
+    }
+
+    private static String tableParametersCql(String comment)
+    {
+        if (!DatabaseDescriptor.getAutoRepairConfig().isAutoRepairSchedulingEnabled())
+        {
+            return "additional_write_policy = '99p'\n" +
+                   "    AND allow_auto_snapshot = true\n" +
+                   "    AND bloom_filter_fp_chance = 0.01\n" +
+                   "    AND caching = {'keys': 'ALL', 'rows_per_partition': 'NONE'}\n" +
+                   "    AND cdc = false\n" +
+                   "    AND comment = '" + comment + "'\n" +
+                   "    AND compaction = " + cqlQuoted(CompactionParams.DEFAULT.asMap()) + "\n" +
+                   "    AND compression = {'chunk_length_in_kb': '16', 'class': 'org.apache.cassandra.io.compress.LZ4Compressor'}\n" +
+                   "    AND memtable = 'default'\n" +
+                   "    AND crc_check_chance = 1.0\n" +
+                   "    AND fast_path = 'keyspace'\n" +
+                   "    AND default_time_to_live = 0\n" +
+                   "    AND extensions = {}\n" +
+                   "    AND gc_grace_seconds = 864000\n" +
+                   "    AND incremental_backups = true\n" +
+                   "    AND max_index_interval = 2048\n" +
+                   "    AND memtable_flush_period_in_ms = 0\n" +
+                   "    AND min_index_interval = 128\n" +
+                   "    AND read_repair = 'BLOCKING'\n" +
+                   "    AND transactional_mode = 'off'\n" +
+                   "    AND transactional_migration_from = 'none'\n" +
+                   "    AND speculative_retry = '99p';";
+        }
+        else
+        {
+            return "additional_write_policy = '99p'\n" +
+                   "    AND allow_auto_snapshot = true\n" +
+                   "    AND bloom_filter_fp_chance = 0.01\n" +
+                   "    AND caching = {'keys': 'ALL', 'rows_per_partition': 'NONE'}\n" +
+                   "    AND cdc = false\n" +
+                   "    AND comment = ''\n" +
+                   "    AND compaction = " + cqlQuoted(CompactionParams.DEFAULT.asMap()) + "\n" +
+                   "    AND compression = {'chunk_length_in_kb': '16', 'class': 'org.apache.cassandra.io.compress.LZ4Compressor'}\n" +
+                   "    AND memtable = 'default'\n" +
+                   "    AND crc_check_chance = 1.0\n" +
+                   "    AND fast_path = 'keyspace'\n" +
+                   "    AND default_time_to_live = 0\n" +
+                   "    AND extensions = {}\n" +
+                   "    AND gc_grace_seconds = 864000\n" +
+                   "    AND incremental_backups = true\n" +
+                   "    AND max_index_interval = 2048\n" +
+                   "    AND memtable_flush_period_in_ms = 0\n" +
+                   "    AND min_index_interval = 128\n" +
+                   "    AND read_repair = 'BLOCKING'\n" +
+                   "    AND transactional_mode = 'off'\n" +
+                   "    AND transactional_migration_from = 'none'\n" +
+                   "    AND speculative_retry = '99p'\n" +
+                   "    AND auto_repair = {'full_enabled': 'true', 'incremental_enabled': 'true', 'preview_repaired_enabled': 'true', 'priority': '0'};";
+        }
     }
 
     private static String cqlQuoted(Map<String, String> map)
@@ -1084,29 +1371,54 @@ public class DescribeStatementTest extends CQLTester
 
     private static String mvParametersCql()
     {
-        return "additional_write_policy = '99p'\n" +
-               "    AND allow_auto_snapshot = true\n" +
-               "    AND bloom_filter_fp_chance = 0.01\n" +
-               "    AND caching = {'keys': 'ALL', 'rows_per_partition': 'NONE'}\n" +
-               "    AND cdc = false\n" +
-               "    AND comment = ''\n" +
-               "    AND compaction = " + cqlQuoted(CompactionParams.DEFAULT.asMap()) + "\n" +
-               "    AND compression = {'chunk_length_in_kb': '16', 'class': 'org.apache.cassandra.io.compress.LZ4Compressor'}\n" +
-               "    AND memtable = 'default'\n" +
-               "    AND crc_check_chance = 1.0\n" +
-               "    AND extensions = {}\n" +
-               "    AND gc_grace_seconds = 864000\n" +
-               "    AND incremental_backups = true\n" +
-               "    AND max_index_interval = 2048\n" +
-               "    AND memtable_flush_period_in_ms = 0\n" +
-               "    AND min_index_interval = 128\n" +
-               "    AND read_repair = 'BLOCKING'\n" +
-               "    AND speculative_retry = '99p';";
+        if (!DatabaseDescriptor.getAutoRepairConfig().isAutoRepairSchedulingEnabled())
+        {
+            return "additional_write_policy = '99p'\n" +
+                   "    AND allow_auto_snapshot = true\n" +
+                   "    AND bloom_filter_fp_chance = 0.01\n" +
+                   "    AND caching = {'keys': 'ALL', 'rows_per_partition': 'NONE'}\n" +
+                   "    AND cdc = false\n" +
+                   "    AND comment = ''\n" +
+                   "    AND compaction = " + cqlQuoted(CompactionParams.DEFAULT.asMap()) + "\n" +
+                   "    AND compression = {'chunk_length_in_kb': '16', 'class': 'org.apache.cassandra.io.compress.LZ4Compressor'}\n" +
+                   "    AND memtable = 'default'\n" +
+                   "    AND crc_check_chance = 1.0\n" +
+                   "    AND extensions = {}\n" +
+                   "    AND gc_grace_seconds = 864000\n" +
+                   "    AND incremental_backups = true\n" +
+                   "    AND max_index_interval = 2048\n" +
+                   "    AND memtable_flush_period_in_ms = 0\n" +
+                   "    AND min_index_interval = 128\n" +
+                   "    AND read_repair = 'BLOCKING'\n" +
+                   "    AND speculative_retry = '99p';";
+        }
+        else
+        {
+            return "additional_write_policy = '99p'\n" +
+                   "    AND allow_auto_snapshot = true\n" +
+                   "    AND bloom_filter_fp_chance = 0.01\n" +
+                   "    AND caching = {'keys': 'ALL', 'rows_per_partition': 'NONE'}\n" +
+                   "    AND cdc = false\n" +
+                   "    AND comment = ''\n" +
+                   "    AND compaction = " + cqlQuoted(CompactionParams.DEFAULT.asMap()) + "\n" +
+                   "    AND compression = {'chunk_length_in_kb': '16', 'class': 'org.apache.cassandra.io.compress.LZ4Compressor'}\n" +
+                   "    AND memtable = 'default'\n" +
+                   "    AND crc_check_chance = 1.0\n" +
+                   "    AND extensions = {}\n" +
+                   "    AND gc_grace_seconds = 864000\n" +
+                   "    AND incremental_backups = true\n" +
+                   "    AND max_index_interval = 2048\n" +
+                   "    AND memtable_flush_period_in_ms = 0\n" +
+                   "    AND min_index_interval = 128\n" +
+                   "    AND read_repair = 'BLOCKING'\n" +
+                   "    AND speculative_retry = '99p'\n" +
+                   "    AND auto_repair = {'full_enabled': 'true', 'incremental_enabled': 'true', 'preview_repaired_enabled': 'true', 'priority': '0'};";
+        }
     }
 
     private static String keyspaceOutput()
     {
-        return "CREATE KEYSPACE test WITH replication = {'class': 'SimpleStrategy', 'replication_factor': '1'}  AND durable_writes = true;";
+        return "CREATE KEYSPACE test WITH replication = {'class': 'SimpleStrategy', 'replication_factor': '1'}  AND durable_writes = true  AND fast_path = 'simple';";
     }
 
     private void describeError(String cql, String msg) throws Throwable

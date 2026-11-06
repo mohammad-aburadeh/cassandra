@@ -28,9 +28,10 @@ import java.util.concurrent.TimeUnit;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.config.CassandraRelevantProperties;
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.db.compaction.CompactionManager;
 import org.apache.cassandra.db.compaction.UnifiedCompactionStrategy;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.utils.FBUtilities;
@@ -49,7 +50,7 @@ public class Controller
      * The scaling parameters W, one per bucket index and separated by a comma.
      * Higher indexes will use the value of the last index with a W specified.
      */
-    final static String SCALING_PARAMETERS_OPTION = "scaling_parameters";
+    public final static String SCALING_PARAMETERS_OPTION = "scaling_parameters";
     private final static String DEFAULT_SCALING_PARAMETERS =
         CassandraRelevantProperties.UCS_SCALING_PARAMETER.getString();
 
@@ -57,7 +58,7 @@ public class Controller
      * The minimum sstable size. Sharded writers split sstables over shard only if they are at least as large as the
      * minimum size.
      */
-    static final String MIN_SSTABLE_SIZE_OPTION = "min_sstable_size";
+    public static final String MIN_SSTABLE_SIZE_OPTION = "min_sstable_size";
 
     private static final String DEFAULT_MIN_SSTABLE_SIZE = CassandraRelevantProperties.UCS_MIN_SSTABLE_SIZE.getString();
 
@@ -65,9 +66,9 @@ public class Controller
      * Override for the flush size in MB. The database should be able to calculate this from executing flushes, this
      * should only be necessary in rare cases.
      */
-    static final String FLUSH_SIZE_OVERRIDE_OPTION = "flush_size_override";
+    public static final String FLUSH_SIZE_OVERRIDE_OPTION = "flush_size_override";
 
-    static final String BASE_SHARD_COUNT_OPTION = "base_shard_count";
+    public static final String BASE_SHARD_COUNT_OPTION = "base_shard_count";
     /**
      * Default base shard count, used when a base count is not explicitly supplied. This value applies as long as the
      * table is not a system one, and directories are not defined.
@@ -78,10 +79,10 @@ public class Controller
     public static final int DEFAULT_BASE_SHARD_COUNT =
         CassandraRelevantProperties.UCS_BASE_SHARD_COUNT.getInt();
 
-    static final String TARGET_SSTABLE_SIZE_OPTION = "target_sstable_size";
+    public static final String TARGET_SSTABLE_SIZE_OPTION = "target_sstable_size";
     public static final long DEFAULT_TARGET_SSTABLE_SIZE =
         CassandraRelevantProperties.UCS_TARGET_SSTABLE_SIZE.getSizeInBytes();
-    static final long MIN_TARGET_SSTABLE_SIZE = 1L << 20;
+    public static final long MIN_TARGET_SSTABLE_SIZE = 1L << 20;
 
     /**
      * Provision for growth of the constructed SSTables as the size of the data grows. By default, the target SSTable
@@ -108,7 +109,7 @@ public class Controller
      * base count of 4, the number of SSTables will be 4 (~256GiB each) for a growth value of 1, 128 (~8GiB each) for
      * a growth value of 0.333, and 64 (~16GiB each) for a growth value of 0.5.
      */
-    static final String SSTABLE_GROWTH_OPTION = "sstable_growth";
+    public static final String SSTABLE_GROWTH_OPTION = "sstable_growth";
     private static final double DEFAULT_SSTABLE_GROWTH = CassandraRelevantProperties.UCS_SSTABLE_GROWTH.getDouble();
 
     /**
@@ -126,7 +127,7 @@ public class Controller
      *
      * If the fanout factor is larger than the maximum number of sstables, the strategy will ignore the latter.
      */
-    static final String MAX_SSTABLES_TO_COMPACT_OPTION = "max_sstables_to_compact";
+    public static final String MAX_SSTABLES_TO_COMPACT_OPTION = "max_sstables_to_compact";
 
     static final String ALLOW_UNSAFE_AGGRESSIVE_SSTABLE_EXPIRATION_OPTION = "unsafe_aggressive_sstable_expiration";
     static final boolean ALLOW_UNSAFE_AGGRESSIVE_SSTABLE_EXPIRATION =
@@ -146,9 +147,28 @@ public class Controller
      * that overlap with participating (LCS-like, higher concurrency during upgrades but some double compaction),
      * TRANSITIVE to include overlaps of overlaps (likely to trigger whole level compactions, safest).
      */
-    static final String OVERLAP_INCLUSION_METHOD_OPTION = "overlap_inclusion_method";
+    public static final String OVERLAP_INCLUSION_METHOD_OPTION = "overlap_inclusion_method";
     static final Overlaps.InclusionMethod DEFAULT_OVERLAP_INCLUSION_METHOD =
         CassandraRelevantProperties.UCS_OVERLAP_INCLUSION_METHOD.getEnum(Overlaps.InclusionMethod.TRANSITIVE);
+
+    /**
+     * Whether to create subtask for the output shards of individual compactions and execute them in parallel.
+     * Defaults to true for improved parallelization and efficiency.
+     */
+    static final String PARALLELIZE_OUTPUT_SHARDS_OPTION = "parallelize_output_shards";
+    static final boolean DEFAULT_PARALLELIZE_OUTPUT_SHARDS =
+            CassandraRelevantProperties.UCS_PARALLELIZE_OUTPUT_SHARDS.getBoolean(true);
+
+    /**
+     * Limit on the number of sstables per shard, as a multiple of the level's fanout. When a level has no overlap
+     * bucket to compact and one of its shards holds more sstables than this, all sstables in that shard (and in any
+     * shard sharing an sstable with it) are compacted together. Small sstables that never overlap with enough
+     * others, e.g. those produced by frequent small flushes or repair streams, would otherwise never be compacted.
+     * A value of 0 disables the check.
+     */
+    static final String MAX_SSTABLES_PER_SHARD_FACTOR_OPTION = "max_sstables_per_shard_factor";
+    static final double DEFAULT_MAX_SSTABLES_PER_SHARD_FACTOR =
+        CassandraRelevantProperties.UCS_MAX_SSTABLES_PER_SHARD_FACTOR.getDouble();
 
     protected final ColumnFamilyStore cfs;
     protected final MonotonicClock clock;
@@ -172,6 +192,9 @@ public class Controller
     private static final double INVERSE_LOG_2 = 1.0 / Math.log(2);
 
     protected final Overlaps.InclusionMethod overlapInclusionMethod;
+    protected final boolean parallelizeOutputShards;
+
+    protected final double maxSstablesPerShardFactor;
 
     Controller(ColumnFamilyStore cfs,
                MonotonicClock clock,
@@ -185,7 +208,9 @@ public class Controller
                int baseShardCount,
                double targetSStableSize,
                double sstableGrowthModifier,
-               Overlaps.InclusionMethod overlapInclusionMethod)
+               Overlaps.InclusionMethod overlapInclusionMethod,
+               boolean parallelizeOutputShards,
+               double maxSstablesPerShardFactor)
     {
         this.cfs = cfs;
         this.clock = clock;
@@ -199,6 +224,8 @@ public class Controller
         this.targetSSTableSize = targetSStableSize;
         this.overlapInclusionMethod = overlapInclusionMethod;
         this.sstableGrowthModifier = sstableGrowthModifier;
+        this.parallelizeOutputShards = parallelizeOutputShards;
+        this.maxSstablesPerShardFactor = maxSstablesPerShardFactor;
 
         if (maxSSTablesToCompact <= 0)
             maxSSTablesToCompact = Integer.MAX_VALUE;
@@ -356,6 +383,11 @@ public class Controller
         }
     }
 
+    public boolean parallelizeOutputShards()
+    {
+        return parallelizeOutputShards;
+    }
+
     /**
      * @return the survival factor o
      * @param index
@@ -406,6 +438,11 @@ public class Controller
         return expiredSSTableCheckFrequency;
     }
 
+    public double getMaxSstablesPerShardFactor()
+    {
+        return maxSstablesPerShardFactor;
+    }
+
     public static Controller fromOptions(ColumnFamilyStore cfs, Map<String, String> options)
     {
         int[] Ws = parseScalingParameters(options.getOrDefault(SCALING_PARAMETERS_OPTION, DEFAULT_SCALING_PARAMETERS));
@@ -446,6 +483,15 @@ public class Controller
                 ? Overlaps.InclusionMethod.valueOf(toUpperCaseLocalized(options.get(OVERLAP_INCLUSION_METHOD_OPTION)))
                 : DEFAULT_OVERLAP_INCLUSION_METHOD;
 
+        boolean parallelizeOutputShards = options.containsKey(PARALLELIZE_OUTPUT_SHARDS_OPTION)
+                ? Boolean.parseBoolean(options.get(PARALLELIZE_OUTPUT_SHARDS_OPTION))
+                : DEFAULT_PARALLELIZE_OUTPUT_SHARDS;
+
+        double maxSstablesPerShardFactor = options.containsKey(MAX_SSTABLES_PER_SHARD_FACTOR_OPTION)
+                                           ? Double.parseDouble(options.get(MAX_SSTABLES_PER_SHARD_FACTOR_OPTION))
+                                           : validateMaxSstablesPerShardFactor(DEFAULT_MAX_SSTABLES_PER_SHARD_FACTOR,
+                                                                               CassandraRelevantProperties.UCS_MAX_SSTABLES_PER_SHARD_FACTOR.getKey());
+
         return new Controller(cfs,
                               MonotonicClock.Global.preciseTime,
                               Ws,
@@ -458,7 +504,9 @@ public class Controller
                               baseShardCount,
                               targetSStableSize,
                               sstableGrowthModifier,
-                              inclusionMethod);
+                              inclusionMethod,
+                              parallelizeOutputShards,
+                              maxSstablesPerShardFactor);
     }
 
     public static Map<String, String> validateOptions(Map<String, String> options) throws ConfigurationException
@@ -496,14 +544,20 @@ public class Controller
         {
             try
             {
-                targetSSTableSize = FBUtilities.parseHumanReadableBytes(s);
-                if (targetSSTableSize < MIN_TARGET_SSTABLE_SIZE)
+                double targetSize = FBUtilities.parseHumanReadable(s, null, "B");
+                if (targetSize >= Long.MAX_VALUE) {
+                    throw new ConfigurationException(String.format("%s %s is out of range of Long.",
+                                                                    TARGET_SSTABLE_SIZE_OPTION,
+                                                                    s));
+                }
+                if (targetSize < MIN_TARGET_SSTABLE_SIZE)
                 {
                     throw new ConfigurationException(String.format("%s %s is not acceptable, size must be at least %s",
                                                                    TARGET_SSTABLE_SIZE_OPTION,
                                                                    s,
                                                                    FBUtilities.prettyPrintMemory(MIN_TARGET_SSTABLE_SIZE)));
                 }
+                targetSSTableSize = (long) Math.ceil(targetSize);
             }
             catch (NumberFormatException e)
             {
@@ -572,12 +626,8 @@ public class Controller
             }
         }
 
-        s = options.remove(ALLOW_UNSAFE_AGGRESSIVE_SSTABLE_EXPIRATION_OPTION);
-        if (s != null && !s.equalsIgnoreCase("true") && !s.equalsIgnoreCase("false"))
-        {
-            throw new ConfigurationException(String.format("%s should either be 'true' or 'false', not %s",
-                                                           ALLOW_UNSAFE_AGGRESSIVE_SSTABLE_EXPIRATION_OPTION, s));
-        }
+        validateBoolean(options, ALLOW_UNSAFE_AGGRESSIVE_SSTABLE_EXPIRATION_OPTION);
+        validateBoolean(options, PARALLELIZE_OUTPUT_SHARDS_OPTION);
 
         s = options.remove(OVERLAP_INCLUSION_METHOD_OPTION);
         if (s != null)
@@ -604,12 +654,12 @@ public class Controller
                 if (sizeInBytes < 0)
                     throw new ConfigurationException(String.format("Invalid configuration, %s should be greater than or equal to 0 (zero)",
                                                                    MIN_SSTABLE_SIZE_OPTION));
-                int limit = (int) Math.ceil(targetSSTableSize * INVERSE_SQRT_2);
+                long limit = (long) Math.ceil(targetSSTableSize * INVERSE_SQRT_2);
                 if (sizeInBytes >= limit)
-                    throw new ConfigurationException(String.format("Invalid configuration, %s (%s) should be less than the target size minimum: %s",
+                    throw new ConfigurationException(String.format("Invalid configuration, %s (%s) should be less than 70%% of the targetSSTableSize (%s)",
                                                                    MIN_SSTABLE_SIZE_OPTION,
                                                                    FBUtilities.prettyPrintMemory(sizeInBytes),
-                                                                   FBUtilities.prettyPrintMemory(limit)));
+                                                                   FBUtilities.prettyPrintMemory(targetSSTableSize)));
             }
             catch (NumberFormatException e)
             {
@@ -642,7 +692,50 @@ public class Controller
             }
         }
 
+        s = options.remove(MAX_SSTABLES_PER_SHARD_FACTOR_OPTION);
+        if (s != null)
+        {
+            try
+            {
+                validateMaxSstablesPerShardFactor(Double.parseDouble(s), MAX_SSTABLES_PER_SHARD_FACTOR_OPTION);
+            }
+            catch (NumberFormatException e)
+            {
+                throw new ConfigurationException(String.format("%s is not a parsable number for %s",
+                                                               s,
+                                                               MAX_SSTABLES_PER_SHARD_FACTOR_OPTION),
+                                                 e);
+            }
+        }
+
         return options;
+    }
+
+    private static void validateBoolean(Map<String, String> options, String option)
+    {
+        String s;
+        s = options.remove(option);
+        if (s != null && !s.equalsIgnoreCase("true") && !s.equalsIgnoreCase("false")) {
+            throw new ConfigurationException(String.format("%s should either be 'true' or 'false', not %s",
+                    option, s));
+        }
+    }
+
+    /**
+     * Checks a max_sstables_per_shard_factor value: 0 (check disabled) or at least 1.
+     * @param value the factor to check
+     * @param name the table option or system property the value came from, for the error message
+     * @return value
+     * @throws ConfigurationException when the value is neither 0 nor at least 1, including NaN
+     */
+    static double validateMaxSstablesPerShardFactor(double value, String name)
+    {
+        // Written as a negated comparison so that NaN (which compares false to everything) is rejected too
+        if (!(value == 0 || value >= 1))
+            throw new ConfigurationException(String.format("%s %s must be 0 to disable or a number greater than or equal to 1",
+                                                           name,
+                                                           value));
+        return value;
     }
 
     // The methods below are implemented here (rather than directly in UCS) to aid testability.
@@ -675,7 +768,7 @@ public class Controller
 
     public int maxConcurrentCompactions()
     {
-        return DatabaseDescriptor.getConcurrentCompactors();
+        return CompactionManager.instance.getMaximumCompactorThreads();
     }
 
     public int maxSSTablesToCompact()

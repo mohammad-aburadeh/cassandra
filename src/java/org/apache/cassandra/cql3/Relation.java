@@ -30,12 +30,13 @@ import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.CollectionType;
 import org.apache.cassandra.db.marshal.ListType;
 import org.apache.cassandra.db.marshal.MapType;
+import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
-import org.apache.cassandra.exceptions.InvalidRequestException;
 
-import static org.apache.cassandra.cql3.statements.RequestValidations.*;
+import static org.apache.cassandra.cql3.statements.RequestValidations.checkFalse;
 import static org.apache.cassandra.cql3.statements.RequestValidations.checkTrue;
+import static org.apache.cassandra.cql3.statements.RequestValidations.invalidRequest;
 
 /**
  * The parsed version of a {@code SimpleRestriction} as outputed by the CQL parser.
@@ -43,6 +44,8 @@ import static org.apache.cassandra.cql3.statements.RequestValidations.checkTrue;
  */
 public final class Relation
 {
+    public static final String FROZEN_MAP_ENTRY_PREDICATES_NOT_SUPPORTED = "Map-entry predicates on frozen map column %s are not supported";
+
     /**
      * The raw columns'expression.
      */
@@ -188,7 +191,7 @@ public final class Relation
      * @return the <code>Restriction</code> corresponding to this <code>Relation</code>
      * @throws InvalidRequestException if this <code>Relation</code> is not valid
      */
-    public SingleRestriction toRestriction(TableMetadata table, VariableSpecifications boundNames)
+    public SingleRestriction toRestriction(TableMetadata table, VariableSpecifications boundNames, Object owner, boolean allowFiltering)
     {
         ColumnsExpression columnsExpression = rawExpressions.prepare(table);
 
@@ -203,8 +206,11 @@ public final class Relation
             AbstractType<?> baseType = column.type.unwrap();
             checkFalse(baseType instanceof ListType, "Indexes on list entries (%s[index] = value) are not supported.", column.name);
             checkTrue(baseType instanceof MapType, "Column %s cannot be used as a map", column.name);
-            checkTrue(baseType.isMultiCell(), "Map-entry predicates on frozen map column %s are not supported", column.name);
-            columnsExpression.collectMarkerSpecification(boundNames);
+
+            if (column.isClusteringColumn() && baseType.isCollection() && !column.type.isMultiCell())
+                throw invalidRequest(FROZEN_MAP_ENTRY_PREDICATES_NOT_SUPPORTED, column.name);
+
+            columnsExpression.collectMarkerSpecification(boundNames, owner);
         }
 
         operator.validateFor(columnsExpression);
@@ -212,15 +218,22 @@ public final class Relation
         ColumnSpecification receiver = columnsExpression.columnSpecification();
         if (!operator.appliesToColumnValues())
             receiver = ((CollectionType<?>) receiver.type).makeCollectionReceiver(receiver, operator.appliesToMapKeys());
+        else if (receiver instanceof ColumnMetadata && operator != Operator.EQ && !operator.isIN())
+            // Only EQ and IN bind markers identify a value the column must equal, so only those are safe
+            // to report as partition-key bind indexes for token-aware routing (see getPartitionKeyBindVariableIndexes).
+            // Every other operator (slices, NOT_IN, NEQ, LIKE, ...) binds a value that is excluded, a range bound,
+            // or a pattern - not a value identifying the restricted column - so we must not let VariableSpecifications
+            // treat it as one by handing it the real ColumnMetadata.
+            receiver = new ColumnSpecification(receiver.ksName, receiver.cfName, receiver.name, receiver.type);
 
         Terms terms = rawTerms.prepare(table.keyspace, receiver);
-        terms.collectMarkerSpecification(boundNames);
+        terms.collectMarkerSpecification(boundNames, owner);
 
         // An IN restriction with only one element is the same as an EQ restriction
         if (operator.isIN() && terms.containsSingleTerm())
-            return new SimpleRestriction(columnsExpression, Operator.EQ, terms);
+            return new SimpleRestriction(columnsExpression, Operator.EQ, terms, allowFiltering);
 
-        return new SimpleRestriction(columnsExpression, operator, terms);
+        return new SimpleRestriction(columnsExpression, operator, terms, allowFiltering);
     }
 
     public ColumnIdentifier column()

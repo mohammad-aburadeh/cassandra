@@ -22,19 +22,21 @@ import java.nio.ByteBuffer;
 import java.util.Collections;
 import java.util.EnumMap;
 import java.util.HashMap;
-import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
+
 import javax.annotation.Nullable;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.primitives.Ints;
+
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.exceptions.RequestFailure;
 import org.apache.cassandra.exceptions.RequestFailureReason;
 import org.apache.cassandra.io.IVersionedAsymmetricSerializer;
 import org.apache.cassandra.io.IVersionedSerializer;
@@ -55,9 +57,10 @@ import static java.util.concurrent.TimeUnit.MINUTES;
 import static java.util.concurrent.TimeUnit.NANOSECONDS;
 import static org.apache.cassandra.db.TypeSizes.sizeof;
 import static org.apache.cassandra.db.TypeSizes.sizeofUnsignedVInt;
+import static org.apache.cassandra.net.MessageFlag.ARTIFICIAL_LATENCY;
 import static org.apache.cassandra.net.MessagingService.VERSION_40;
 import static org.apache.cassandra.net.MessagingService.VERSION_50;
-import static org.apache.cassandra.net.MessagingService.VERSION_51;
+import static org.apache.cassandra.net.MessagingService.VERSION_60;
 import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
 import static org.apache.cassandra.utils.MonotonicClock.Global.approxTime;
 import static org.apache.cassandra.utils.vint.VIntCoding.computeUnsignedVIntSize;
@@ -71,7 +74,7 @@ import static org.apache.cassandra.utils.vint.VIntCoding.skipUnsignedVInt;
  *
  * @param <T> The type of the message payload.
  */
-public class Message<T>
+public class Message<T> implements ResponseContext
 {
     private static final Logger logger = LoggerFactory.getLogger(Message.class);
     private static final NoSpamLogger noSpam1m = NoSpamLogger.getLogger(logger, 1, TimeUnit.MINUTES);
@@ -90,22 +93,24 @@ public class Message<T>
         this.payloadSerializer = verb().serializer();
     }
 
-    /** Sender of the message. */
-    public InetAddressAndPort from()
-    {
-        return header.from;
-    }
-
     /** Whether the message has crossed the node boundary, that is whether it originated from another node. */
     public boolean isCrossNode()
     {
         return !from().equals(getBroadcastAddressAndPort());
     }
 
+    /** Sender of the message. */
+    @Override
+    public InetAddressAndPort from()
+    {
+        return header.from;
+    }
+
     /**
      * id of the request/message. In 4.0+ can be shared between multiple messages of the same logical request,
      * whilst in versions above a new id would be allocated for each message sent.
      */
+    @Override
     public long id()
     {
         return header.id;
@@ -116,6 +121,7 @@ public class Message<T>
         return header.epoch;
     }
 
+    @Override
     public Verb verb()
     {
         return header.verb;
@@ -135,9 +141,22 @@ public class Message<T>
         return header.createdAtNanos;
     }
 
+    @Override
     public long expiresAtNanos()
     {
         return header.expiresAtNanos;
+    }
+
+    @Override
+    public boolean hasFlag(MessageFlag flag)
+    {
+        return header.hasFlag(flag);
+    }
+
+    @Override
+    public Map<ParamType, Object> params()
+    {
+        return header.params();
     }
 
     /** For how long the message has lived. */
@@ -209,8 +228,6 @@ public class Message<T>
      */
     public static <T> Message<T> out(Verb verb, T payload)
     {
-        assert !verb.isResponse() : verb;
-
         return outWithParam(nextId(), verb, payload, null, null);
     }
 
@@ -226,7 +243,6 @@ public class Message<T>
 
     public static <T> Message<T> out(Verb verb, T payload, boolean isUrgent)
     {
-        assert !verb.isResponse();
         if (isUrgent)
             return outWithFlag(verb, payload,  MessageFlag.URGENT);
         else
@@ -235,32 +251,23 @@ public class Message<T>
 
     public static <T> Message<T> outWithFlag(Verb verb, T payload, MessageFlag flag)
     {
-        assert !verb.isResponse();
         return outWithParam(nextId(), verb, 0, payload, flag.addTo(0), null, null);
     }
 
-    public static <T> Message<T> outWithFlags(Verb verb, T payload, MessageFlag flag1, MessageFlag flag2)
+    public static <T> Message<T> outWithFlag(Verb verb, T payload, MessageFlag flag, long expireAtNanos)
     {
         assert !verb.isResponse();
-        return outWithParam(nextId(), verb, 0, payload, flag2.addTo(flag1.addTo(0)), null, null);
+        return outWithParam(nextId(), verb, expireAtNanos, payload, flag.addTo(0), null, null);
     }
 
-    public static <T> Message<T> outWithFlags(Verb verb, T payload, Dispatcher.RequestTime requestTime, List<MessageFlag> flags)
+    public static <T> Message<T> outWithFlag(Verb verb, T payload, Dispatcher.RequestTime requestTime, MessageFlag flag)
     {
-        assert !verb.isResponse();
-        int encodedFlags = 0;
-        for (MessageFlag flag : flags)
-            encodedFlags = flag.addTo(encodedFlags);
+        return outWithFlags(verb, payload, requestTime, flag.addTo(0));
+    }
 
-        return new Message<T>(new Header(nextId(),
-                                         epochSupplier.get(),
-                                         verb,
-                                         getBroadcastAddressAndPort(),
-                                         requestTime.startedAtNanos(),
-                                         requestTime.computeDeadline(verb.expiresAfterNanos()),
-                                         encodedFlags,
-                                         buildParams(null, null)),
-                              payload);
+    public static <T> Message<T> outWithFlags(Verb verb, T payload, Dispatcher.RequestTime requestTime, int encodedFlags)
+    {
+        return outWithParam(nextId(), verb, requestTime.computeDeadline(verb.expiresAfterNanos()), payload, encodedFlags, null, null);
     }
 
     @VisibleForTesting
@@ -276,10 +283,11 @@ public class Message<T>
 
     private static <T> Message<T> outWithParam(long id, Verb verb, long expiresAtNanos, T payload, int flags, ParamType paramType, Object paramValue)
     {
-        return withParam(getBroadcastAddressAndPort(), id, verb, expiresAtNanos, payload, flags, paramType, paramValue);
+        assert !verb.isManagedResponse();
+        return withParam(id, verb, expiresAtNanos, payload, flags, paramType, paramValue);
     }
 
-    private static <T> Message<T> withParam(InetAddressAndPort from, long id, Verb verb, long expiresAtNanos, T payload, int flags, ParamType paramType, Object paramValue)
+    private static <T> Message<T> withParam(long id, Verb verb, long expiresAtNanos, T payload, int flags, ParamType paramType, Object paramValue)
     {
         if (payload == null)
             throw new IllegalArgumentException();
@@ -287,23 +295,27 @@ public class Message<T>
         long createdAtNanos = approxTime.now();
         if (expiresAtNanos == 0)
             expiresAtNanos = verb.expiresAtNanos(createdAtNanos);
+        if (ArtificialLatency.isEligibleForArtificialLatency())
+            flags = ARTIFICIAL_LATENCY.addTo(flags);
 
+        InetAddressAndPort from = getBroadcastAddressAndPort();
         return new Message<>(new Header(id, epochSupplier.get(), verb, from, createdAtNanos, expiresAtNanos, flags, buildParams(paramType, paramValue)), payload);
     }
 
     public static <T> Message<T> internalResponse(Verb verb, T payload)
     {
-        assert verb.isResponse();
-        return outWithParam(0, verb, payload, null, null);
+        assert verb.isManagedResponse();
+        return withParam(0, verb, 0, payload, 0, null, null);
     }
 
     /**
      * Used by the {@code MultiRangeReadCommand} to split multi-range responses from a replica
      * into single-range responses.
      */
+    @VisibleForTesting
     public static <T> Message<T> remoteResponse(InetAddressAndPort from, Verb verb, T payload)
     {
-        assert verb.isResponse();
+        assert verb.isManagedResponse();
         long createdAtNanos = approxTime.now();
         long expiresAtNanos = verb.expiresAtNanos(createdAtNanos);
         return new Message<>(new Header(0, epochSupplier.get(), verb, from, createdAtNanos, expiresAtNanos, 0, NO_PARAMS), payload);
@@ -316,7 +328,7 @@ public class Message<T>
     @VisibleForTesting
     public static <T> Message<T> remoteResponseForTests(long id, InetAddressAndPort from, Verb verb, T payload)
     {
-        assert verb.isResponse();
+        assert verb.isManagedResponse();
         long createdAtNanos = approxTime.now();
         long expiresAtNanos = verb.expiresAtNanos(createdAtNanos);
         return new Message<>(new Header(id, epochSupplier.get(), verb, from, createdAtNanos, expiresAtNanos, 0, NO_PARAMS), payload);
@@ -339,10 +351,16 @@ public class Message<T>
     /** Builds a response Message with provided payload, and all the right fields inferred from request Message */
     public <T> Message<T> responseWith(T payload)
     {
-        Message<T> msg = outWithParam(id(), verb().responseVerb, expiresAtNanos(), payload, null, null);
+        Message<T> msg = responseWith(payload, this);
         if (header.hasFlag(MessageFlag.URGENT))
             msg = msg.withFlag(MessageFlag.URGENT);
         return msg;
+    }
+
+    public static <T> Message<T> responseWith(T payload, ResponseContext respondTo)
+    {
+        int encodedFlags = respondTo.hasFlag(ARTIFICIAL_LATENCY) ? ARTIFICIAL_LATENCY.addTo(0) : 0;
+        return withParam(respondTo.id(), respondTo.verb().responseVerb, respondTo.expiresAtNanos(), payload, encodedFlags, null, null);
     }
 
     /** Builds a response Message with no payload, and all the right fields inferred from request Message */
@@ -352,14 +370,24 @@ public class Message<T>
     }
 
     /** Builds a failure response Message with an explicit reason, and fields inferred from request Message */
-    public Message<RequestFailureReason> failureResponse(RequestFailureReason reason)
+    public Message<RequestFailure> failureResponse(RequestFailureReason reason)
     {
-        return failureResponse(id(), expiresAtNanos(), reason);
+        return failureResponse(reason, null);
     }
 
-    static Message<RequestFailureReason> failureResponse(long id, long expiresAtNanos, RequestFailureReason reason)
+    public Message<RequestFailure> failureResponse(RequestFailureReason reason, @Nullable Throwable failure)
     {
-        return outWithParam(id, Verb.FAILURE_RSP, expiresAtNanos, reason, null, null);
+        return failureResponse(reason, failure, this);
+    }
+
+    public static Message<RequestFailure> failureResponse(RequestFailureReason reason, @Nullable Throwable failure, ResponseContext respondTo)
+    {
+        return failureResponse(respondTo.id(), respondTo.expiresAtNanos(), new RequestFailure(reason, failure));
+    }
+
+    static Message<RequestFailure> failureResponse(long id, long expiresAtNanos, RequestFailure reason)
+    {
+        return withParam(id, Verb.FAILURE_RSP, expiresAtNanos, reason, 0, null, null);
     }
 
     public <V> Message<V> withPayload(V newPayload)
@@ -408,7 +436,7 @@ public class Message<T>
 
     private static Map<ParamType, Object> buildParams(ParamType type, Object value)
     {
-        Map<ParamType, Object> params = NO_PARAMS;
+        EnumMap<ParamType, Object> params = NO_PARAMS;
         if (Tracing.isTracing())
             params = Tracing.instance.addTraceHeaders(new EnumMap<>(ParamType.class));
 
@@ -499,7 +527,7 @@ public class Message<T>
      * Split into a separate object to allow partial message deserialization without wasting work and allocation
      * afterwards, if the entire message is necessary and available.
      */
-    public static class Header
+    public static class Header implements ResponseContext
     {
         public final long id;
         public final Epoch epoch;
@@ -567,6 +595,11 @@ public class Message<T>
             return MessageFlag.TRACK_WARNINGS.isIn(flags);
         }
 
+        boolean permitsArtificialLatency()
+        {
+            return ARTIFICIAL_LATENCY.isIn(flags);
+        }
+
         @Nullable
         ForwardingInfo forwardTo()
         {
@@ -579,6 +612,31 @@ public class Message<T>
             InetAddressAndPort respondTo = (InetAddressAndPort) params.get(ParamType.RESPOND_TO);
             if (respondTo == null) respondTo = from;
             return respondTo;
+        }
+
+        /** Sender of the message. */
+        @Override
+        public InetAddressAndPort from()
+        {
+            return from;
+        }
+
+        @Override
+        public long id()
+        {
+            return id;
+        }
+
+        @Override
+        public Verb verb()
+        {
+            return verb;
+        }
+
+        @Override
+        public long expiresAtNanos()
+        {
+            return expiresAtNanos;
         }
 
         @Nullable
@@ -612,7 +670,7 @@ public class Message<T>
         private InetAddressAndPort from;
         private T payload;
         private int flags = 0;
-        private final Map<ParamType, Object> params = new EnumMap<>(ParamType.class);
+        private final EnumMap<ParamType, Object> params = new EnumMap<>(ParamType.class);
         private long createdAtNanos;
         private long expiresAtNanos;
         private long id;
@@ -692,7 +750,7 @@ public class Message<T>
             this.verb = verb;
             if (expiresAtNanos == 0 && verb != null && createdAtNanos != 0)
                 expiresAtNanos = verb.expiresAtNanos(createdAtNanos);
-            if (!this.verb.isResponse() && from == null) // default to sending from self if we're a request verb
+            if (!this.verb.isManagedResponse() && from == null) // default to sending from self if we're a request verb
                 from = getBroadcastAddressAndPort();
             return this;
         }
@@ -869,7 +927,7 @@ public class Message<T>
                 return -1; // not enough bytes to read id
             index += idSize;
 
-            if (version >= VERSION_51)
+            if (version >= VERSION_60)
             {
                 int epochSize = computeUnsignedVIntSize(buf, index, readerLimit);
                 if (epochSize < 0)
@@ -931,7 +989,7 @@ public class Message<T>
             index += computeUnsignedVIntSize(id);
 
             Epoch epoch = Epoch.EMPTY;
-            if (version >= VERSION_51)
+            if (version >= VERSION_60)
             {
                 long epochl = getUnsignedVInt(buf, index);
                 index += computeUnsignedVIntSize(epochl);
@@ -965,7 +1023,7 @@ public class Message<T>
         private void serializeHeader(Header header, DataOutputPlus out, int version) throws IOException
         {
             out.writeUnsignedVInt(header.id);
-            if (version >= VERSION_51)
+            if (version >= VERSION_60)
                 Epoch.messageSerializer.serialize(header.epoch, out, version);
             // int cast cuts off the high-order half of the timestamp, which we can assume remains
             // the same between now and when the recipient reconstructs it.
@@ -980,7 +1038,7 @@ public class Message<T>
         {
             long id = in.readUnsignedVInt();
             Epoch epoch = Epoch.EMPTY;
-            if (version >= VERSION_51)
+            if (version >= VERSION_60)
                 epoch = Epoch.messageSerializer.deserialize(in, version);
             long currentTimeNanos = approxTime.now();
             MonotonicClockTranslation timeSnapshot = approxTime.translate();
@@ -996,7 +1054,7 @@ public class Message<T>
         private void skipHeader(DataInputPlus in, int version) throws IOException
         {
             skipUnsignedVInt(in); // id
-            if (version >= VERSION_51)
+            if (version >= VERSION_60)
                 skipUnsignedVInt(in); // epoch
             in.skipBytesFully(4); // createdAt
             skipUnsignedVInt(in); // expiresIn
@@ -1009,7 +1067,7 @@ public class Message<T>
         {
             long size = 0;
             size += sizeofUnsignedVInt(header.id);
-            if (version >= VERSION_51)
+            if (version >= VERSION_60)
                 size += sizeofUnsignedVInt(header.epoch.getEpoch());
             size += CREATION_TIME_SIZE;
             size += sizeofUnsignedVInt(NANOSECONDS.toMillis(header.expiresAtNanos - header.createdAtNanos));
@@ -1226,9 +1284,9 @@ public class Message<T>
                 if (serializedSize50 == 0)
                     serializedSize50 = serializer.serializedSize(this, VERSION_50);
                 return serializedSize50;
-            case VERSION_51:
+            case VERSION_60:
                 if (serializedSize51 == 0)
-                    serializedSize51 = serializer.serializedSize(this, VERSION_51);
+                    serializedSize51 = serializer.serializedSize(this, VERSION_60);
                 return serializedSize51;
             default:
                 throw new IllegalStateException("Unknown serialization version " + version);
@@ -1251,9 +1309,9 @@ public class Message<T>
                 if (payloadSize50 < 0)
                     payloadSize50 = serializer.payloadSize(this, VERSION_50);
                 return payloadSize50;
-            case VERSION_51:
+            case VERSION_60:
                 if (payloadSize51 < 0)
-                    payloadSize51 = serializer.payloadSize(this, VERSION_51);
+                    payloadSize51 = serializer.payloadSize(this, VERSION_60);
                 return payloadSize51;
 
             default:

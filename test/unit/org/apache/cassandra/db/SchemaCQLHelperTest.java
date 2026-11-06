@@ -18,6 +18,14 @@
 
 package org.apache.cassandra.db;
 
+import java.nio.ByteBuffer;
+import java.nio.charset.Charset;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
+import java.util.stream.Collectors;
+
+import com.fasterxml.jackson.databind.JsonNode;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.io.Files;
@@ -25,26 +33,36 @@ import com.google.common.io.Files;
 import org.junit.Assert;
 import org.junit.Test;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import org.apache.cassandra.*;
+import org.apache.cassandra.SchemaLoader;
 import org.apache.cassandra.config.DatabaseDescriptor;
-import org.apache.cassandra.cql3.*;
+import org.apache.cassandra.cql3.CQLTester;
+import org.apache.cassandra.cql3.ColumnIdentifier;
+import org.apache.cassandra.cql3.FieldIdentifier;
 import org.apache.cassandra.cql3.statements.schema.IndexTarget;
-import org.apache.cassandra.db.marshal.*;
+import org.apache.cassandra.db.marshal.AsciiType;
+import org.apache.cassandra.db.marshal.IntegerType;
+import org.apache.cassandra.db.marshal.ListType;
+import org.apache.cassandra.db.marshal.MapType;
+import org.apache.cassandra.db.marshal.ReversedType;
+import org.apache.cassandra.db.marshal.UserType;
 import org.apache.cassandra.index.internal.CassandraIndex;
 import org.apache.cassandra.index.sasi.SASIIndex;
-import org.apache.cassandra.schema.*;
+import org.apache.cassandra.schema.ColumnMetadata;
+import org.apache.cassandra.schema.CompactionParams;
+import org.apache.cassandra.schema.CompressionParams;
+import org.apache.cassandra.schema.IndexMetadata;
+import org.apache.cassandra.schema.Indexes;
+import org.apache.cassandra.schema.KeyspaceParams;
+import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.schema.Tables;
+import org.apache.cassandra.schema.Types;
+import org.apache.cassandra.service.accord.topology.FastPathStrategy;
 import org.apache.cassandra.service.reads.SpeculativeRetryPolicy;
+import org.apache.cassandra.service.snapshot.SnapshotManager;
+import org.apache.cassandra.service.snapshot.SnapshotOptions;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.JsonUtils;
-
-import java.nio.ByteBuffer;
-import java.nio.charset.Charset;
-import java.util.Arrays;
-import java.util.Collections;
-import java.util.List;
-import java.util.stream.Collectors;
 
 import static org.hamcrest.CoreMatchers.allOf;
 import static org.hamcrest.CoreMatchers.containsString;
@@ -307,6 +325,7 @@ public class SchemaCQLHelperTest extends CQLTester
                .compaction(CompactionParams.lcs(Collections.singletonMap("sstable_size_in_mb", "1")))
                .compression(CompressionParams.lz4(1 << 16, 1 << 15))
                .crcCheckChance(0.3)
+               .fastPath(FastPathStrategy.simple())
                .defaultTimeToLive(4)
                .gcGraceSeconds(5)
                .minIndexInterval(6)
@@ -315,7 +334,7 @@ public class SchemaCQLHelperTest extends CQLTester
                .speculativeRetry(SpeculativeRetryPolicy.fromString("always"))
                .additionalWritePolicy(SpeculativeRetryPolicy.fromString("always"))
                .extensions(ImmutableMap.of("ext1", ByteBuffer.wrap("val1".getBytes())))
-               .recordColumnDrop(ColumnMetadata.regularColumn(keyspace, table, "reg1", AsciiType.instance),
+               .recordColumnDrop(ColumnMetadata.regularColumn(keyspace, table, "reg1", AsciiType.instance, ColumnMetadata.NO_UNIQUE_ID),
                                  droppedTimestamp);
 
         SchemaLoader.createKeyspace(keyspace, KeyspaceParams.simple(1), builder);
@@ -334,6 +353,7 @@ public class SchemaCQLHelperTest extends CQLTester
                             "    AND compression = {'chunk_length_in_kb': '64', 'class': 'org.apache.cassandra.io.compress.LZ4Compressor', 'min_compress_ratio': '2.0'}\n" +
                             "    AND memtable = 'default'\n" +
                             "    AND crc_check_chance = 0.3\n" +
+                            "    AND fast_path = 'simple'\n" +
                             "    AND default_time_to_live = 4\n" +
                             "    AND extensions = {'ext1': 0x76616c31}\n" +
                             "    AND gc_grace_seconds = 5\n" +
@@ -342,6 +362,8 @@ public class SchemaCQLHelperTest extends CQLTester
                             "    AND memtable_flush_period_in_ms = 8\n" +
                             "    AND min_index_interval = 6\n" +
                             "    AND read_repair = 'BLOCKING'\n" +
+                            "    AND transactional_mode = 'off'\n" +
+                            "    AND transactional_migration_from = 'none'\n" +
                             "    AND speculative_retry = 'ALWAYS';"
                    ));
     }
@@ -431,7 +453,7 @@ public class SchemaCQLHelperTest extends CQLTester
             execute("INSERT INTO %s (pk1, pk2, ck1, ck2, reg1, reg2) VALUES (?, ?, ?, ?, ?, ?)", i, i + 1, i + 2, i + 3, null, i + 5);
 
         ColumnFamilyStore cfs = Keyspace.open(keyspace()).getColumnFamilyStore(tableName);
-        cfs.snapshot(SNAPSHOT);
+        SnapshotManager.instance.takeSnapshot(SnapshotOptions.userSnapshot(SNAPSHOT, cfs.getKeyspaceTableName()));
 
         String schema = Files.toString(cfs.getDirectories().getSnapshotSchemaFile(SNAPSHOT).toJavaIOFile(), Charset.defaultCharset());
         assertThat(schema,
@@ -466,7 +488,7 @@ public class SchemaCQLHelperTest extends CQLTester
                           "    reg1 " + typeC+ ",\n" +
                           "    reg3 int,\n" +
                           "    PRIMARY KEY ((pk1, pk2), ck1, ck2)\n" +
-                          ") WITH ID = " + cfs.metadata.id + "\n" +
+                          ") WITH ID = " + cfs.metadata.id.toLongString() + "\n" +
                           "    AND CLUSTERING ORDER BY (ck1 ASC, ck2 DESC)";
 
         assertThat(schema,
@@ -480,6 +502,7 @@ public class SchemaCQLHelperTest extends CQLTester
             "INDEX IF NOT EXISTS " + tableName + "_reg2_idx ON " + keyspace() + '.' + tableName + " (reg2)" +
             (" USING '" + (isIndexLegacy ? CassandraIndex.NAME : DatabaseDescriptor.getDefaultSecondaryIndex()) + "'") + ";"));
 
+        // TODO: construct manifest from SnapshotManager
         JsonNode manifest = JsonUtils.JSON_OBJECT_MAPPER.readTree(cfs.getDirectories().getSnapshotManifestFile(SNAPSHOT).toJavaIOFile());
         JsonNode files = manifest.get("files");
         // two files, the second is index
@@ -508,7 +531,7 @@ public class SchemaCQLHelperTest extends CQLTester
             execute("INSERT INTO %s (pk1, pk2, ck1, ck2, reg1) VALUES (?, ?, ?, ?, ?)", i, i + 1, i + 2, i + 3, null);
 
         ColumnFamilyStore cfs = Keyspace.open(keyspace()).getColumnFamilyStore(tableName);
-        cfs.snapshot(SNAPSHOT);
+        SnapshotManager.instance.takeSnapshot(SNAPSHOT, cfs.getKeyspaceTableName());
 
         String schema = Files.toString(cfs.getDirectories().getSnapshotSchemaFile(SNAPSHOT).toJavaIOFile(), Charset.defaultCharset());
         schema = schema.substring(schema.indexOf("CREATE TABLE")); // trim to ensure order
@@ -521,7 +544,7 @@ public class SchemaCQLHelperTest extends CQLTester
                           "    reg3 int,\n" +
                           "    reg2 int,\n" +
                           "    PRIMARY KEY ((pk1, pk2), ck1, ck2)\n" +
-                          ") WITH ID = " + cfs.metadata.id + "\n" +
+                          ") WITH ID = " + cfs.metadata.id.toLongString() + "\n" +
                           "    AND CLUSTERING ORDER BY (ck1 ASC, ck2 DESC)";
 
         assertThat(schema,
@@ -551,7 +574,7 @@ public class SchemaCQLHelperTest extends CQLTester
             execute("INSERT INTO %s (pk1, reg1) VALUES (?, ?)", i, i + 1);
 
         ColumnFamilyStore cfs = Keyspace.open(keyspace()).getColumnFamilyStore(tableName);
-        cfs.snapshot(SNAPSHOT);
+        SnapshotManager.instance.takeSnapshot(SNAPSHOT, cfs.getKeyspaceTableName());
 
         String schema = Files.toString(cfs.getDirectories().getSnapshotSchemaFile(SNAPSHOT).toJavaIOFile(), Charset.defaultCharset());
         schema = schema.substring(schema.indexOf("CREATE TABLE")); // trim to ensure order
@@ -560,7 +583,7 @@ public class SchemaCQLHelperTest extends CQLTester
                           "    reg1 int,\n" +
                           "    reg3 int,\n" +
                           "    reg2 int\n" +
-                          ") WITH ID = " + cfs.metadata.id + "\n";
+                          ") WITH ID = " + cfs.metadata.id.toLongString() + "\n";
 
         assertThat(schema,
                    allOf(startsWith(expected),
@@ -577,7 +600,7 @@ public class SchemaCQLHelperTest extends CQLTester
     public void testSystemKsSnapshot()
     {
         ColumnFamilyStore cfs = Keyspace.open("system").getColumnFamilyStore("peers");
-        cfs.snapshot(SNAPSHOT);
+        SnapshotManager.instance.takeSnapshot(SNAPSHOT, cfs.getKeyspaceTableName());
 
         Assert.assertTrue(cfs.getDirectories().getSnapshotManifestFile(SNAPSHOT).exists());
         Assert.assertFalse(cfs.getDirectories().getSnapshotSchemaFile(SNAPSHOT).exists());

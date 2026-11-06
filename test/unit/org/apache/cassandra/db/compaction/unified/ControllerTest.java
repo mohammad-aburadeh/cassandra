@@ -25,10 +25,13 @@ import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
 import com.google.common.collect.ImmutableList;
+
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.BeforeClass;
 import org.junit.Test;
+import org.mockito.Mock;
+import org.mockito.MockitoAnnotations;
 
 import org.apache.cassandra.Util;
 import org.apache.cassandra.config.DatabaseDescriptor;
@@ -41,8 +44,6 @@ import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.Overlaps;
-import org.mockito.Mock;
-import org.mockito.MockitoAnnotations;
 
 import static java.lang.String.format;
 import static org.apache.cassandra.utils.LocalizeString.toLowerCaseLocalized;
@@ -119,6 +120,124 @@ public class ControllerTest
     public void testValidateOptionsIntegers()
     {
         testValidateOptions(true);
+    }
+
+    public void targetSSTableSizeValidator(String inputSize) 
+    {
+        Map<String, String> options = new HashMap<>();
+        options.putIfAbsent(Controller.TARGET_SSTABLE_SIZE_OPTION, inputSize);
+        assertThatExceptionOfType(ConfigurationException.class)
+        .describedAs("Should have thrown a ConfigurationException when target_sstable_size is greater than Long.MAX_VALUE")
+        .isThrownBy(() -> Controller.validateOptions(options))
+        .withMessageContaining(format("target_sstable_size %s is out of range of Long.", inputSize));
+    }
+
+    @Test
+    public void testCassandra20398Values()
+    {
+        //TARGET_SSTABLE_SIZE_OPTION = 12E899, the value reported in CASSANDRA-20398
+        String inputSize = "12E899 B";
+        targetSSTableSizeValidator(inputSize); 
+    }
+
+    @Test
+    public void testValidateOptionsTargetSSTableSizeGTLongMax()
+    {
+        //TARGET_SSTABLE_SIZE_OPTION > LONG.MAX_VALUE 
+        // the inputSize is Long.MAX_VALUE + 100
+        String inputSize = "9223372036854775907 B"; 
+        targetSSTableSizeValidator(inputSize); 
+    }
+
+    @Test
+    public void testValidateOptionsTargetSSTableSizeLTMinTargetSize()
+    {
+        // TARGET_SSTABLE_SIZE_OPTION < Default MIN_TARGET_SSTABLE_SIZE (1048576) 
+        Map<String, String> options = new HashMap<>();
+        String inputSize = "1048000 B";
+        options.putIfAbsent(Controller.TARGET_SSTABLE_SIZE_OPTION, inputSize);
+        assertThatExceptionOfType(ConfigurationException.class)
+        .describedAs("Should have thrown a ConfigurationException when target_sstable_size is less than default MIN_TARGET_SSTABLE_SIZE")
+        .isThrownBy(() -> Controller.validateOptions(options))
+        .withMessageContaining(format("target_sstable_size %s is not acceptable, size must be at least %s", inputSize, FBUtilities.prettyPrintMemory(Controller.MIN_TARGET_SSTABLE_SIZE)));
+    }
+
+    @Test
+    public void testValidateOptionsTargetSSTableSizeGTIntMax()
+    {
+        //TEST 4: Verifying if TARGET_SSTABLE_SIZE_OPTION (3650722199) < MIN_TARGET_SSTABLE_SIZE (2581450423)
+        // Previously, TARGET_SSTABLE_SIZE_OPTION * 0.7 was stored as Integer which would 3650722199 * 0.7 = 2147483647
+        // By storing it in a Long, 3650722199 * 0.7 = 2581450424. If TARGET_SSTABLE_SIZE_OPTION * 0.7 is truncated, 
+        //this test case will fail
+        try
+        {
+            Map<String, String> options = new HashMap<>();
+            options.putIfAbsent(Controller.TARGET_SSTABLE_SIZE_OPTION, "3650722199 B");
+            options.putIfAbsent(Controller.MIN_SSTABLE_SIZE_OPTION, "2581450423 B");
+            Controller.validateOptions(options);
+        } catch(ConfigurationException e) {
+            fail("3650722199 * 0.7 got truncated. " + e.getMessage());
+        }
+    }
+
+    @Test
+    public void testMaxSstablesPerShardFactor()
+    {
+        Map<String, String> options = new HashMap<>();
+        Controller controller = Controller.fromOptions(cfs, options);
+        assertEquals(Controller.DEFAULT_MAX_SSTABLES_PER_SHARD_FACTOR, controller.getMaxSstablesPerShardFactor(), epsilon);
+
+        options.put(Controller.MAX_SSTABLES_PER_SHARD_FACTOR_OPTION, "123.456");
+        Controller.validateOptions(options);
+        controller = Controller.fromOptions(cfs, options);
+        assertEquals(123.456, controller.getMaxSstablesPerShardFactor(), epsilon);
+
+        options.put(Controller.MAX_SSTABLES_PER_SHARD_FACTOR_OPTION, "1e1000");
+        Controller.validateOptions(options);
+        controller = Controller.fromOptions(cfs, options);
+        assertEquals(Double.POSITIVE_INFINITY, controller.getMaxSstablesPerShardFactor(), epsilon);
+
+        options.put(Controller.MAX_SSTABLES_PER_SHARD_FACTOR_OPTION, "0");
+        Controller.validateOptions(options);
+        controller = Controller.fromOptions(cfs, options);
+        assertEquals(0.0, controller.getMaxSstablesPerShardFactor(), epsilon);
+
+        options.put(Controller.MAX_SSTABLES_PER_SHARD_FACTOR_OPTION, "0.9");
+        assertThatExceptionOfType(ConfigurationException.class).isThrownBy(() -> Controller.validateOptions(options));
+
+        options.put(Controller.MAX_SSTABLES_PER_SHARD_FACTOR_OPTION, "invalid");
+        assertThatExceptionOfType(ConfigurationException.class).isThrownBy(() -> Controller.validateOptions(options));
+    }
+
+    @Test
+    public void testMaxSstablesPerShardFactorValidationMessages()
+    {
+        Map<String, String> options = new HashMap<>();
+        options.put(Controller.MAX_SSTABLES_PER_SHARD_FACTOR_OPTION, "1");
+        Controller.validateOptions(options);
+        assertEquals(1.0, Controller.fromOptions(cfs, options).getMaxSstablesPerShardFactor(), epsilon);
+
+        testMaxSstablesPerShardFactorError("0.999", "max_sstables_per_shard_factor 0.999 must be 0 to disable or a number greater than or equal to 1");
+        testMaxSstablesPerShardFactorError("-1", "max_sstables_per_shard_factor -1.0 must be 0 to disable or a number greater than or equal to 1");
+        // NaN compares false to every number, so validation must reject it explicitly
+        testMaxSstablesPerShardFactorError("NaN", "max_sstables_per_shard_factor NaN must be 0 to disable or a number greater than or equal to 1");
+        testMaxSstablesPerShardFactorError("abc", "abc is not a parsable number for max_sstables_per_shard_factor");
+
+        // The system property default goes through the same check, named after the property
+        assertThatExceptionOfType(ConfigurationException.class)
+        .isThrownBy(() -> Controller.validateMaxSstablesPerShardFactor(0.5, "unified_compaction.max_sstables_per_shard_factor"))
+        .withMessageContaining("unified_compaction.max_sstables_per_shard_factor 0.5 must be 0 to disable or a number greater than or equal to 1");
+        assertEquals(0.0, Controller.validateMaxSstablesPerShardFactor(0, "unified_compaction.max_sstables_per_shard_factor"), epsilon);
+    }
+
+    void testMaxSstablesPerShardFactorError(String input, String message)
+    {
+        Map<String, String> options = new HashMap<>();
+        options.put(Controller.MAX_SSTABLES_PER_SHARD_FACTOR_OPTION, input);
+        assertThatExceptionOfType(ConfigurationException.class)
+        .describedAs("Should have thrown a ConfigurationException for max_sstables_per_shard_factor " + input)
+        .isThrownBy(() -> Controller.validateOptions(options))
+        .withMessageContaining(message);
     }
 
     void testValidateOptions(boolean useIntegers)
@@ -579,7 +698,7 @@ public class ControllerTest
         assertThatExceptionOfType(ConfigurationException.class)
         .describedAs("Should have thrown a ConfigurationException when min_sstable_size is greater than target_sstable_size")
         .isThrownBy(() -> Controller.validateOptions(options))
-        .withMessageContaining(format("less than the target size minimum: %s", FBUtilities.prettyPrintMemory(limit)));
+        .withMessageContaining(format("Invalid configuration, %s (%s) should be less than 70%% of the targetSSTableSize (%s)", Controller.MIN_SSTABLE_SIZE_OPTION,  FBUtilities.prettyPrintMemory(limit+1), FBUtilities.prettyPrintMemory(Controller.DEFAULT_TARGET_SSTABLE_SIZE)));
 
         // test min < configured target table size * INV_SQRT_2
         limit = (int) Math.ceil(Controller.MIN_TARGET_SSTABLE_SIZE * 2 * Controller.INVERSE_SQRT_2);
@@ -589,6 +708,6 @@ public class ControllerTest
         assertThatExceptionOfType(ConfigurationException.class)
         .describedAs("Should have thrown a ConfigurationException when min_sstable_size is greater than target_sstable_size")
         .isThrownBy(() -> Controller.validateOptions(options))
-        .withMessageContaining(format("less than the target size minimum: %s", FBUtilities.prettyPrintMemory(limit)));
+        .withMessageContaining(format("Invalid configuration, %s (%s) should be less than 70%% of the targetSSTableSize (%s)", Controller.MIN_SSTABLE_SIZE_OPTION, FBUtilities.prettyPrintMemory(limit + 1), FBUtilities.prettyPrintMemory(Controller.MIN_TARGET_SSTABLE_SIZE * 2)));
     }
 }

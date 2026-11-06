@@ -26,7 +26,6 @@ import java.util.concurrent.atomic.AtomicReference;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.concurrent.OpOrder;
 
@@ -86,7 +85,7 @@ public class SlabAllocator extends MemtableBufferAllocator
         if (size == 0)
             return ByteBufferUtil.EMPTY_BYTE_BUFFER;
 
-        (allocateOnHeapOnly ? onHeap() : offHeap()).allocate(size, opGroup);
+        (allocateOnHeapOnly ? onHeap() : offHeap()).allocate(size);
         // satisfy large allocations directly from JVM since they don't cause fragmentation
         // as badly, and fill up our regions quickly
         if (size > MAX_CLONED_SIZE)
@@ -116,7 +115,7 @@ public class SlabAllocator extends MemtableBufferAllocator
     public void setDiscarded()
     {
         for (Region region : offHeapRegions)
-            FileUtils.clean(region.data);
+            MemoryUtil.clean(region.data);
         super.setDiscarded();
     }
 

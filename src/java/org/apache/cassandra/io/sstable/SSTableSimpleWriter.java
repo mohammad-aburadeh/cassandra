@@ -18,6 +18,7 @@
 package org.apache.cassandra.io.sstable;
 
 import java.io.IOException;
+import java.util.Collection;
 
 import com.google.common.base.Preconditions;
 import com.google.common.base.Throwables;
@@ -25,6 +26,7 @@ import com.google.common.base.Throwables;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.RegularAndStaticColumns;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
+import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.schema.TableMetadataRef;
 
@@ -62,10 +64,33 @@ class SSTableSimpleWriter extends AbstractSSTableSimpleWriter
      * @param maxSSTableSizeInMiB defines the max SSTable size if the value is positive.
      *                            Any non-positive value indicates the sstable size is unlimited.
      */
-    protected SSTableSimpleWriter(File directory, TableMetadataRef metadata, RegularAndStaticColumns columns, long maxSSTableSizeInMiB)
+    public SSTableSimpleWriter(File directory, TableMetadataRef metadata, RegularAndStaticColumns columns, long maxSSTableSizeInMiB)
     {
-        super(directory, metadata, columns);
+        this(null, directory, metadata, columns, maxSSTableSizeInMiB, SSTableIdFactory.instance.defaultBuilder());
+    }
+
+    /**
+     * Create a SSTable writer for sorted input data.
+     * When a positive {@param maxSSTableSizeInMiB} is defined, the writer outputs a sequence of SSTables,
+     * whose sizes do not exceed the specified value.
+     *
+     * @param owner owner of sstables this writer creates
+     * @param directory directory to store the sstable files
+     * @param metadata table metadata
+     * @param columns columns to update
+     * @param maxSSTableSizeInMiB defines the max SSTable size if the value is positive.
+     *                            Any non-positive value indicates the sstable size is unlimited.
+     */
+    protected SSTableSimpleWriter(SSTable.Owner owner, File directory, TableMetadataRef metadata, RegularAndStaticColumns columns, long maxSSTableSizeInMiB)
+    {
+        this(owner, directory, metadata, columns, maxSSTableSizeInMiB, SSTableIdFactory.instance.defaultBuilder());
+    }
+
+    protected SSTableSimpleWriter(SSTable.Owner owner, File directory, TableMetadataRef metadata, RegularAndStaticColumns columns, long maxSSTableSizeInMiB, SSTableId.Builder<? extends SSTableId> idBuilder)
+    {
+        super(directory, metadata, columns, idBuilder);
         this.maxSSTableSizeInBytes = maxSSTableSizeInMiB * 1024L * 1024L;
+        this.owner = owner;
     }
 
     @Override
@@ -137,8 +162,11 @@ class SSTableSimpleWriter extends AbstractSSTableSimpleWriter
     {
         try
         {
-            if (writer != null)
-                writer.finish(false);
+            if (writer == null)
+                return;
+
+            Collection<SSTableReader> finished = writer.finish(shouldOpenSSTables());
+            notifySSTableProduced(finished);
         }
         catch (Throwable t)
         {

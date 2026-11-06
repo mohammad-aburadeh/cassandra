@@ -21,6 +21,7 @@ import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -43,11 +44,12 @@ import org.apache.cassandra.serializers.CollectionSerializer;
 import org.apache.cassandra.serializers.MapSerializer;
 import org.apache.cassandra.serializers.MarshalException;
 import org.apache.cassandra.transport.ProtocolVersion;
+import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.JsonUtils;
+import org.apache.cassandra.utils.Pair;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable.Version;
 import org.apache.cassandra.utils.bytecomparable.ByteSource;
 import org.apache.cassandra.utils.bytecomparable.ByteSourceInverse;
-import org.apache.cassandra.utils.Pair;
 
 public class MapType<K, V> extends CollectionType<Map<K, V>>
 {
@@ -153,7 +155,7 @@ public class MapType<K, V> extends CollectionType<Map<K, V>>
     }
 
     @Override
-    public AbstractType<?> freeze()
+    public MapType<K, V> freeze()
     {
         // freeze key/value to match org.apache.cassandra.cql3.CQL3Type.Raw.RawCollection.freeze
         return isMultiCell ? getInstance(this.keys.freeze(), this.values.freeze(), false) : this;
@@ -314,6 +316,19 @@ public class MapType<K, V> extends CollectionType<Map<K, V>>
         return bbs;
     }
 
+    public List<byte[]> serializedValuesAsByteArrays(Iterator<Cell<?>> cells)
+    {
+        assert isMultiCell;
+        List<byte[]> bbs = new ArrayList<>();
+        while (cells.hasNext())
+        {
+            Cell<?> c = cells.next();
+            bbs.add(ByteBufferUtil.getArrayUnsafeNullable(c.path().get(0)));
+            bbs.add(c.valueAsArray());
+        }
+        return bbs;
+    }
+
     @Override
     public Term fromJSONObject(Object parsed) throws MarshalException
     {
@@ -384,25 +399,36 @@ public class MapType<K, V> extends CollectionType<Map<K, V>>
     @Override
     public List<ByteBuffer> filterSortAndValidateElements(List<ByteBuffer> buffers)
     {
+        return filterSortAndValidateElements(buffers, ByteBufferAccessor.instance, getKeysType().comparatorSet.buffer);
+    }
+
+    @Override
+    public List<byte[]> filterSortAndValidateElementsFromArrays(List<byte[]> buffers)
+    {
+        return filterSortAndValidateElements(buffers, ByteArrayAccessor.instance, getKeysType().comparatorSet.array);
+    }
+
+    private <T> List<T> filterSortAndValidateElements(List<T> buffers, ValueAccessor<T> valueAccessor, Comparator<T> comparator)
+    {
         // We depend on Maps to be properly sorted by their keys, so use a sorted map implementation here.
-        SortedMap<ByteBuffer, ByteBuffer> map = new TreeMap<>(getKeysType());
-        Iterator<ByteBuffer> iter = buffers.iterator();
+        SortedMap<T, T> map = new TreeMap<>(comparator);
+        Iterator<T> iter = buffers.iterator();
         while (iter.hasNext())
         {
-            ByteBuffer keyBytes = iter.next();
-            ByteBuffer valueBytes = iter.next();
+            T keyBytes = iter.next();
+            T valueBytes = iter.next();
 
             if (keyBytes == null || valueBytes == null)
                 throw new MarshalException("null is not supported inside collections");
 
-            getKeysType().validate(keyBytes);
-            getValuesType().validate(valueBytes);
+            getKeysType().validate(keyBytes, valueAccessor);
+            getValuesType().validate(valueBytes, valueAccessor);
 
             map.put(keyBytes, valueBytes);
         }
 
-        List<ByteBuffer> sortedBuffers = new ArrayList<>(map.size() << 1);
-        for (Map.Entry<ByteBuffer, ByteBuffer> entry : map.entrySet())
+        List<T> sortedBuffers = new ArrayList<>(map.size() << 1);
+        for (Map.Entry<T, T> entry : map.entrySet())
         {
             sortedBuffers.add(entry.getKey());
             sortedBuffers.add(entry.getValue());

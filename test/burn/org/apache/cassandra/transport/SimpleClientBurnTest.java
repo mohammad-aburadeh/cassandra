@@ -20,10 +20,15 @@ package org.apache.cassandra.transport;
 
 import java.net.InetAddress;
 import java.net.ServerSocket;
-import java.nio.ByteBuffer;
 import java.security.SecureRandom;
-import java.util.*;
-import java.util.concurrent.*;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
 import org.junit.Assert;
@@ -32,7 +37,6 @@ import org.junit.Test;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import io.netty.buffer.ByteBuf;
 import org.apache.cassandra.auth.AllowAllAuthenticator;
 import org.apache.cassandra.auth.AllowAllAuthorizer;
 import org.apache.cassandra.auth.AllowAllNetworkAuthorizer;
@@ -44,6 +48,8 @@ import org.apache.cassandra.service.QueryState;
 import org.apache.cassandra.transport.messages.QueryMessage;
 import org.apache.cassandra.transport.messages.ResultMessage;
 import org.apache.cassandra.utils.AssertUtil;
+
+import io.netty.buffer.ByteBuf;
 
 import static org.apache.cassandra.config.EncryptionOptions.TlsEncryptionPolicy.UNENCRYPTED;
 import static org.apache.cassandra.transport.BurnTestUtil.SizeCaps;
@@ -138,11 +144,11 @@ public class SimpleClientBurnTest
         Arrays.asList(
         () -> new SimpleClient(address.getHostAddress(),
                                port, ProtocolVersion.V5, true,
-                               new EncryptionOptions())
+                               new EncryptionOptions.ClientEncryptionOptions())
               .connect(false),
         () -> new SimpleClient(address.getHostAddress(),
                                port, ProtocolVersion.V4, false,
-                               new EncryptionOptions())
+                               new EncryptionOptions.ClientEncryptionOptions())
               .connect(false)
         );
 
@@ -183,11 +189,11 @@ public class SimpleClientBurnTest
                             Assert.assertEquals(expected.result.rows.size(), actual.result.rows.size());
                             for (int i = 0; i < expected.result.rows.size(); i++)
                             {
-                                List<ByteBuffer> expectedRow = expected.result.rows.get(i);
-                                List<ByteBuffer> actualRow = actual.result.rows.get(i);
+                                List<byte[]> expectedRow = expected.result.rows.get(i);
+                                List<byte[]> actualRow = actual.result.rows.get(i);
                                 Assert.assertEquals(expectedRow.size(), actualRow.size());
                                 for (int col = 0; col < expectedRow.size(); col++)
-                                    Assert.assertEquals(expectedRow.get(col), actualRow.get(col));
+                                    Assert.assertArrayEquals(expectedRow.get(col), actualRow.get(col));
                             }
                         }
                         counter++;

@@ -26,6 +26,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.function.Function;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 import com.google.common.collect.RangeSet;
 
@@ -39,13 +40,18 @@ import org.apache.cassandra.db.marshal.MultiElementType;
 import org.apache.cassandra.db.marshal.SetType;
 import org.apache.cassandra.db.rows.CellPath;
 import org.apache.cassandra.db.rows.ComplexColumnData;
+import org.apache.cassandra.dht.IPartitioner;
+import org.apache.cassandra.io.util.DataInputPlus;
+import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.serializers.ListSerializer;
 import org.apache.cassandra.utils.ByteBufferUtil;
 
+import static com.google.common.base.Preconditions.checkArgument;
 import static org.apache.cassandra.cql3.statements.RequestValidations.checkFalse;
 import static org.apache.cassandra.cql3.statements.RequestValidations.checkTrue;
 import static org.apache.cassandra.cql3.statements.RequestValidations.invalidRequest;
+import static org.apache.cassandra.db.TypeSizes.sizeofUnsignedVInt;
 
 public enum Operator
 {
@@ -89,12 +95,12 @@ public enum Operator
         }
 
         @Override
-        public void restrict(RangeSet<ClusteringElements> rangeSet, List<ClusteringElements> args)
+        public void restrict(RangeSet<ClusteringElements> rangeSet, List<ClusteringElements> args, IPartitioner partitioner)
         {
             assert args.size() == 1 : this + " accept only one single value";
             ClusteringElements arg = args.get(0);
-            rangeSet.removeAll(ClusteringElements.lessThan(arg));
-            rangeSet.removeAll(ClusteringElements.greaterThan(arg));
+            rangeSet.removeAll(ClusteringElements.lessThan(arg, partitioner));
+            rangeSet.removeAll(ClusteringElements.greaterThan(arg, partitioner));
         }
 
         @Override
@@ -138,10 +144,10 @@ public enum Operator
         }
 
         @Override
-        public void restrict(RangeSet<ClusteringElements> rangeSet, List<ClusteringElements> args)
+        public void restrict(RangeSet<ClusteringElements> rangeSet, List<ClusteringElements> args, IPartitioner partitioner)
         {
             assert args.size() == 1 : this + " accept only one single value";
-            rangeSet.removeAll(ClusteringElements.atLeast(args.get(0)));
+            rangeSet.removeAll(ClusteringElements.atLeast(args.get(0), partitioner));
         }
 
         @Override
@@ -192,10 +198,10 @@ public enum Operator
         }
 
         @Override
-        public void restrict(RangeSet<ClusteringElements> rangeSet, List<ClusteringElements> args)
+        public void restrict(RangeSet<ClusteringElements> rangeSet, List<ClusteringElements> args, IPartitioner partitioner)
         {
             assert args.size() == 1 : this + " accept only one single value";
-            rangeSet.removeAll(ClusteringElements.greaterThan(args.get(0)));
+            rangeSet.removeAll(ClusteringElements.greaterThan(args.get(0), partitioner));
         }
 
         @Override
@@ -246,10 +252,10 @@ public enum Operator
         }
 
         @Override
-        public void restrict(RangeSet<ClusteringElements> rangeSet, List<ClusteringElements> args)
+        public void restrict(RangeSet<ClusteringElements> rangeSet, List<ClusteringElements> args, IPartitioner partitioner)
         {
             assert args.size() == 1 : this + " accept only one single value";
-            rangeSet.removeAll(ClusteringElements.lessThan(args.get(0)));
+            rangeSet.removeAll(ClusteringElements.lessThan(args.get(0), partitioner));
         }
 
         @Override
@@ -299,10 +305,10 @@ public enum Operator
         }
 
         @Override
-        public void restrict(RangeSet<ClusteringElements> rangeSet, List<ClusteringElements> args)
+        public void restrict(RangeSet<ClusteringElements> rangeSet, List<ClusteringElements> args, IPartitioner partitioner)
         {
             assert args.size() == 1 : this + " accept only one single value";
-            rangeSet.removeAll(ClusteringElements.atMost(args.get(0)));
+            rangeSet.removeAll(ClusteringElements.atMost(args.get(0), partitioner));
         }
 
         @Override
@@ -493,7 +499,7 @@ public enum Operator
         }
 
         @Override
-        public void restrict(RangeSet<ClusteringElements> rangeSet, List<ClusteringElements> args)
+        public void restrict(RangeSet<ClusteringElements> rangeSet, List<ClusteringElements> args, IPartitioner partitioner)
         {
             assert args.size() == 1;
             rangeSet.remove(ClusteringElements.notEqualTo(args.get(0)));
@@ -604,7 +610,7 @@ public enum Operator
 
         public boolean isSatisfiedBy(AbstractType<?> type, ByteBuffer leftOperand, ByteBuffer rightOperand)
         {
-            return leftOperand != null && ByteBufferUtil.contains(leftOperand, rightOperand);
+            return leftOperand != null && leftOperand.equals(rightOperand);
         }
     },
     LIKE(14)
@@ -613,12 +619,6 @@ public enum Operator
         public boolean isSatisfiedBy(AbstractType<?> type, ByteBuffer leftOperand, ByteBuffer rightOperand)
         {
             throw new UnsupportedOperationException();
-        }
-
-        @Override
-        public boolean requiresIndexing()
-        {
-            return true;
         }
     },
     ANN(15)
@@ -670,7 +670,7 @@ public enum Operator
         }
 
         @Override
-        public void restrict(RangeSet<ClusteringElements> rangeSet, List<ClusteringElements> args)
+        public void restrict(RangeSet<ClusteringElements> rangeSet, List<ClusteringElements> args, IPartitioner partitioner)
         {
             for (ClusteringElements clustering : args)
                 rangeSet.remove(ClusteringElements.notEqualTo(clustering));
@@ -788,8 +788,8 @@ public enum Operator
         public boolean isSatisfiedBy(AbstractType<?> type, ByteBuffer leftOperand, ByteBuffer rightOperand)
         {
             List<ByteBuffer> buffers = ListType.getInstance(type, false).unpack(rightOperand);
-            // We use compare instead of compareForCQL to deal properly with reversed clustering columns
-            return type.compare(leftOperand, buffers.get(0)) >= 0 && type.compare(leftOperand, buffers.get(1)) <= 0;
+            AbstractType<?> unwrapped = type.unwrap();
+            return unwrapped.compare(leftOperand, buffers.get(0)) >= 0 && unwrapped.compare(leftOperand, buffers.get(1)) <= 0;
         }
 
         @Override
@@ -799,12 +799,11 @@ public enum Operator
         }
 
         @Override
-        public void restrict(RangeSet<ClusteringElements> rangeSet, List<ClusteringElements> args)
+        public void restrict(RangeSet<ClusteringElements> rangeSet, List<ClusteringElements> args, IPartitioner partitioner)
         {
             assert args.size() == 2 : this + " accepts exactly two values";
-            args.sort(ClusteringElements.CQL_COMPARATOR);
-            rangeSet.removeAll(ClusteringElements.lessThan(args.get(0)));
-            rangeSet.removeAll(ClusteringElements.greaterThan(args.get(1)));
+            rangeSet.removeAll(ClusteringElements.lessThan(args.get(0), partitioner));
+            rangeSet.removeAll(ClusteringElements.greaterThan(args.get(1), partitioner));
         }
 
         @Override
@@ -827,6 +826,25 @@ public enum Operator
     {
         BINARY, TERNARY, MULTI_VALUE;
     };
+
+    private static final Operator[] idToOperatorMapping;
+
+    static
+    {
+        Operator[] operators = values();
+        int maxId = Stream.of(operators)
+                .map(Operator::getValue)
+                .max(Integer::compareTo)
+                .get();
+
+        idToOperatorMapping = new Operator[maxId + 1];
+        for (Operator operator : operators)
+        {
+            if (null != idToOperatorMapping[operator.b])
+                throw new IllegalStateException("Duplicate Operator id " + operator.b);
+            idToOperatorMapping[operator.b] = operator;
+        }
+    }
 
     /**
      * The binary representation of this <code>Enum</code> value.
@@ -851,6 +869,17 @@ public enum Operator
     public void writeTo(DataOutput output) throws IOException
     {
         output.writeInt(getValue());
+    }
+
+    /**
+     * Write the serialized version of this <code>Operator</code> to the specified output.
+     *
+     * @param output the output to write to
+     * @throws IOException if an I/O problem occurs while writing to the specified output
+     */
+    public void writeToUnsignedVInt(DataOutputPlus output) throws IOException
+    {
+        output.writeUnsignedVInt32(b);
     }
 
     public int getValue()
@@ -885,12 +914,27 @@ public enum Operator
      */
     public static Operator readFrom(DataInput input) throws IOException
     {
-          int b = input.readInt();
-          for (Operator operator : values())
-              if (operator.b == b)
-                  return operator;
+        return fromBinary(input.readInt());
+    }
 
-          throw new IOException(String.format("Cannot resolve Relation.Type from binary representation: %s", b));
+    /**
+     * Deserializes a <code>Operator</code> instance from the specified input.
+     *
+     * @param input the input to read from
+     * @return the <code>Operator</code> instance deserialized
+     * @throws IOException if a problem occurs while deserializing the <code>Type</code> instance.
+     */
+    public static Operator readFromUnsignedVInt(DataInputPlus input) throws IOException
+    {
+        return fromBinary(input.readUnsignedVInt32());
+    }
+
+    private static Operator fromBinary(int b) throws IOException
+    {
+        checkArgument(b > -1, "b must be > -1 to be a valid Operator id");
+        if (b > idToOperatorMapping.length)
+            throw new IOException(String.format("Cannot resolve Operator from binary representation: %s", b));
+        return idToOperatorMapping[b];
     }
 
 
@@ -1023,7 +1067,7 @@ public enum Operator
      * @param rangeSet the range set to restrict
      * @param args the operator arguments
      */
-    public void restrict(RangeSet<ClusteringElements> rangeSet, List<ClusteringElements> args)
+    public void restrict(RangeSet<ClusteringElements> rangeSet, List<ClusteringElements> args, IPartitioner partitioner)
     {
         throw new UnsupportedOperationException(this + " is not a range operator");
     }
@@ -1148,5 +1192,10 @@ public enum Operator
             return String.format("%s %s %s AND %s", leftOperand, this, terms.get(0), terms.get(1));
         }
         return String.format("%s %s %s", leftOperand, this, rightOperand);
+    }
+
+    public long sizeAsUnsignedVInt()
+    {
+        return sizeofUnsignedVInt(b);
     }
 }

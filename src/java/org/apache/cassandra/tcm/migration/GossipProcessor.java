@@ -18,24 +18,24 @@
 
 package org.apache.cassandra.tcm.migration;
 
+import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.Commit;
+import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.tcm.Processor;
 import org.apache.cassandra.tcm.Retry;
-import org.apache.cassandra.tcm.log.Entry;
-import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.tcm.Transformation;
-import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.tcm.log.Entry;
 
 public class GossipProcessor implements Processor
 {
     @Override
-    public Commit.Result commit(Entry.Id entryId, Transformation transform, Epoch lastKnown, Retry.Deadline retryPolicy)
+    public Commit.Result commit(Entry.Id entryId, Transformation transform, Epoch lastKnown, Retry retryPolicy)
     {
         throw new IllegalStateException("Can't commit transformations when running in gossip mode. Enable the ClusterMetadataService with `nodetool cms initialize`.");
     }
 
     @Override
-    public ClusterMetadata fetchLogAndWait(Epoch waitFor, Retry.Deadline retryPolicy)
+    public ClusterMetadata fetchLogAndWait(Epoch waitFor, Retry retryPolicy)
     {
         return ClusterMetadata.current();
     }

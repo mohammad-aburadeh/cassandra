@@ -21,14 +21,18 @@ package org.apache.cassandra.tcm.transformations;
 import java.io.IOException;
 import java.util.HashSet;
 import java.util.Set;
+import java.util.stream.Collectors;
 
 import com.google.common.collect.ImmutableSet;
+
+import accord.utils.Invariants;
 
 import org.apache.cassandra.db.TypeSizes;
 import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
+import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.tcm.Transformation;
@@ -85,7 +89,7 @@ import static org.apache.cassandra.exceptions.ExceptionCode.INVALID;
  */
 public class PrepareJoin implements Transformation
 {
-    public static final Serializer<PrepareJoin> serializer = new Serializer<PrepareJoin>()
+    public static final Serializer<PrepareJoin> serializer = new Serializer<>()
     {
         public PrepareJoin construct(NodeId nodeId, Set<Token> tokens, PlacementProvider placementProvider, boolean joinTokenRing, boolean streamData)
         {
@@ -105,8 +109,8 @@ public class PrepareJoin implements Transformation
                        boolean joinTokenRing,
                        boolean streamData)
     {
-        this.nodeId = nodeId;
-        this.tokens = tokens;
+        this.nodeId = Invariants.nonNull(nodeId);
+        this.tokens = Invariants.nonNull(tokens);
         this.placementProvider = placementProvider;
         this.joinTokenRing = joinTokenRing;
         this.streamData = streamData;
@@ -131,9 +135,19 @@ public class PrepareJoin implements Transformation
         if (!ALLOWED_STATES.contains(prev.directory.peerState(nodeId)))
             return new Rejected(INVALID, String.format("Rejecting this plan as the node %s is in state %s",
                                                        nodeId, prev.directory.peerState(nodeId)));
+        Set<Token> alreadyAssigned = prev.tokenMap.tokens().stream().filter(tokens::contains).collect(Collectors.toSet());
+        if (!alreadyAssigned.isEmpty())
+        {
+            String assignedString = alreadyAssigned.stream()
+                                                   .map(t -> {
+                                                       NodeId n = prev.tokenMap.owner(t);
+                                                       InetAddressAndPort e = prev.directory.endpoint(n);
+                                                       return String.format("%s (node %s|%s)", t, n.id(), e);
+                                                   }).collect(Collectors.joining(","));
+            return new Rejected(INVALID, String.format("Rejecting this plan as some tokens are already assigned: [%s]", assignedString));
+        }
 
         PlacementTransitionPlan transitionPlan = placementProvider.planForJoin(prev, nodeId, tokens, prev.schema.getKeyspaces());
-
         LockedRanges.AffectedRanges rangesToLock = transitionPlan.affectedRanges();
         LockedRanges.Key alreadyLockedBy = prev.lockedRanges.intersects(rangesToLock);
         if (!alreadyLockedBy.equals(LockedRanges.NOT_LOCKED))
@@ -153,10 +167,10 @@ public class PrepareJoin implements Transformation
                                                              startJoin, midJoin, finishJoin,
                                                              joinTokenRing, streamData);
         if (!prev.tokenMap.isEmpty())
-            assertPreExistingWriteReplica(prev.placements, transitionPlan);
+            assertPreExistingWriteReplica(prev, transitionPlan);
 
         LockedRanges newLockedRanges = prev.lockedRanges.lock(lockKey, rangesToLock);
-        DataPlacements startingPlacements = transitionPlan.toSplit.apply(prev.nextEpoch(), prev.placements);
+        DataPlacements startingPlacements = transitionPlan.toSplit.apply(prev.directory, prev.nextEpoch(), prev.placements());
         ClusterMetadata.Transformer proposed = prev.transformer()
                                                    .with(newLockedRanges)
                                                    .with(startingPlacements)
@@ -165,9 +179,9 @@ public class PrepareJoin implements Transformation
         return Transformation.success(proposed, rangesToLock);
     }
 
-    void assertPreExistingWriteReplica(DataPlacements placements, PlacementTransitionPlan transitionPlan)
+    void assertPreExistingWriteReplica(ClusterMetadata metadata, PlacementTransitionPlan transitionPlan)
     {
-        transitionPlan.assertPreExistingWriteReplica(placements);
+        transitionPlan.assertPreExistingWriteReplica(metadata);
     }
 
     public static abstract class Serializer<T extends PrepareJoin> implements AsymmetricMetadataSerializer<Transformation, T>

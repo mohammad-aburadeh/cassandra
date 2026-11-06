@@ -49,9 +49,27 @@ public class HeapPool extends MemtablePool
             super(pool.onHeap.newAllocator(), pool.offHeap.newAllocator());
         }
 
+        protected Cloner allocator(OpOrder.Group opGroup)
+        {
+            return new ByteBufferCloner()
+            {
+                @Override
+                public boolean isContextAwareCloningSupported()
+                {
+                    return false;
+                }
+
+                @Override
+                public ByteBuffer allocate(int size)
+                {
+                    return Allocator.this.allocate(size, opGroup);
+                }
+            };
+        }
+
         public ByteBuffer allocate(int size, OpOrder.Group opGroup)
         {
-            super.onHeap().allocate(size, opGroup);
+            super.onHeap().allocate(size);
             return ByteBuffer.allocate(size);
         }
 
@@ -87,10 +105,10 @@ public class HeapPool extends MemtablePool
             {
                 return new MemtableAllocator.SubAllocator(this)
                 {
-                    public void allocate(long size, OpOrder.Group opGroup)
+                    public void allocate(long size)
                     {
                         onAllocated.accept(size, table);
-                        super.allocate(size, opGroup);
+                        super.allocate(size);
                     }
                 };
             }
@@ -115,7 +133,7 @@ public class HeapPool extends MemtablePool
 
             public ByteBuffer allocate(int size, OpOrder.Group opGroup)
             {
-                super.onHeap().allocate(size, opGroup);
+                super.onHeap().allocate(size);
                 return ByteBuffer.allocate(size);
             }
 
@@ -127,7 +145,20 @@ public class HeapPool extends MemtablePool
 
             public Cloner cloner(OpOrder.Group opGroup)
             {
-                return allocator(opGroup);
+                return new ByteBufferCloner()
+                {
+                    @Override
+                    public boolean isContextAwareCloningSupported()
+                    {
+                        return false;
+                    }
+
+                    @Override
+                    public ByteBuffer allocate(int size)
+                    {
+                        return Logged.Allocator.this.allocate(size, opGroup);
+                    }
+                };
             }
         }
 

@@ -24,22 +24,30 @@ import java.nio.ByteBuffer;
 import java.nio.file.NoSuchFileException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.NavigableSet;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 import java.util.stream.Collectors;
 
 import com.google.common.base.Preconditions;
 import com.google.common.collect.Sets;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.ColumnSpecification;
 import org.apache.cassandra.cql3.QueryOptions;
 import org.apache.cassandra.cql3.QueryProcessor;
-import org.apache.cassandra.cql3.UpdateParameters;
+import org.apache.cassandra.cql3.RowUpdateBuilder;
+import org.apache.cassandra.cql3.RowUpdateBuilder.RegularRowUpdateBuilder;
 import org.apache.cassandra.cql3.functions.types.TypeCodec;
 import org.apache.cassandra.cql3.functions.types.UserType;
 import org.apache.cassandra.cql3.statements.ModificationStatement;
@@ -52,14 +60,18 @@ import org.apache.cassandra.db.Directories;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.Slice;
 import org.apache.cassandra.db.Slices;
+import org.apache.cassandra.db.compression.CompressionDictionary;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.exceptions.SyntaxException;
 import org.apache.cassandra.index.sai.StorageAttachedIndexGroup;
+import org.apache.cassandra.io.compress.IDictionaryCompressor;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
+import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.File;
+import org.apache.cassandra.schema.CompressionParams;
 import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.KeyspaceParams;
 import org.apache.cassandra.schema.Keyspaces;
@@ -76,13 +88,11 @@ import org.apache.cassandra.schema.Views;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.ClusterMetadataService;
+import org.apache.cassandra.tcm.serialization.Version;
 import org.apache.cassandra.tcm.transformations.AlterSchema;
 import org.apache.cassandra.transport.ProtocolVersion;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.JavaDriverUtils;
-
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 import static org.apache.cassandra.utils.Clock.Global.currentTimeMillis;
 
@@ -276,14 +286,13 @@ public class CQLSSTableWriter implements Closeable
         long now = currentTimeMillis();
         // Note that we asks indexes to not validate values (the last 'false' arg below) because that triggers a 'Keyspace.open'
         // and that forces a lot of initialization that we don't want.
-        UpdateParameters params = new UpdateParameters(modificationStatement.metadata,
-                                                       modificationStatement.updatedColumns(),
-                                                       ClientState.forInternalCalls(),
-                                                       options,
-                                                       modificationStatement.getTimestamp(TimeUnit.MILLISECONDS.toMicros(now), options),
-                                                       options.getNowInSec((int) TimeUnit.MILLISECONDS.toSeconds(now)),
-                                                       modificationStatement.getTimeToLive(options),
-                                                       Collections.emptyMap());
+        RowUpdateBuilder builder = new RegularRowUpdateBuilder(modificationStatement.metadata,
+                                                               ClientState.forInternalCalls(),
+                                                               options,
+                                                               modificationStatement.getTimestamp(TimeUnit.MILLISECONDS.toMicros(now), options),
+                                                               options.getNowInSec((int) TimeUnit.MILLISECONDS.toSeconds(now)),
+                                                               modificationStatement.getTimeToLive(options),
+                                                               null);
 
         try
         {
@@ -294,7 +303,7 @@ public class CQLSSTableWriter implements Closeable
                 for (ByteBuffer key : keys)
                 {
                     for (Slice slice : slices)
-                        modificationStatement.addUpdateForKey(writer.getUpdateFor(key), slice, params);
+                        modificationStatement.addUpdateForKey(writer.getUpdateFor(key), slice, builder);
                 }
             }
             else
@@ -304,7 +313,7 @@ public class CQLSSTableWriter implements Closeable
                 for (ByteBuffer key : keys)
                 {
                     for (Clustering clustering : clusterings)
-                        modificationStatement.addUpdateForKey(writer.getUpdateFor(key), clustering, params);
+                        modificationStatement.addUpdateForKey(writer.getUpdateFor(key), clustering, builder);
                 }
             }
             return this;
@@ -407,6 +416,10 @@ public class CQLSSTableWriter implements Closeable
         private boolean sorted = false;
         private long maxSSTableSizeInMiB = -1L;
         private boolean buildIndexes = true;
+        private Consumer<Collection<SSTableReader>> sstableProducedListener;
+        private boolean openSSTableOnProduced = false;
+        private CompressionDictionary compressionDictionary = null;
+        private SSTableId.Builder<? extends SSTableId> idBuilder = null;
 
         protected Builder()
         {
@@ -620,6 +633,63 @@ public class CQLSSTableWriter implements Closeable
             return this;
         }
 
+        /**
+         * Set the listener to receive notifications on sstable produced
+         * <p>
+         * Note that if listener is registered, the sstables are opened into {@link SSTableReader}.
+         * The consumer is responsible for releasing the {@link SSTableReader}
+         *
+         * @param sstableProducedListener receives the produced sstables
+         * @return this builder
+         */
+        public Builder withSSTableProducedListener(Consumer<Collection<SSTableReader>> sstableProducedListener)
+        {
+            this.sstableProducedListener = sstableProducedListener;
+            return this;
+        }
+
+        /**
+         * Whether the produced sstable should be open or not.
+         * By default, the writer does not open the produced sstables
+         *
+         * @return this builder
+         */
+        public Builder openSSTableOnProduced()
+        {
+            this.openSSTableOnProduced = true;
+            return this;
+        }
+
+        /**
+         * Specifies the SSTable format this CQLSSTableWriter instance should use for writing.
+         *
+         * @param format The format to use
+         * @return this builder
+         */
+        public Builder withFormat(SSTableFormat<?, ?> format)
+        {
+            this.format = format;
+            return this;
+        }
+
+        public Builder withSSTableIdBuilder(SSTableId.Builder<? extends SSTableId> idBuilder)
+        {
+            this.idBuilder = idBuilder;
+            return this;
+        }
+
+        /**
+         * Use specific compression dictionary upon writing the data.
+         *
+         * @param compressionDictionary compression dictionary to use
+         * @return this builder
+         */
+        public Builder withCompressionDictionary(CompressionDictionary compressionDictionary)
+        {
+            this.compressionDictionary = compressionDictionary;
+            return this;
+        }
+
         public CQLSSTableWriter build()
         {
             if (directory == null)
@@ -629,7 +699,12 @@ public class CQLSSTableWriter implements Closeable
             if (modificationStatement == null)
                 throw new IllegalStateException("No modification (INSERT/UPDATE/DELETE) statement specified, you should provide a modification statement through using()");
 
-            Preconditions.checkState(Sets.difference(SchemaConstants.LOCAL_SYSTEM_KEYSPACE_NAMES, Schema.instance.getKeyspaces()).isEmpty(),
+            Set<String> activeKeyspaces = new HashSet<>(SchemaConstants.LOCAL_SYSTEM_KEYSPACE_NAMES);
+
+            if (!DatabaseDescriptor.getAccordTransactionsEnabled())
+                activeKeyspaces.remove(SchemaConstants.ACCORD_KEYSPACE_NAME);
+
+            Preconditions.checkState(Sets.difference(activeKeyspaces, Schema.instance.getKeyspaces()).isEmpty(),
                                      "Local keyspaces were not loaded. If this is running as a client, please make sure to add %s=true system property.",
                                      CassandraRelevantProperties.FORCE_LOAD_LOCAL_KEYSPACES.getKey());
 
@@ -679,8 +754,26 @@ public class CQLSSTableWriter implements Closeable
                     Schema.instance.submit(SchemaTransformations.addTable(tableMetadata, true));
                 }
 
+                if (compressionDictionary != null)
+                {
+                    CompressionParams compressionParams = tableMetadata.params.compression;
+
+                    if (!compressionParams.isDictionaryCompressionEnabled())
+                    {
+                        throw new IllegalStateException("Table's compressor can not accept any dictionary: " + compressionParams.asMap());
+                    }
+
+                    IDictionaryCompressor compressor = (IDictionaryCompressor) compressionParams.getSstableCompressor();
+                    if (!compressor.canConsumeDictionary(compressionDictionary))
+                    {
+                        throw new IllegalStateException("Provided dictionary can not be consumed by table's compressor. " +
+                                                        "Provided dictionary type: " + compressionDictionary.kind() +
+                                                        "; expected dictionary type by the compressor: " + compressor.acceptableDictionaryKind());
+                    }
+                }
+
                 ColumnFamilyStore cfs = null;
-                if (buildIndexes && !indexStatements.isEmpty())
+                if ((buildIndexes && !indexStatements.isEmpty()) || compressionDictionary != null)
                 {
                     KeyspaceMetadata keyspaceMetadata = ClusterMetadata.current().schema.getKeyspaceMetadata(keyspaceName);
                     Keyspace keyspace = Keyspace.mockKS(keyspaceMetadata);
@@ -714,8 +807,8 @@ public class CQLSSTableWriter implements Closeable
 
                 TableMetadataRef ref = tableMetadata.ref;
                 AbstractSSTableSimpleWriter writer = sorted
-                                                     ? new SSTableSimpleWriter(directory, ref, preparedModificationStatement.updatedColumns(), maxSSTableSizeInMiB)
-                                                     : new SSTableSimpleUnsortedWriter(directory, ref, preparedModificationStatement.updatedColumns(), maxSSTableSizeInMiB);
+                                                     ? new SSTableSimpleWriter(cfs, directory, ref, preparedModificationStatement.updatedColumns(), maxSSTableSizeInMiB, idBuilder)
+                                                     : new SSTableSimpleUnsortedWriter(cfs, directory, ref, preparedModificationStatement.updatedColumns(), maxSSTableSizeInMiB, idBuilder);
 
                 if (format != null)
                     writer.setSSTableFormatType(format);
@@ -726,6 +819,16 @@ public class CQLSSTableWriter implements Closeable
                     if (saiGroup != null)
                         writer.addIndexGroup(saiGroup);
                 }
+
+                if (compressionDictionary != null && cfs != null)
+                {
+                    writer.setCompressionDictionary(compressionDictionary);
+                }
+
+                if (sstableProducedListener != null)
+                    writer.setSSTableProducedListener(sstableProducedListener);
+
+                writer.setShouldOpenProducedSSTable(openSSTableOnProduced);
 
                 return new CQLSSTableWriter(writer, preparedModificationStatement, preparedModificationStatement.getBindVariables());
             }
@@ -763,8 +866,22 @@ public class CQLSSTableWriter implements Closeable
 
         private void commitKeyspaceMetadata(KeyspaceMetadata keyspaceMetadata)
         {
-            SchemaTransformation schemaTransformation = metadata -> metadata.schema.getKeyspaces().withAddedOrUpdated(keyspaceMetadata);
-            ClusterMetadataService.instance().commit(new AlterSchema(schemaTransformation, Schema.instance));
+            SchemaTransformation schemaTransformation = new SchemaTransformation()
+            {
+                @Override
+                public Keyspaces apply(ClusterMetadata metadata)
+                {
+                    return metadata.schema.getKeyspaces().withAddedOrUpdated(keyspaceMetadata);
+                }
+
+                @Override
+                public boolean compatibleWith(ClusterMetadata metadata)
+                {
+                    return metadata.directory.commonSerializationVersion.isAtLeast(Version.V0);
+                }
+            };
+
+            ClusterMetadataService.instance().commit(new AlterSchema(schemaTransformation));
         }
 
         /**

@@ -18,12 +18,27 @@
  */
 package org.apache.cassandra.cql3.selection;
 
-import java.util.*;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
-import org.apache.cassandra.cql3.*;
-import org.apache.cassandra.cql3.functions.*;
+import org.apache.cassandra.cql3.AssignmentTestable;
+import org.apache.cassandra.cql3.CQL3Type;
+import org.apache.cassandra.cql3.ColumnIdentifier;
+import org.apache.cassandra.cql3.ColumnSpecification;
+import org.apache.cassandra.cql3.FieldIdentifier;
+import org.apache.cassandra.cql3.VariableSpecifications;
+import org.apache.cassandra.cql3.functions.AggregateFcts;
+import org.apache.cassandra.cql3.functions.CastFcts;
+import org.apache.cassandra.cql3.functions.Function;
+import org.apache.cassandra.cql3.functions.FunctionName;
+import org.apache.cassandra.cql3.functions.FunctionResolver;
+import org.apache.cassandra.cql3.functions.OperationFcts;
 import org.apache.cassandra.cql3.selection.Selector.Factory;
 import org.apache.cassandra.cql3.terms.Constants;
 import org.apache.cassandra.cql3.terms.Lists;
@@ -33,7 +48,18 @@ import org.apache.cassandra.cql3.terms.Term;
 import org.apache.cassandra.cql3.terms.Tuples;
 import org.apache.cassandra.cql3.terms.UserTypes;
 import org.apache.cassandra.cql3.terms.Vectors;
-import org.apache.cassandra.db.marshal.*;
+import org.apache.cassandra.db.marshal.AbstractType;
+import org.apache.cassandra.db.marshal.CollectionType;
+import org.apache.cassandra.db.marshal.DurationType;
+import org.apache.cassandra.db.marshal.Int32Type;
+import org.apache.cassandra.db.marshal.ListType;
+import org.apache.cassandra.db.marshal.LongType;
+import org.apache.cassandra.db.marshal.MapType;
+import org.apache.cassandra.db.marshal.ReversedType;
+import org.apache.cassandra.db.marshal.SetType;
+import org.apache.cassandra.db.marshal.TupleType;
+import org.apache.cassandra.db.marshal.UserType;
+import org.apache.cassandra.db.marshal.VectorType;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
@@ -196,7 +222,7 @@ public interface Selectable extends AssignmentTestable
             // something a lot more helpful and in practice user can bind those markers by position or, even better,
             // use bind markers.
             Term term = rawTerm.prepare(table.keyspace, new ColumnSpecification(table.keyspace, table.name, bindMarkerNameInSelection, type));
-            term.collectMarkerSpecification(boundNames);
+            term.collectMarkerSpecification(boundNames, table);
             return TermSelector.newFactory(rawTerm.getText(), term, type);
         }
 
@@ -577,8 +603,8 @@ public interface Selectable extends AssignmentTestable
 
         public static class Raw implements Selectable.Raw
         {
-            private final Selectable.Raw selected;
-            private final FieldIdentifier field;
+            public final Selectable.Raw selected;
+            public final FieldIdentifier field;
 
             public Raw(Selectable.Raw selected, FieldIdentifier field)
             {
@@ -1402,6 +1428,11 @@ public interface Selectable extends AssignmentTestable
                           : FieldIdentifier.forUnquoted(text);
         }
 
+        public String getText()
+        {
+            return text;
+        }
+
         @Override
         public String toString()
         {
@@ -1450,7 +1481,7 @@ public interface Selectable extends AssignmentTestable
             ColumnSpecification boundSpec = specForElementOrSlice(selected, receiver, ((CollectionType) type).kind, "Element");
 
             Term elt = element.prepare(cfm.keyspace, boundSpec);
-            elt.collectMarkerSpecification(boundNames);
+            elt.collectMarkerSpecification(boundNames, cfm);
             return ElementsSelector.newElementFactory(toString(), factory, (CollectionType)type, elt);
         }
 
@@ -1471,8 +1502,8 @@ public interface Selectable extends AssignmentTestable
 
         public static class Raw implements Selectable.Raw
         {
-            private final Selectable.Raw selected;
-            private final Term.Raw element;
+            public final Selectable.Raw selected;
+            public final Term.Raw element;
 
             public Raw(Selectable.Raw selected, Term.Raw element)
             {
@@ -1540,8 +1571,8 @@ public interface Selectable extends AssignmentTestable
             // The equivalent of doing this when preparing values would be to use UNSET.
             Term f = from == null ? Constants.UNSET_VALUE : from.prepare(cfm.keyspace, boundSpec);
             Term t = to == null ? Constants.UNSET_VALUE : to.prepare(cfm.keyspace, boundSpec);
-            f.collectMarkerSpecification(boundNames);
-            t.collectMarkerSpecification(boundNames);
+            f.collectMarkerSpecification(boundNames, cfm);
+            t.collectMarkerSpecification(boundNames, cfm);
             return ElementsSelector.newSliceFactory(toString(), factory, (CollectionType)type, f, t);
         }
 

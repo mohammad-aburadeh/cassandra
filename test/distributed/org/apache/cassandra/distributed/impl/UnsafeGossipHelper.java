@@ -42,13 +42,14 @@ import org.apache.cassandra.utils.FBUtilities;
 
 import static com.google.common.collect.Iterables.getOnlyElement;
 import static java.util.Collections.singleton;
-import static org.apache.cassandra.distributed.impl.DistributedTestSnitch.toCassandraInetAddressAndPort;
+import static org.apache.cassandra.distributed.impl.TestEndpointCache.toCassandraInetAddressAndPort;
 import static org.apache.cassandra.locator.InetAddressAndPort.getByAddress;
 
 public class UnsafeGossipHelper
 {
     public static class HostInfo implements Serializable
     {
+        private static final long serialVersionUID = 0;  // for simulator support
         final InetSocketAddress address;
         final UUID hostId;
         final String tokenString;
@@ -267,7 +268,7 @@ public class UnsafeGossipHelper
                 EndpointState state = Gossiper.instance.getEndpointStateForEndpoint(getByAddress(address));
                 VersionedValue status = new VersionedValue.VersionedValueFactory(partitioner).shutdown(true);
                 state.addApplicationState(ApplicationState.STATUS, status);
-                state.getHeartBeatState().forceHighestPossibleVersionUnsafe();
+                state.forceHighestPossibleVersionUnsafe();
                 StorageService.instance.onChange(getByAddress(address), ApplicationState.STATUS, status);
             });
         };

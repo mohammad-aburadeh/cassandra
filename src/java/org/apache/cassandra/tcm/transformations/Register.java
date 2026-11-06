@@ -24,6 +24,7 @@ import java.util.Map;
 import java.util.UUID;
 
 import com.google.common.annotations.VisibleForTesting;
+
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -31,7 +32,6 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
-import org.apache.cassandra.locator.IEndpointSnitch;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.tcm.Transformation;
@@ -47,6 +47,7 @@ import org.apache.cassandra.tcm.serialization.Version;
 import org.apache.cassandra.utils.FBUtilities;
 
 import static org.apache.cassandra.exceptions.ExceptionCode.INVALID;
+import static org.apache.cassandra.service.StorageService.isReplacingSameAddress;
 
 public class Register implements Transformation
 {
@@ -73,6 +74,24 @@ public class Register implements Transformation
     @Override
     public Result execute(ClusterMetadata prev)
     {
+        // Ensure the joining node can read existing cluster metadata.
+        // Skip check for empty directory (first node in a new cluster).
+        if (!prev.directory.isEmpty())
+        {
+            Version clusterVersion = prev.directory.commonSerializationVersion;
+            Version newNodeVersion = version.serializationVersion();
+            if (newNodeVersion.isBefore(clusterVersion))
+            {
+                return new Rejected(INVALID,
+                                    String.format("Cannot register node: this node's metadata serialization version %s " +
+                                                  "is lower than the cluster's minimum required version %s. " +
+                                                  "Node would not be able to read cluster metadata. " +
+                                                  "Please upgrade the node to a Cassandra version that supports " +
+                                                  "metadata serialization version %s or higher before joining the cluster.",
+                                                  newNodeVersion, clusterVersion, clusterVersion));
+            }
+        }
+
         for (Map.Entry<NodeId, NodeAddresses> entry : prev.directory.addresses.entrySet())
         {
             NodeAddresses existingAddresses = entry.getValue();
@@ -87,6 +106,14 @@ public class Register implements Transformation
 
     public static NodeId maybeRegister()
     {
+        if (isReplacingSameAddress())
+        {
+            NodeId self = ClusterMetadata.current().myNodeId();
+            if (self == NodeId.UNREGISTERED)
+                throw new IllegalStateException("Tried to replace same address, but node does not seem to be registered");
+
+            return self;
+        }
         return register(false);
     }
 
@@ -97,29 +124,35 @@ public class Register implements Transformation
     }
 
     @VisibleForTesting
+    public static NodeId register(NodeAddresses nodeAddresses, Location location)
+    {
+        return register(nodeAddresses, location, NodeVersion.CURRENT);
+    }
+
+    @VisibleForTesting
     public static NodeId register(NodeAddresses nodeAddresses, NodeVersion nodeVersion)
     {
-        IEndpointSnitch snitch = DatabaseDescriptor.getEndpointSnitch();
-        Location location = new Location(snitch.getLocalDatacenter(), snitch.getLocalRack());
+        return register(nodeAddresses, DatabaseDescriptor.getLocator().local(), nodeVersion);
+    }
 
+    private static NodeId register(NodeAddresses nodeAddresses, Location location, NodeVersion nodeVersion)
+    {
         ClusterMetadata metadata = ClusterMetadata.current();
+        DatabaseDescriptor.getInitialLocationProvider().validate(metadata);
         NodeId nodeId = metadata.directory.peerId(nodeAddresses.broadcastAddress);
         if (nodeId == null || metadata.directory.peerState(nodeId) == NodeState.LEFT)
         {
             if (nodeId != null)
-                ClusterMetadataService.instance()
-                                      .commit(new Unregister(nodeId, EnumSet.of(NodeState.LEFT)));
-            nodeId = ClusterMetadataService.instance()
-                                           .commit(new Register(nodeAddresses, location, nodeVersion))
-                     .directory
-                     .peerId(nodeAddresses.broadcastAddress);
+                ClusterMetadataService.instance().commit(new Unregister(nodeId, EnumSet.of(NodeState.LEFT), ClusterMetadataService.instance().placementProvider()));
+            Register registration = new Register(nodeAddresses, location, nodeVersion);
+            nodeId = ClusterMetadataService.instance().commit(registration).directory.peerId(nodeAddresses.broadcastAddress);
         }
         else
         {
             throw new IllegalStateException(String.format("A node with address %s already exists, cancelling join. Use cassandra.replace_address if you want to replace this node.", nodeAddresses.broadcastAddress));
         }
 
-        logger.info("Registering with endpoint {}", nodeAddresses.broadcastAddress);
+        logger.info("Registered with endpoint {}, node id: {}", nodeAddresses.broadcastAddress, nodeId);
         return nodeId;
     }
 
@@ -143,6 +176,9 @@ public class Register implements Transformation
         else
         {
             NodeId nodeId = directory.peerId(FBUtilities.getBroadcastAddressAndPort());
+            if (nodeId == null)
+                throw new IllegalStateException("Node has host id "+localHostId+" in system.local, but is not present in cluster metadata - not allowing this node to register. " +
+                                                "If a bootstrap of this node failed and was aborted with `nodetool abortbootstrap` it should also have its data removed before trying to rebootstrap.");
             NodeVersion dirVersion = directory.version(nodeId);
 
             // If this is a node in the process of upgrading, update the host id in the system.local table

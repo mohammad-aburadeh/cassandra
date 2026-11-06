@@ -20,13 +20,14 @@
  */
 package org.apache.cassandra.index.sai.functional;
 
+import com.datastax.driver.core.ResultSet;
+
 import org.junit.Test;
 
-import com.datastax.driver.core.ResultSet;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.index.sai.SAITester;
-import org.apache.cassandra.index.sai.utils.IndexIdentifier;
 import org.apache.cassandra.index.sai.disk.v1.bbtree.NumericIndexWriter;
+import org.apache.cassandra.index.sai.utils.IndexIdentifier;
 import org.apache.cassandra.index.sai.utils.IndexTermType;
 
 import static org.junit.Assert.assertEquals;
@@ -69,13 +70,13 @@ public class FlushingTest extends SAITester
         ResultSet rows = executeNet("SELECT id1 FROM %s WHERE v1 >= 0");
         assertEquals(0, rows.all().size());
         verifyIndexFiles(indexTermType, indexIdentifier, sstables, 0, sstables);
-        verifySSTableIndexes(indexIdentifier, sstables, 0);
+        verifySSTableIndexes(indexIdentifier, sstables, 0, 3);
 
         compact();
         waitForAssert(() -> verifyIndexFiles(indexTermType, indexIdentifier, 1, 0, 1));
 
         rows = executeNet("SELECT id1 FROM %s WHERE v1 >= 0");
         assertEquals(0, rows.all().size());
-        verifySSTableIndexes(indexIdentifier, 1, 0);
+        verifySSTableIndexes(indexIdentifier, 1, 0, 1);
     }
 }

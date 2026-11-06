@@ -27,6 +27,8 @@ import com.google.common.collect.ImmutableList;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import accord.utils.Invariants;
+
 import org.apache.cassandra.concurrent.ScheduledExecutors;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.SystemKeyspace;
@@ -72,6 +74,10 @@ public class LogState
     // Uses Replication rather than an just a list of entries primarily to avoid duplicating the existing serializer
     public LogState(ClusterMetadata baseState, ImmutableList<Entry> entries)
     {
+        Invariants.require(baseState == null ||
+                              entries.isEmpty() ||
+                              entries.get(0).epoch.isDirectlyAfter(baseState.epoch),
+                              "Base state: %s, first entry: %s", baseState == null ? null : baseState.epoch, entries.isEmpty() ? null : entries.get(0).epoch);
         this.baseState = baseState;
         this.entries = entries;
     }
@@ -300,7 +306,7 @@ public class LogState
                 if (metadata != null)
                 {
                     NodeId mynodeId = metadata.myNodeId();
-                    if (mynodeId != null)
+                    if (mynodeId != NodeId.UNREGISTERED)
                         SystemKeyspace.setLocalHostId(mynodeId.toUUID());
                 }
             }

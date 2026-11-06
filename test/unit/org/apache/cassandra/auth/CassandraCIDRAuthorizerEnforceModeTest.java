@@ -27,6 +27,8 @@ import java.util.Map;
 
 import com.google.common.collect.Iterables;
 import com.google.common.collect.Sets;
+
+import org.assertj.core.api.Assertions;
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.BeforeClass;
@@ -50,22 +52,13 @@ import static java.lang.String.format;
 import static org.apache.cassandra.auth.AuthKeyspace.CIDR_GROUPS;
 import static org.apache.cassandra.auth.AuthKeyspace.CIDR_PERMISSIONS;
 import static org.apache.cassandra.auth.AuthTestUtils.auth;
+import static org.apache.cassandra.auth.AuthTestUtils.getClientState;
 import static org.apache.cassandra.schema.SchemaConstants.AUTH_KEYSPACE_NAME;
 import static org.assertj.core.api.AssertionsForClassTypes.assertThatThrownBy;
 
 public class CassandraCIDRAuthorizerEnforceModeTest extends CQLTester
 {
     private static final AuthTestUtils.LocalCassandraCIDRAuthorizer cidrAuthorizer = new AuthTestUtils.LocalCassandraCIDRAuthorizer();
-
-    private static void setupSuperUser()
-    {
-        QueryProcessor.executeInternal(String.format("INSERT INTO %s.%s (role, is_superuser, can_login, salted_hash) "
-                                                     + "VALUES ('%s', true, true, '%s')",
-                                                     AUTH_KEYSPACE_NAME,
-                                                     AuthKeyspace.ROLES,
-                                                     CassandraRoleManager.DEFAULT_SUPERUSER_NAME,
-                                                     "xxx"));
-    }
 
     @BeforeClass
     public static void defineSchema() throws ConfigurationException
@@ -76,7 +69,7 @@ public class CassandraCIDRAuthorizerEnforceModeTest extends CQLTester
                                new AuthTestUtils.LocalCassandraNetworkAuthorizer(),
                                cidrAuthorizer);
         AuthCacheService.initializeAndRegisterCaches();
-        setupSuperUser();
+        AuthTestUtils.setupSuperUser();
     }
 
     @Before
@@ -182,7 +175,7 @@ public class CassandraCIDRAuthorizerEnforceModeTest extends CQLTester
     @Test
     public void testSuperUserAccess()
     {
-        testValidCidrAccess(CassandraRoleManager.DEFAULT_SUPERUSER_NAME, "255.255.255.255");
+        testValidCidrAccess(PasswordDefaultRoleInitializer.DEFAULT_SUPERUSER_NAME, "255.255.255.255");
     }
 
     @Test
@@ -257,6 +250,28 @@ public class CassandraCIDRAuthorizerEnforceModeTest extends CQLTester
     }
 
     @Test
+    public void testAlterRoleWithCidrsClauseAsNonSuperUser() throws Throwable
+    {
+        String role = "role1";
+
+        assertEmpty(getCidrGroups(role));
+
+        auth("CREATE ROLE %s WITH password = 'password' AND LOGIN = true ", role);
+        auth("ALTER ROLE %s WITH ACCESS FROM CIDRS {'%s'}", role, "cidrGroup1");
+
+        UntypedResultSet results = getCidrGroups(role);
+        Assert.assertEquals(Sets.newHashSet("cidrGroup1"),
+                            Iterables.getOnlyElement(results).getFrozenSet("cidr_groups", UTF8Type.instance));
+
+        Assertions.assertThatThrownBy(() -> auth("ALTER ROLE %s WITH ACCESS FROM ALL CIDRS", getClientState(role), role))
+                  .hasMessage("Only superusers are allowed to alter access from CIDR groups.")
+                  .isInstanceOf(UnauthorizedException.class);
+
+        AuthTestUtils.auth("DROP ROLE %s", role);
+        assertEmpty(getCidrGroups(role));
+    }
+
+    @Test
     public void testInvalidCidrs()
     {
         Map<String, List<String>> usersList = new HashMap<String, List<String>>()
@@ -278,8 +293,8 @@ public class CassandraCIDRAuthorizerEnforceModeTest extends CQLTester
     @Test
     public void testCidrChecksForSuperUsers()
     {
-        testValidCidrAccess(CassandraRoleManager.DEFAULT_SUPERUSER_NAME, "10.20.30.5");
-        testValidCidrAccess(CassandraRoleManager.DEFAULT_SUPERUSER_NAME, "200.30.40.60");
+        testValidCidrAccess(PasswordDefaultRoleInitializer.DEFAULT_SUPERUSER_NAME, "10.20.30.5");
+        testValidCidrAccess(PasswordDefaultRoleInitializer.DEFAULT_SUPERUSER_NAME, "200.30.40.60");
 
         Config conf = DatabaseDescriptor.getRawConfig();
         conf.cidr_authorizer = new ParameterizedClass(CassandraCIDRAuthorizer.class.getName(), new HashMap<>());
@@ -289,10 +304,10 @@ public class CassandraCIDRAuthorizerEnforceModeTest extends CQLTester
                                                                    Collections.singletonList(
                                                                    CIDR.getInstance("200.30.40.60/24"))));
         AuthTestUtils.auth("alter role %s with access from cidrs {'cidrGroup1'}",
-                           CassandraRoleManager.DEFAULT_SUPERUSER_NAME);
+                           PasswordDefaultRoleInitializer.DEFAULT_SUPERUSER_NAME);
         cidrAuthorizer.getCidrPermissionsCache().invalidate();
 
-        testInvalidCidrAccess(CassandraRoleManager.DEFAULT_SUPERUSER_NAME, "10.20.30.5");
-        testValidCidrAccess(CassandraRoleManager.DEFAULT_SUPERUSER_NAME, "200.30.40.60");
+        testInvalidCidrAccess(PasswordDefaultRoleInitializer.DEFAULT_SUPERUSER_NAME, "10.20.30.5");
+        testValidCidrAccess(PasswordDefaultRoleInitializer.DEFAULT_SUPERUSER_NAME, "200.30.40.60");
     }
 }

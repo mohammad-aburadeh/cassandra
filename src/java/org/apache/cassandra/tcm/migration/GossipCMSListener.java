@@ -29,9 +29,9 @@ import org.apache.cassandra.gms.Gossiper;
 import org.apache.cassandra.gms.IEndpointStateChangeSubscriber;
 import org.apache.cassandra.gms.VersionedValue;
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.tcm.Epoch;
-import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.compatibility.GossipHelper;
 import org.apache.cassandra.tcm.membership.NodeAddresses;
 import org.apache.cassandra.tcm.membership.NodeId;
@@ -54,12 +54,21 @@ public class GossipCMSListener implements IEndpointStateChangeSubscriber
         if (nodeId == null)
         {
             VersionedValue hostIdValue = epState.getApplicationState(ApplicationState.HOST_ID);
+            if (Gossiper.isHibernate(epState))
+                return;
+
             if (hostIdValue != null)
             {
                 UUID hostId = UUID.fromString(hostIdValue.value);
                 nodeId = metadata.directory.nodeIdFromHostId(hostId);
-                logger.info("Node {} (hostId = {}) changing IP from {} to {}", nodeId, hostId, metadata.directory.endpoint(nodeId), endpoint);
-                Gossiper.instance.removeEndpoint(endpoint);
+                InetAddressAndPort oldEndpoint = metadata.directory.endpoint(nodeId);
+                if (Gossiper.instance.compareEndpointStartup(oldEndpoint, endpoint) > 0)
+                {
+                    logger.warn("Host ID collision for {} between {} and {}; ignored {}", hostId, oldEndpoint, endpoint, endpoint);
+                    return;
+                }
+                logger.info("Node {} (hostId = {}) changing IP from {} to {}", nodeId, hostId, oldEndpoint, endpoint);
+                Gossiper.instance.removeEndpoint(oldEndpoint);
             }
             else
             {

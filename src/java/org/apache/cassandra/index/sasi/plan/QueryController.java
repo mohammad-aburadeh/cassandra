@@ -17,7 +17,15 @@
  */
 package org.apache.cassandra.index.sasi.plan;
 
-import java.util.*;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 
 import javax.annotation.Nullable;
@@ -31,6 +39,7 @@ import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.ReadExecutionController;
 import org.apache.cassandra.db.SinglePartitionReadCommand;
 import org.apache.cassandra.db.filter.DataLimits;
+import org.apache.cassandra.db.filter.IndexHints;
 import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
@@ -94,7 +103,9 @@ public class QueryController
     @Nullable
     public ColumnIndex getIndex(RowFilter.Expression expression)
     {
-        return cfs.indexManager.getBestIndexFor(expression, SASIIndex.class).map(SASIIndex::getIndex).orElse(null);
+        IndexHints hints = command.rowFilter().indexHints;
+        Optional<SASIIndex> index = cfs.indexManager.getBestIndexFor(expression, SASIIndex.class, hints);
+        return index.map(SASIIndex::getIndex).orElse(null);
     }
 
     public UnfilteredRowIterator getPartition(DecoratedKey key, ReadExecutionController executionController)

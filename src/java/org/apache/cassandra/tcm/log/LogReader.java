@@ -20,6 +20,7 @@ package org.apache.cassandra.tcm.log;
 
 import java.io.IOException;
 import java.util.Comparator;
+import java.util.Iterator;
 import java.util.List;
 import java.util.SortedSet;
 import java.util.TreeSet;
@@ -34,9 +35,10 @@ import org.apache.cassandra.tcm.MetadataSnapshots;
 public interface LogReader
 {
     /**
-     * Gets all entries where epoch >= since - could be empty if since is a later epoch than the current highest seen
+     * Gets all entries where epoch > since - could be empty if since is a later epoch than the current highest seen
      */
     EntryHolder getEntries(Epoch since) throws IOException;
+    EntryHolder getEntries(Epoch since, Epoch until) throws IOException;
     MetadataSnapshots snapshots();
 
     /**
@@ -77,7 +79,11 @@ public interface LogReader
             if (snapshotEpochs.size() <= 1 || !allowSnapshots)
             {
                 entries = getEntries(startEpoch);
-                if (entries.isContinuous())
+                // Only return entries directly if they are continuous AND they reach at least as far as any
+                // known snapshot. If a node caught up via a ForceSnapshot (which is not written to local_metadata_log),
+                // its log will have a gap between the old entries and the snapshot epoch. In that case entries may
+                // appear continuous up to their last epoch, but there is a snapshot beyond them that is needed.
+                if (entries.isContinuous() && (snapshotEpochs.isEmpty() || !snapshotEpochs.get(0).isAfter(entries.latestEpoch())))
                     return new LogState(null, entries.immutable());
                 else if (!allowSnapshots)
                     throw new IllegalStateException("Can't construct a continuous log since " + startEpoch + " and inclusion of snapshots is disallowed");
@@ -134,6 +140,11 @@ public interface LogReader
                 entries.add(entry);
         }
 
+        private Epoch latestEpoch()
+        {
+            return entries.isEmpty() ? since : entries.last().epoch;
+        }
+
         private boolean isContinuous()
         {
             Epoch prev = since;
@@ -144,6 +155,11 @@ public interface LogReader
                 prev = e.epoch;
             }
             return true;
+        }
+
+        public Iterator<Entry> iterator()
+        {
+            return entries.iterator();
         }
 
         private ImmutableList<Entry> immutable()

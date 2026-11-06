@@ -20,6 +20,7 @@ package org.apache.cassandra.distributed.test.log;
 
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -39,11 +40,14 @@ import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.tcm.MultiStepOperation;
 import org.apache.cassandra.tcm.Transformation;
+import org.apache.cassandra.tcm.membership.Location;
+import org.apache.cassandra.tcm.membership.NodeId;
 import org.apache.cassandra.tcm.ownership.VersionedEndpoints;
 import org.apache.cassandra.tcm.sequences.BootstrapAndJoin;
 import org.apache.cassandra.tcm.sequences.BootstrapAndReplace;
 import org.apache.cassandra.tcm.sequences.LeaveStreams;
 import org.apache.cassandra.tcm.sequences.UnbootstrapAndLeave;
+import org.apache.cassandra.tcm.transformations.AlterTopology;
 import org.apache.cassandra.tcm.transformations.CancelInProgressSequence;
 import org.apache.cassandra.tcm.transformations.PrepareJoin;
 import org.apache.cassandra.tcm.transformations.PrepareLeave;
@@ -53,7 +57,7 @@ import org.apache.cassandra.tcm.transformations.UnsafeJoin;
 
 import static org.apache.cassandra.dht.Murmur3Partitioner.LongToken;
 import static org.apache.cassandra.distributed.test.log.CMSTestBase.CMSSut;
-import static org.apache.cassandra.harry.sut.TokenPlacementModel.*;
+import static org.apache.cassandra.harry.model.TokenPlacementModel.Node;
 
 public abstract class SimulatedOperation
 {
@@ -99,6 +103,23 @@ public abstract class SimulatedOperation
                     .updateSimulation(simulatedState)
                     .transform();
 
+    }
+
+    public static ModelState changeRacks(CMSSut sut, ModelState state, Map<Node, String> updates)
+    {
+        ModelState.Transformer transformer = state.transformer()
+                                                  .withUpdatedRacks(updates)
+                                                  .updateSimulation(state.simulatedPlacements);
+
+        Map<NodeId, Location> serviceUpdates = new HashMap<>();
+        for (Map.Entry<Node, String> entry : updates.entrySet())
+        {
+            Node n = entry.getKey();
+            String rack = entry.getValue();
+            serviceUpdates.put(n.nodeId(), new Location(n.dc(), rack));
+        }
+        sut.service.commit(new AlterTopology(serviceUpdates, sut.service.placementProvider()));
+        return transformer.transform();
     }
 
     public static ModelState leave(CMSSut sut, ModelState state, Node node)
@@ -156,8 +177,8 @@ public abstract class SimulatedOperation
         sutActions.next();
         ClusterMetadata m2 = ClusterMetadata.current();
 
-        Map<Range<Token>, VersionedEndpoints.ForRange> after = m2.placements.get(simulatedState.rf.asKeyspaceParams().replication).reads.asMap();
-        m1.placements.get(simulatedState.rf.asKeyspaceParams().replication).reads.forEach((k, beforePlacements) -> {
+        Map<Range<Token>, VersionedEndpoints.ForRange> after = m2.placement(simulatedState.rf.asKeyspaceParams().replication).reads.asMap();
+        m1.placement(simulatedState.rf.asKeyspaceParams().replication).reads.forEach((k, beforePlacements) -> {
             if (after.containsKey(k))
             {
                 VersionedEndpoints.ForRange afterPlacements = after.get(k);

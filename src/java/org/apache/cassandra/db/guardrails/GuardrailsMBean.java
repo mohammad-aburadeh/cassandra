@@ -18,8 +18,8 @@
 
 package org.apache.cassandra.db.guardrails;
 
-import java.util.Map;
 import java.util.Set;
+
 import javax.annotation.Nullable;
 
 /**
@@ -196,6 +196,66 @@ public interface GuardrailsMBean
     void setTablePropertiesIgnoredCSV(String properties);
 
     /**
+     * @return properties that are warned about when creating or altering a keyspace.
+     */
+    Set<String> getKeyspacePropertiesWarned();
+
+    /**
+     * @return Comma-separated list of properties that are warned about when creating or altering a keyspace.
+     */
+    String getKeyspacePropertiesWarnedCSV();
+
+    /**
+     * @param properties properties that are warned about when creating or altering a keyspace.
+     */
+    void setKeyspacePropertiesWarned(Set<String> properties);
+
+    /**
+     * @param properties Comma-separated list of properties that are warned about when creating or altering a keyspace.
+     */
+    void setKeyspacePropertiesWarnedCSV(String properties);
+
+    /**
+     * @return properties that are not allowed when creating or altering a keyspace.
+     */    
+    Set<String> getKeyspacePropertiesDisallowed();
+    
+    /**
+     * @return Comma-separated list of properties that are not allowed when creating or altering a keyspace.
+     */
+    String getKeyspacePropertiesDisallowedCSV();
+
+    /**
+     * @param properties properties that are not allowed when creating or altering a keyspace.
+     */
+    void setKeyspacePropertiesDisallowed(Set<String> properties);
+
+    /**
+     * @param properties Comma-separated list of properties that are not allowed when creating or altering a keyspace.
+     */
+    void setKeyspacePropertiesDisallowedCSV(String properties);
+
+    /**
+     * @return properties that are ignored when creating or altering a keyspace.
+     */
+    Set<String> getKeyspacePropertiesIgnored();
+
+    /**
+     * @return Comma-separated list of properties that are ignored when creating or altering a keyspace.
+     */
+    String getKeyspacePropertiesIgnoredCSV();
+
+    /**
+     * @param properties properties that are ignored when creating or altering a keyspace.
+     */ 
+    void setKeyspacePropertiesIgnored(Set<String> properties);
+
+    /**
+     * @param properties Comma-separated list of properties that are ignored when creating or altering a keyspace.
+     */
+    void setKeyspacePropertiesIgnoredCSV(String properties);
+
+    /**
      * Returns whether user-provided timestamps are allowed.
      *
      * @return {@code true} if user-provided timestamps are allowed, {@code false} otherwise.
@@ -330,22 +390,40 @@ public interface GuardrailsMBean
     void setBulkLoadEnabled(boolean enabled);
 
     /**
-     * @return The threshold to warn when requested page size greater than threshold.
+     * @return The threshold to warn when a requested row page size exceeds the given number of rows.
      * -1 means disabled.
      */
     int getPageSizeWarnThreshold();
 
     /**
-     * @return The threshold to prevent requesting page with more elements than threshold.
+     * @return The threshold to prevent requesting row pages with more rows than threshold.
      * -1 means disabled.
      */
     int getPageSizeFailThreshold();
 
     /**
-     * @param warn The threshold to warn when the requested page size is greater than threshold. -1 means disabled.
-     * @param fail The threshold to prevent requesting pages with more elements than threshold. -1 means disabled.
+     * @param warn The threshold to warn when the requested row page size is greater than threshold. -1 means disabled.
+     * @param fail The threshold to prevent requesting row pages with more rows than threshold. -1 means disabled.
      */
     void setPageSizeThreshold(int warn, int fail);
+
+    /**
+     * @return The byte page size warning threshold, with units such as {@code MiB}. {@code null} disables it.
+     */
+    @Nullable
+    String getPageSizeInBytesWarnThreshold();
+
+    /**
+     * @return The byte page size failure threshold, with units such as {@code MiB}. {@code null} disables it.
+     */
+    @Nullable
+    String getPageSizeInBytesFailThreshold();
+
+    /**
+     * @param warnSize The requested byte page size above which to warn, such as {@code 1MiB}. {@code null} disables it.
+     * @param failSize The requested byte page size above which to fail, such as {@code 2MiB}. {@code null} disables it.
+     */
+    void setPageSizeInBytesThreshold(@Nullable String warnSize, @Nullable String failSize);
 
     /**
      * Returns whether list operations that require read before write are allowed.
@@ -553,6 +631,78 @@ public interface GuardrailsMBean
     void setColumnValueSizeThreshold(@Nullable String warnSize, @Nullable String failSize);
 
     /**
+     * @return The threshold to warn when encountering ascii column values larger than threshold, as a string  formatted as
+     * in, for example, {@code 10GiB}, {@code 20MiB}, {@code 30KiB} or {@code 40B}. A {@code null} value means disabled.
+     */
+    @Nullable
+    String getColumnAsciiValueSizeWarnThreshold();
+
+    /**
+     * @return The threshold to prevent ascii column values larger than threshold, as a string formatted as in, for example,
+     * {@code 10GiB}, {@code 20MiB}, {@code 30KiB} or {@code 40B}. A {@code null} value means disabled.
+     */
+    @Nullable
+    String getColumnAsciiValueSizeFailThreshold();
+
+    /**
+     * @param warnSize The threshold to warn when encountering ascii column values larger than threshold, as a string
+     *                 formatted as in, for example, {@code 10GiB}, {@code 20MiB}, {@code 30KiB} or {@code 40B}.
+     *                 A {@code null} value means disabled.
+     * @param failSize The threshold to prevent ascii column values larger than threshold, as a string formatted as in, for
+     *                 example, {@code 10GiB}, {@code 20MiB}, {@code 30KiB} or {@code 40B}.
+     *                 A {@code null} value means disabled.
+     */
+    void setColumnAsciiValueSizeThreshold(@Nullable String warnSize, @Nullable String failSize);
+
+    /**
+     * @return The threshold to warn when encountering blob column values larger than threshold, as a string  formatted as
+     * in, for example, {@code 10GiB}, {@code 20MiB}, {@code 30KiB} or {@code 40B}. A {@code null} value means disabled.
+     */
+    @Nullable
+    String getColumnBlobValueSizeWarnThreshold();
+
+    /**
+     * @return The threshold to prevent blob column values larger than threshold, as a string formatted as in, for example,
+     * {@code 10GiB}, {@code 20MiB}, {@code 30KiB} or {@code 40B}. A {@code null} value means disabled.
+     */
+    @Nullable
+    String getColumnBlobValueSizeFailThreshold();
+
+    /**
+     * @param warnSize The threshold to warn when encountering blob column values larger than threshold, as a string
+     *                 formatted as in, for example, {@code 10GiB}, {@code 20MiB}, {@code 30KiB} or {@code 40B}.
+     *                 A {@code null} value means disabled.
+     * @param failSize The threshold to prevent blob column values larger than threshold, as a string formatted as in, for
+     *                 example, {@code 10GiB}, {@code 20MiB}, {@code 30KiB} or {@code 40B}.
+     *                 A {@code null} value means disabled.
+     */
+    void setColumnBlobValueSizeThreshold(@Nullable String warnSize, @Nullable String failSize);
+
+    /**
+     * @return The threshold to warn when encountering text and varchar column values larger than threshold, as a string  formatted as
+     * in, for example, {@code 10GiB}, {@code 20MiB}, {@code 30KiB} or {@code 40B}. A {@code null} value means disabled.
+     */
+    @Nullable
+    String getColumnTextAndVarcharValueSizeWarnThreshold();
+
+    /**
+     * @return The threshold to prevent text and varchar column values larger than threshold, as a string formatted as in, for example,
+     * {@code 10GiB}, {@code 20MiB}, {@code 30KiB} or {@code 40B}. A {@code null} value means disabled.
+     */
+    @Nullable
+    String getColumnTextAndVarcharValueSizeFailThreshold();
+
+    /**
+     * @param warnSize The threshold to warn when encountering text or varchar column values larger than threshold, as a string
+     *                 formatted as in, for example, {@code 10GiB}, {@code 20MiB}, {@code 30KiB} or {@code 40B}.
+     *                 A {@code null} value means disabled.
+     * @param failSize The threshold to prevent text column values larger than threshold, as a string formatted as in, for
+     *                 example, {@code 10GiB}, {@code 20MiB}, {@code 30KiB} or {@code 40B}.
+     *                 A {@code null} value means disabled.
+     */
+    void setColumnTextAndVarcharValueSizeThreshold(@Nullable String warnSize, @Nullable String failSize);
+
+    /**
      * @return The threshold to warn when encountering larger size of collection data than threshold, as a string
      * formatted as in, for example, {@code 10GiB}, {@code 20MiB}, {@code 30KiB} or {@code 40B}.  A {@code null} value
      * means that the threshold is disabled.
@@ -577,6 +727,84 @@ public interface GuardrailsMBean
      *                 value means disabled.
      */
     void setCollectionSizeThreshold(@Nullable String warnSize, @Nullable String failSize);
+
+    /**
+     * @return The threshold to warn when encountering larger size of map collection data than threshold, as a string
+     * formatted as in, for example, {@code 10GiB}, {@code 20MiB}, {@code 30KiB} or {@code 40B}.  A {@code null} value
+     * means that the threshold is disabled.
+     */
+    @Nullable
+    String getCollectionMapSizeWarnThreshold();
+
+    /**
+     * @return The threshold to prevent map collections with larger data size than threshold, as a string formatted as in,
+     * for example, {@code 10GiB}, {@code 20MiB}, {@code 30KiB} or {@code 40B}. A {@code null} value means that the
+     * threshold is disabled.
+     */
+    @Nullable
+    String getCollectionMapSizeFailThreshold();
+
+    /**
+     * @param warnSize The threshold to warn when encountering larger size of map collection data than threshold, as a
+     *                 string formatted as in, for example, {@code 10GiB}, {@code 20MiB}, {@code 30KiB} or {@code 40B}.
+     *                 A {@code null} value means disabled.
+     * @param failSize The threshold to prevent map collections with larger data size than threshold, as a string formatted
+     *                 as in, for example, {@code 10GiB}, {@code 20MiB}, {@code 30KiB} or {@code 40B}. A {@code null}
+     *                 value means disabled.
+     */
+    void setCollectionMapSizeThreshold(@Nullable String warnSize, @Nullable String failSize);
+
+    /**
+     * @return The threshold to warn when encountering larger size of set collection data than threshold, as a string
+     * formatted as in, for example, {@code 10GiB}, {@code 20MiB}, {@code 30KiB} or {@code 40B}.  A {@code null} value
+     * means that the threshold is disabled.
+     */
+    @Nullable
+    String getCollectionSetSizeWarnThreshold();
+
+    /**
+     * @return The threshold to prevent set collections with larger data size than threshold, as a string formatted as in,
+     * for example, {@code 10GiB}, {@code 20MiB}, {@code 30KiB} or {@code 40B}. A {@code null} value means that the
+     * threshold is disabled.
+     */
+    @Nullable
+    String getCollectionSetSizeFailThreshold();
+
+    /**
+     * @param warnSize The threshold to warn when encountering larger size of set collection data than threshold, as a
+     *                 string formatted as in, for example, {@code 10GiB}, {@code 20MiB}, {@code 30KiB} or {@code 40B}.
+     *                 A {@code null} value means disabled.
+     * @param failSize The threshold to prevent set collections with larger data size than threshold, as a string formatted
+     *                 as in, for example, {@code 10GiB}, {@code 20MiB}, {@code 30KiB} or {@code 40B}. A {@code null}
+     *                 value means disabled.
+     */
+    void setCollectionSetSizeThreshold(@Nullable String warnSize, @Nullable String failSize);
+
+    /**
+     * @return The threshold to warn when encountering larger size of list collection data than threshold, as a string
+     * formatted as in, for example, {@code 10GiB}, {@code 20MiB}, {@code 30KiB} or {@code 40B}.  A {@code null} value
+     * means that the threshold is disabled.
+     */
+    @Nullable
+    String getCollectionListSizeWarnThreshold();
+
+    /**
+     * @return The threshold to prevent list collections with larger data size than threshold, as a string formatted as in,
+     * for example, {@code 10GiB}, {@code 20MiB}, {@code 30KiB} or {@code 40B}. A {@code null} value means that the
+     * threshold is disabled.
+     */
+    @Nullable
+    String getCollectionListSizeFailThreshold();
+
+    /**
+     * @param warnSize The threshold to warn when encountering larger size of list collection data than threshold, as a
+     *                 string formatted as in, for example, {@code 10GiB}, {@code 20MiB}, {@code 30KiB} or {@code 40B}.
+     *                 A {@code null} value means disabled.
+     * @param failSize The threshold to prevent list collections with larger data size than threshold, as a string formatted
+     *                 as in, for example, {@code 10GiB}, {@code 20MiB}, {@code 30KiB} or {@code 40B}. A {@code null}
+     *                 value means disabled.
+     */
+    void setCollectionListSizeThreshold(@Nullable String warnSize, @Nullable String failSize);
 
     /**
      * @return The threshold to warn when encountering more elements in a collection than threshold.
@@ -665,6 +893,17 @@ public interface GuardrailsMBean
     String getDataDiskUsageMaxDiskSize();
 
     /**
+     * @return Return whether a single node replicating a given keyspace being full should block writes for the
+     * entire keyspace. Returns true if this behavior is set, false otherwise.
+     */
+    boolean getDataDiskUsageKeyspaceWideProtectionEnabled();
+
+    /**
+     * @param enabled Enables or disables blocking writes for a keyspace if a node replicating that keyspace is full.
+     */
+    void setDataDiskUsageKeyspaceWideProtectionEnabled(boolean enabled);
+
+    /**
      * @param size The max disk size of the data directories when calculating disk usage thresholds, as a string
      *             formatted as in, for example, {@code 10GiB}, {@code 20MiB}, {@code 30KiB} or {@code 40B}.
      *             A {@code null} value means disabled.
@@ -688,6 +927,17 @@ public interface GuardrailsMBean
      *            -1 means disabled.
      */
     void setMinimumReplicationFactorThreshold (int warn, int fail);
+
+    /**
+     * @return The threshold to fail when the CMS size (aggregate replication factor across DCs) is below the threshold.
+     */
+    int getMinimumCmsSizeFailThreshold();
+
+    /**
+     * @param fail The threshold to fail when the CMS size (aggregate replication factor across DCs) is below it.
+     *             -1 means disabled.
+     */
+    void setMinimumCmsSizeFailThreshold(int fail);
 
     /**
      * @return The threshold to fail when replication factor is greater than threshold.
@@ -837,6 +1087,30 @@ public interface GuardrailsMBean
     void setSaiStringTermSizeThreshold(@Nullable String warnSize, @Nullable String failSize);
 
     /**
+     * @return The warning threshold for blob terms written to an SAI index, as a human-readable string.
+     *         (ex. {@code 10GiB}, {@code 20MiB}, {@code 30KiB} or {@code 40B}) A {@code null} value means disabled.
+     */
+    @Nullable
+    String getSaiBlobTermSizeWarnThreshold();
+
+    /**
+     * @return The failure threshold for blob terms written to an SAI index, as a human-readable string.
+     *         (ex. {@code 10GiB}, {@code 20MiB}, {@code 30KiB} or {@code 40B}) A {@code null} value means disabled.
+     */
+    @Nullable
+    String getSaiBlobTermSizeFailThreshold();
+
+    /**
+     * @param warnSize The warning threshold for blob terms written to an SAI index, as a human-readable string.
+     *                 (ex. {@code 10GiB}, {@code 20MiB}, {@code 30KiB} or {@code 40B})
+     *                 A {@code null} value means disabled.
+     * @param failSize The failure threshold for blob terms written to an SAI index, as a human-readable string.
+     *                 (ex. {@code 10GiB}, {@code 20MiB}, {@code 30KiB} or {@code 40B})
+     *                 A {@code null} value means disabled.
+     */
+    void setSaiBlobTermSizeThreshold(@Nullable String warnSize, @Nullable String failSize);
+
+    /**
      * @return The warning threshold for frozen terms written to an SAI index, as a human-readable string.
      *         (ex. {@code 10GiB}, {@code 20MiB}, {@code 30KiB} or {@code 40B}) A {@code null} value means disabled.
      */
@@ -917,14 +1191,122 @@ public interface GuardrailsMBean
     void setIntersectFilteringQueryEnabled(boolean value);
 
     /**
-     * @return the configuration of password validator.
+     * @return JSON representation of the configuration of password policy
      */
-    Map<String, Object> getPasswordValidatorConfig();
+    String getPasswordPolicy();
+
+    /**
+     * @return JSON representation of the configuration of role name policy
+     */
+    String getRoleNamePolicy();
 
     /**
      * Reconfigures password validator.
      *
-     * @param config configuration of new password validator
+     * @param value configuration of new password validator
      */
-    void reconfigurePasswordValidator(Map<String, Object> config);
+    void setPasswordPolicy(String value);
+
+    /**
+     * Reconfigures role name validator.
+     *
+     * @param value configuration of new role name validator.
+     */
+    void setRoleNamePolicy(String value);
+
+    /**
+     * Sets whether a user will be warned when creating a table with a dictionary-based compressor which
+     * does not have any limit how often dictionaries can be trained.
+     *
+     * @param value value to set
+     */
+    void setUnsetTrainingMinFrequencyWarned(boolean value);
+
+    /**
+     *
+     * @return true if a user will be warned when training compression dictionaries for tables backed by
+     * dictionary compressor as frequently as needed, without any limits, false otherwise.
+     */
+    boolean getUnsetTrainingMinFrequencyWarned();
+
+    /**
+     * Sets whether it is allowed to create a table with a dictionary-based compressor which
+     * does not have any limit how often dictionaries can be trained.
+     *
+     * @param value value to set
+     */
+    void setUnsetTrainingMinFrequencyEnabled(boolean value);
+
+    /**
+     *
+     * @return true if it is possible to train compression dictionaries for tables backed by
+     * dictionary compressor as frequently as needed, without any limits, false otherwise.
+     */
+    boolean getUnsetTrainingMinFrequencyEnabled();
+
+    /**
+     * @return JSON representation of the minimum client driver versions that trigger a warning.
+     */
+    String getMinimumClientDriverVersionsWarned();
+
+    /**
+     * @return JSON representation of the minimum client driver versions that trigger a failure.
+     */
+    String getMinimumClientDriverVersionsDisallowed();
+
+    /**
+     * Sets the minimum client driver versions that trigger a warning.
+     *
+     * @param value JSON representation of a map of driver name to minimum version string.
+     */
+    void setMinimumClientDriverVersionsWarned(String value);
+
+    /**
+     * Sets the minimum client driver versions that trigger a failure.
+     *
+     * @param value JSON representation of a map of driver name to minimum version string.
+     */
+    void setMinimumClientDriverVersionsDisallowed(String value);
+
+    /**
+     * @return {@code true} if a warning is logged when a prepared statement is created without parameters,
+     * {@code false} otherwise.
+     */
+    boolean getPreparedStatementsRequireParametersWarned();
+
+    /**
+     * @return {@code true} if creating a prepared statement without parameters is rejected,
+     * {@code false} otherwise.
+     */
+    boolean getPreparedStatementsRequireParametersEnabled();
+
+    /**
+     * Sets whether to log a warning when a prepared statement is created without parameters.
+     *
+     * @param warned {@code true} to enable the warning, {@code false} to disable it.
+     */
+    void setPreparedStatementsRequireParametersWarned(boolean warned);
+
+    /**
+     * Sets whether to reject creating a prepared statement without parameters.
+     *
+     * @param enabled {@code true} to reject, {@code false} to allow.
+     */
+    void setPreparedStatementsRequireParametersEnabled(boolean enabled);
+
+    /**
+     * @return The threshold to warn when creating a table with a Zstd compression level above it.
+     */
+    int getZstdCompressionLevelWarnThreshold();
+
+    /**
+     * @return The threshold to fail when creating a table with a Zstd compression level above it.
+     */
+    int getZstdCompressionLevelFailThreshold();
+
+    /**
+     * @param warn The threshold to warn when creating a table with a Zstd compression level above it. -1 means disabled.
+     * @param fail The threshold to prevent creating a table with a Zstd compression level above it. -1 means disabled.
+     */
+    void setZstdCompressionLevelThreshold(int warn, int fail);
 }

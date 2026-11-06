@@ -25,10 +25,10 @@ import java.util.stream.Collectors;
 
 import javax.annotation.Nullable;
 
-import org.apache.cassandra.cql3.terms.Marker;
 import org.apache.cassandra.cql3.AssignmentTestable;
 import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.cql3.ColumnSpecification;
+import org.apache.cassandra.cql3.terms.Marker;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.schema.UserFunctions;
@@ -170,10 +170,11 @@ public final class FunctionResolver
             {
                 if (receiverType != null && !containsMarkers(providedArgs))
                 {
+                    AbstractType<?> unwrappedReceiver = receiverType.unwrap();
                     for (Function toTest : compatibles)
                     {
                         List<AbstractType<?>> argTypes = toTest.argTypes();
-                        if (receiverType.equals(argTypes.get(0)) && receiverType.equals(argTypes.get(1)))
+                        if (unwrappedReceiver.equals(argTypes.get(0)) && unwrappedReceiver.equals(argTypes.get(1)))
                             return toTest;
                     }
                 }

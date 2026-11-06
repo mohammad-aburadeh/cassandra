@@ -35,9 +35,9 @@ import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
 import com.google.common.collect.Sets;
+
 import org.junit.Assert;
 import org.junit.Test;
-
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -49,11 +49,11 @@ import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.harry.checker.ModelChecker;
 import org.apache.cassandra.harry.gen.EntropySource;
-import org.apache.cassandra.harry.sut.TokenPlacementModel;
-import org.apache.cassandra.harry.sut.TokenPlacementModel.DCReplicas;
+import org.apache.cassandra.harry.model.TokenPlacementModel;
 import org.apache.cassandra.locator.CMSPlacementStrategy;
 import org.apache.cassandra.locator.EndpointsForRange;
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.locator.RangesAtEndpoint;
 import org.apache.cassandra.locator.Replica;
 import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.ReplicationParams;
@@ -67,79 +67,28 @@ import org.apache.cassandra.tcm.membership.NodeId;
 import org.apache.cassandra.tcm.membership.NodeVersion;
 import org.apache.cassandra.tcm.ownership.DataPlacement;
 import org.apache.cassandra.tcm.ownership.DataPlacements;
+import org.apache.cassandra.tcm.ownership.OwnershipUtils;
 import org.apache.cassandra.tcm.ownership.ReplicaGroups;
 import org.apache.cassandra.tcm.ownership.VersionedEndpoints;
 import org.apache.cassandra.tcm.transformations.Register;
 import org.apache.cassandra.tcm.transformations.TriggerSnapshot;
 
 import static org.apache.cassandra.distributed.test.log.PlacementSimulator.SimulatedPlacements;
-import static org.apache.cassandra.harry.sut.TokenPlacementModel.Node;
-import static org.apache.cassandra.harry.sut.TokenPlacementModel.NtsReplicationFactor;
-import static org.apache.cassandra.harry.sut.TokenPlacementModel.ReplicationFactor;
-import static org.apache.cassandra.harry.sut.TokenPlacementModel.SimpleReplicationFactor;
-import static org.apache.cassandra.harry.sut.TokenPlacementModel.nodeFactory;
-import static org.apache.cassandra.harry.sut.TokenPlacementModel.nodeFactoryHumanReadable;
+import static org.apache.cassandra.harry.model.TokenPlacementModel.DCReplicas;
+import static org.apache.cassandra.harry.model.TokenPlacementModel.Node;
+import static org.apache.cassandra.harry.model.TokenPlacementModel.NtsReplicationFactor;
+import static org.apache.cassandra.harry.model.TokenPlacementModel.ReplicationFactor;
+import static org.apache.cassandra.harry.model.TokenPlacementModel.SimpleReplicationFactor;
+import static org.apache.cassandra.harry.model.TokenPlacementModel.nodeFactory;
+import static org.apache.cassandra.harry.model.TokenPlacementModel.nodeFactoryHumanReadable;
 
 public class MetadataChangeSimulationTest extends CMSTestBase
 {
     private static final Logger logger = LoggerFactory.getLogger(MetadataChangeSimulationTest.class);
-    private static final long seed;
-    private static final Random rng;
     static
     {
-        seed = System.nanoTime();
-        logger.info("SEED: {}", seed);
-        rng = new Random(seed);
         DatabaseDescriptor.setPartitionerUnsafe(Murmur3Partitioner.instance);
         DatabaseDescriptor.setTransientReplicationEnabledUnsafe(true);
-    }
-
-
-    @Test
-    public void simulateNTS() throws Throwable
-    {
-        // TODO: right now, we pick a candidate only if there is enough rf to execute operation
-        // but the problem is that if we start multiple operations that would take us under rf, we will screw up the placements
-        // this was not happening before, and test is crafted now to disallow such states, but this is a bug.
-        // we should either forbid this, or allow it, but make it work.
-        for (int concurrency : new int[]{ 1, 3, 5 })
-        {
-            for (int rf : new int[]{ 2, 3, 5 })
-            {
-                for (int trans = 0; trans < rf; trans++)
-                {
-                    simulate(50, 0, new NtsReplicationFactor(3, rf, trans), concurrency);
-                }
-            }
-        }
-    }
-
-    @Test
-    public void simulateSimple() throws Throwable
-    {
-        for (int concurrency : new int[]{ 1, 3, 5 })
-        {
-            for (int rf : new int[]{ 2, 3, 5 })
-            {
-                for (int trans = 0; trans < rf; trans++)
-                {
-                    simulate(50, 0, new SimpleReplicationFactor(rf, trans), concurrency);
-                }
-            }
-        }
-    }
-
-    @Test
-    public void simulateSimpleOneTransient() throws Throwable
-    {
-        DatabaseDescriptor.setTransientReplicationEnabledUnsafe(true);
-        simulate(50, 0, new SimpleReplicationFactor(5, 2), 1);
-    }
-
-    @Test
-    public void simulateSimpleOneNonTransient() throws Throwable
-    {
-        simulate(50, 0, new SimpleReplicationFactor(3), 1);
     }
 
     @Test
@@ -395,7 +344,7 @@ public class MetadataChangeSimulationTest extends CMSTestBase
         }
     }
 
-    public void simulate(int toBootstrap, int minSteps, ReplicationFactor rf, int concurrency) throws Throwable
+    public static void simulate(long seed, Random rng, int toBootstrap, int minSteps, ReplicationFactor rf, int concurrency) throws Throwable
     {
         logger.info("RUNNING SIMULATION WITH SEED {}. TO BOOTSTRAP: {}, RF: {}, CONCURRENCY: {}", seed, toBootstrap, rf, concurrency);
         long startTime = System.currentTimeMillis();
@@ -533,7 +482,7 @@ public class MetadataChangeSimulationTest extends CMSTestBase
         }
     }
 
-    public void simulateBounces(ReplicationFactor rf, CMSPlacementStrategy CMSConfigurationStrategy, Random random) throws Throwable
+    public static void simulateBounces(ReplicationFactor rf, CMSPlacementStrategy CMSConfigurationStrategy, Random random) throws Throwable
     {
         try(CMSSut sut = new CMSSut(AtomicLongBackedProcessor::new, false, rf))
         {
@@ -559,7 +508,7 @@ public class MetadataChangeSimulationTest extends CMSTestBase
                 Set<NodeId> bouncing = new HashSet<>();
                 Set<NodeId> replicasFromBouncedReplicaSets = new HashSet<>();
                 outer:
-                for (VersionedEndpoints.ForRange placements : sut.service.metadata().placements.get(rf.asKeyspaceParams().replication).writes.endpoints)
+                for (VersionedEndpoints.ForRange placements : sut.service.metadata().placement(rf.asKeyspaceParams().replication).writes.endpoints)
                 {
                     List<NodeId> replicas = new ArrayList<>(metadata.directory.toNodeIds(placements.get().endpoints()));
                     List<NodeId> bounceCandidates = new ArrayList<>();
@@ -596,8 +545,8 @@ public class MetadataChangeSimulationTest extends CMSTestBase
         ClusterMetadata actualMetadata = sut.service.metadata();
         ReplicationParams replication = actualMetadata.schema.getKeyspaces().get("test").get().params.replication;
         Assert.assertEquals(replication, sut.rf.asKeyspaceParams().replication);
-        match(actualMetadata.placements.get(replication).reads, sut.rf.replicate(modelState.simulatedPlacements.nodes).asMap());
-        match(actualMetadata.placements.get(replication).writes, sut.rf.replicate(modelState.simulatedPlacements.nodes).asMap());
+        match(actualMetadata.placement(replication).reads, sut.rf.replicate(modelState.simulatedPlacements.nodes).asMap());
+        match(actualMetadata.placement(replication).writes, sut.rf.replicate(modelState.simulatedPlacements.nodes).asMap());
     }
 
     public static void validatePlacements(CMSTestBase.CMSSut sut, ModelState modelState) throws Throwable
@@ -608,9 +557,9 @@ public class MetadataChangeSimulationTest extends CMSTestBase
         Assert.assertEquals(replication, sut.rf.asKeyspaceParams().replication);
 
         Assert.assertEquals(modelState.simulatedPlacements.nodes.stream().map(Node::token).collect(Collectors.toSet()),
-                            actualMetadata.tokenMap.tokens().stream().map(t -> ((LongToken) t).token).collect(Collectors.toSet()));
+                            actualMetadata.tokenMap.tokens().stream().map(t -> ((LongToken) t).getLongValue()).collect(Collectors.toSet()));
 
-        for (Map.Entry<ReplicationParams, DataPlacement> e : actualMetadata.placements.asMap().entrySet())
+        for (Map.Entry<ReplicationParams, DataPlacement> e : actualMetadata.placements().asMap().entrySet())
         {
             if (!e.getKey().equals(replication))
                 continue;
@@ -620,7 +569,7 @@ public class MetadataChangeSimulationTest extends CMSTestBase
             match(placement.reads, modelState.simulatedPlacements.readPlacements);
         }
 
-        validatePlacements(sut.partitioner, sut.rf, modelState, actualMetadata.placements);
+        validatePlacements(sut.partitioner, sut.rf, modelState, actualMetadata.placements());
     }
 
     public static ModelChecker.Pair<ModelState, Node> registerNewNode(ModelState state, CMSSut sut, int dcIdx, int rackIdx)
@@ -631,7 +580,7 @@ public class MetadataChangeSimulationTest extends CMSTestBase
         return pair(newState, node);
     }
 
-    private ModelChecker.Pair<ModelState, Node> registerNewNode(ModelState state, CMSSut sut, int tokenIdx, int dcIdx, int rackIdx)
+    private static ModelChecker.Pair<ModelState, Node> registerNewNode(ModelState state, CMSSut sut, int tokenIdx, int dcIdx, int rackIdx)
     {
         ModelState newState = state.transformer().incrementUniqueNodes().transform();
         Node node = state.nodeFactory.make(newState.uniqueNodes, dcIdx, rackIdx).withToken(tokenIdx);
@@ -639,7 +588,7 @@ public class MetadataChangeSimulationTest extends CMSTestBase
         return pair(newState, node);
     }
 
-    private ModelChecker.Pair<ModelState, Node> registerNewNodeWithToken(ModelState state, CMSSut sut, long token, int dcIdx, int rackIdx)
+    private static ModelChecker.Pair<ModelState, Node> registerNewNodeWithToken(ModelState state, CMSSut sut, long token, int dcIdx, int rackIdx)
     {
         ModelState newState = state.transformer().incrementUniqueNodes().transform();
         Node node = state.nodeFactory.make(newState.uniqueNodes, dcIdx, rackIdx).overrideToken(token);
@@ -647,17 +596,17 @@ public class MetadataChangeSimulationTest extends CMSTestBase
         return pair(newState, node);
     }
 
-    private Node getRemovalCandidate(ModelState state, EntropySource entropySource)
+    private static Node getRemovalCandidate(ModelState state, EntropySource entropySource)
     {
         return getCandidate(state, entropySource);
     }
 
-    private Node getMoveCandidate(ModelState state, EntropySource entropySource)
+    private static Node getMoveCandidate(ModelState state, EntropySource entropySource)
     {
         return getCandidate(state, entropySource);
     }
 
-    private Node getCandidate(ModelState modelState, EntropySource entropySource)
+    private static Node getCandidate(ModelState modelState, EntropySource entropySource)
     {
         List<String> dcs = new ArrayList<>(modelState.simulatedPlacements.rf.asMap().keySet());
         while (!dcs.isEmpty())
@@ -817,8 +766,8 @@ public class MetadataChangeSimulationTest extends CMSTestBase
 
         DataPlacement actualPlacements = placements.get(rf.asKeyspaceParams().replication);
 
-        assertRanges(expectedRanges, actualPlacements.writes.ranges());
-        assertRanges(expectedRanges, actualPlacements.reads.ranges());
+        assertRanges(expectedRanges, actualPlacements.writes.sortedRanges());
+        assertRanges(expectedRanges, actualPlacements.reads.sortedRanges());
 
         validateTransientStatus(actualPlacements.reads, actualPlacements.writes);
 
@@ -983,15 +932,28 @@ public class MetadataChangeSimulationTest extends CMSTestBase
             state = SimulatedOperation.leave(sut, state, toLeave);
 
             KeyspaceMetadata ksm = sut.service.metadata().schema.getKeyspaces().get("test").get();
-            DataPlacement allSettled = sut.service.metadata().writePlacementAllSettled(ksm);
+            // Calculate the full set of data placements when all in flight operations have been completed
+            DataPlacement allSettled = OwnershipUtils.placementsAllSettled(sut.service.metadata()).get(ksm.params.replication);
             Assert.assertEquals(4, state.inFlightOperations.size()); // make sure none was rejected
             while (!state.inFlightOperations.isEmpty())
             {
                 state = state.inFlightOperations.get(random.nextInt(state.inFlightOperations.size())).advance(state);
-                Assert.assertEquals(allSettled, sut.service.metadata().writePlacementAllSettled(ksm));
+                // for every node, ask ClusterMetadata for local ranges after all operations are complete. These
+                // should not change as we progress
+                for (Node n : state.currentNodes)
+                {
+                    RangesAtEndpoint localRanges = sut.service.metadata()
+                                                              .placementsAllSettledForNode(n.nodeId())
+                                                              .get(ksm.params.replication)
+                                                              .writes
+                                                              .byEndpoint()
+                                                              .get(n.addr());
+                    Assert.assertEquals(localRanges, allSettled.writes.byEndpoint().get(n.addr()));
+                }
                 validatePlacements(sut, state);
             }
-            Assert.assertEquals(allSettled, sut.service.metadata().placements.get(ksm.params.replication));
+            // Finally verify that the predicted placements match the actual ones
+            Assert.assertTrue(allSettled.equivalentTo(sut.service.metadata().placement(ksm.params.replication)));
         }
     }
 }

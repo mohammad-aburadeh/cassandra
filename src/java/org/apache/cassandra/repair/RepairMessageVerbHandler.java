@@ -17,18 +17,27 @@
  */
 package org.apache.cassandra.repair;
 
-import java.util.*;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.function.BiFunction;
 import java.util.function.Function;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.IVerbHandler;
 import org.apache.cassandra.net.Message;
-import org.apache.cassandra.repair.messages.*;
+import org.apache.cassandra.repair.messages.CleanupMessage;
+import org.apache.cassandra.repair.messages.FailSession;
+import org.apache.cassandra.repair.messages.PrepareMessage;
+import org.apache.cassandra.repair.messages.RepairMessage;
+import org.apache.cassandra.repair.messages.StatusRequest;
+import org.apache.cassandra.repair.messages.StatusResponse;
+import org.apache.cassandra.repair.messages.SyncRequest;
+import org.apache.cassandra.repair.messages.ValidationRequest;
 import org.apache.cassandra.repair.state.AbstractCompletable;
 import org.apache.cassandra.repair.state.AbstractState;
 import org.apache.cassandra.repair.state.Completable;
@@ -84,8 +93,12 @@ public class RepairMessageVerbHandler implements IVerbHandler<RepairMessage>
         return prs != null ? prs.previewKind : PreviewKind.NONE;
     }
 
+    @Override
     public void doVerb(final Message<RepairMessage> message)
     {
+        if (DatabaseDescriptor.getAccordTransactionsEnabled()
+            && ctx.cms().maybeFetchLogFromPeerOrCMSAsync(ctx.messaging(), message, () -> doVerb(message)))
+            return;
         // TODO add cancel/interrupt message
         RepairJobDesc desc = message.payload.desc;
         try
@@ -96,6 +109,9 @@ public class RepairMessageVerbHandler implements IVerbHandler<RepairMessage>
                 {
                     PrepareMessage prepareMessage = (PrepareMessage) message.payload;
                     logger.debug("Preparing, {}", prepareMessage);
+                    if (rejectIfShuttingDown(message))
+                        return;
+
                     ParticipateState state = new ParticipateState(ctx.clock(), message.from(), prepareMessage);
                     if (!ctx.repair().register(state))
                     {
@@ -107,6 +123,13 @@ public class RepairMessageVerbHandler implements IVerbHandler<RepairMessage>
                         // error is logged in verifyCompactionsPendingThreshold
                         state.phase.fail("Too many pending compactions");
 
+                        sendFailureResponse(message);
+                        return;
+                    }
+                    if (!ActiveRepairService.verifyDiskHeadroomThreshold(prepareMessage.parentRepairSession, prepareMessage.previewKind))
+                    {
+                        // error is logged in verifyDiskHeadroomThreshold
+                        state.phase.fail("Not enough disk headroom to perform incremental repair");
                         sendFailureResponse(message);
                         return;
                     }
@@ -180,6 +203,8 @@ public class RepairMessageVerbHandler implements IVerbHandler<RepairMessage>
                 {
                     ValidationRequest validationRequest = (ValidationRequest) message.payload;
                     logger.debug("Validating {}", validationRequest);
+                    if (rejectIfShuttingDown(message))
+                        return;
 
                     ParticipateState participate = ctx.repair().participate(desc.parentSessionId);
                     if (participate == null)
@@ -243,7 +268,9 @@ public class RepairMessageVerbHandler implements IVerbHandler<RepairMessage>
                         sendAck(message);
 
                         Validator validator = new Validator(ctx, vState, validationRequest.nowInSec,
-                                                            isIncremental(desc.parentSessionId), previewKind);
+                                                            isIncremental(desc.parentSessionId),
+                                                            previewKind,
+                                                            validationRequest.dontPurgeTombstones);
                         ctx.validationManager().submitValidation(store, validator);
                     }
                     catch (Throwable t)
@@ -259,6 +286,8 @@ public class RepairMessageVerbHandler implements IVerbHandler<RepairMessage>
                     // forwarded sync request
                     SyncRequest request = (SyncRequest) message.payload;
                     logger.debug("Syncing {}", request);
+                    if (rejectIfShuttingDown(message))
+                        return;
 
                     ParticipateState participate = ctx.repair().participate(desc.parentSessionId);
                     if (participate == null)
@@ -352,6 +381,20 @@ public class RepairMessageVerbHandler implements IVerbHandler<RepairMessage>
             }
             throw new RuntimeException(e);
         }
+    }
+
+    /**
+     * If we are shutting down we cannot participate in repair, and may leave a repair session hanging
+     * if we promise to deliver merkle trees and do not
+     */
+    private boolean rejectIfShuttingDown(Message<RepairMessage> message)
+    {
+        if (!StorageService.instance.isShutdown())
+            return false;
+
+        logger.info("Rejecting {} from {} as this node is shutting down", message.verb(), message.from());
+        sendFailureResponse(message);
+        return true;
     }
 
     private <I, T extends AbstractState<?, I>> boolean register(Message<RepairMessage> message,

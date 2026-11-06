@@ -19,16 +19,24 @@
 package org.apache.cassandra.tcm.sequences;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Collection;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Objects;
 import java.util.Set;
 import java.util.stream.StreamSupport;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.googlecode.concurrenttrees.common.Iterables;
+
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import com.googlecode.concurrenttrees.common.Iterables;
+import accord.local.Node;
+import accord.topology.EpochReady;
+import accord.utils.async.AsyncResult;
+
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.SystemKeyspace;
@@ -39,14 +47,18 @@ import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.locator.EndpointsByReplica;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.Replica;
+import org.apache.cassandra.repair.autorepair.AutoRepairUtils;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.service.StorageService;
-import org.apache.cassandra.streaming.StreamState;
+import org.apache.cassandra.service.accord.AccordService;
+import org.apache.cassandra.service.accord.IAccordService;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.tcm.MultiStepOperation;
 import org.apache.cassandra.tcm.Transformation;
+import org.apache.cassandra.tcm.membership.Directory;
+import org.apache.cassandra.tcm.membership.EndpointLookup;
 import org.apache.cassandra.tcm.membership.NodeId;
 import org.apache.cassandra.tcm.membership.NodeState;
 import org.apache.cassandra.tcm.ownership.DataPlacement;
@@ -60,14 +72,16 @@ import org.apache.cassandra.tcm.transformations.PrepareJoin;
 import org.apache.cassandra.utils.JVMStabilityInspector;
 import org.apache.cassandra.utils.Pair;
 import org.apache.cassandra.utils.concurrent.Future;
+import org.apache.cassandra.utils.concurrent.FutureCombiner;
 import org.apache.cassandra.utils.vint.VIntCoding;
 
+import static accord.local.BootstrapReason.GAIN_OWNERSHIP;
 import static com.google.common.collect.ImmutableList.of;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
+import static org.apache.cassandra.tcm.MultiStepOperation.Kind.JOIN;
 import static org.apache.cassandra.tcm.Transformation.Kind.FINISH_JOIN;
 import static org.apache.cassandra.tcm.Transformation.Kind.MID_JOIN;
 import static org.apache.cassandra.tcm.Transformation.Kind.START_JOIN;
-import static org.apache.cassandra.tcm.MultiStepOperation.Kind.JOIN;
 import static org.apache.cassandra.tcm.sequences.SequenceState.continuable;
 import static org.apache.cassandra.tcm.sequences.SequenceState.error;
 import static org.apache.cassandra.tcm.sequences.SequenceState.halted;
@@ -176,6 +190,16 @@ public class BootstrapAndJoin extends MultiStepOperation<Epoch>
     }
 
     @Override
+    public Set<NodeId> affectedPeers(Directory directory)
+    {
+        Set<NodeId> affectedPeers = new HashSet<>();
+        affectedPeers.addAll(startJoin.affectedPeers(directory::peerId));
+        affectedPeers.addAll(midJoin.affectedPeers(directory::peerId));
+        affectedPeers.addAll(finishJoin.affectedPeers(directory::peerId));
+        return affectedPeers;
+    }
+
+    @Override
     public SequenceState executeNext()
     {
         switch (next)
@@ -188,8 +212,8 @@ public class BootstrapAndJoin extends MultiStepOperation<Epoch>
                 }
                 catch (Throwable e)
                 {
+                    logger.warn("Exception committing startJoin, will retry", e);
                     JVMStabilityInspector.inspectThrowable(e);
-                    logger.warn("Exception committing startJoin", e);
                     return continuable();
                 }
 
@@ -240,6 +264,9 @@ public class BootstrapAndJoin extends MultiStepOperation<Epoch>
                                      .filter(cfs -> Schema.instance.getUserKeyspaces().names().contains(cfs.keyspace.getName()))
                                      .forEach(cfs -> cfs.indexManager.executePreJoinTasksBlocking(true));
                         ClusterMetadataService.instance().commit(midJoin);
+
+                        // this node might have just bootstrapped; check if we should run repair immediately
+                        AutoRepairUtils.runRepairOnNewlyBootstrappedNodeIfEnabled();
                     }
                     else
                     {
@@ -270,8 +297,8 @@ public class BootstrapAndJoin extends MultiStepOperation<Epoch>
                 }
                 catch (Throwable e)
                 {
+                    logger.warn("Exception committing finishJoin, will retry", e);
                     JVMStabilityInspector.inspectThrowable(e);
-                    logger.warn("Exception committing finishJoin", e);
                     return continuable();
                 }
                 ClusterMetadataService.instance().ensureCMSPlacement(metadata);
@@ -301,16 +328,16 @@ public class BootstrapAndJoin extends MultiStepOperation<Epoch>
     @Override
     public ClusterMetadata.Transformer cancel(ClusterMetadata metadata)
     {
-        DataPlacements placements = metadata.placements;
+        DataPlacements placements = metadata.placements();
         switch (next)
         {
             // need to undo MID_JOIN and START_JOIN, then merge the ranges split by PrepareJoin
             case FINISH_JOIN:
-                placements = midJoin.inverseDelta().apply(metadata.nextEpoch(), placements);
+                placements = midJoin.inverseDelta().apply(metadata.directory, metadata.nextEpoch(), placements);
             case MID_JOIN:
-                placements = startJoin.inverseDelta().apply(metadata.nextEpoch(), placements);
+                placements = startJoin.inverseDelta().apply(metadata.directory, metadata.nextEpoch(), placements);
             case START_JOIN:
-                placements = toSplitRanges.invert().apply(metadata.nextEpoch(), placements);
+                placements = toSplitRanges.invert().apply(metadata.directory, metadata.nextEpoch(), placements);
                 break;
             default:
                 throw new IllegalStateException("Can't revert join from " + next);
@@ -332,8 +359,8 @@ public class BootstrapAndJoin extends MultiStepOperation<Epoch>
     @VisibleForTesting
     public Pair<MovementMap, MovementMap> getMovementMaps(ClusterMetadata metadata)
     {
-        MovementMap movementMap = movementMap(metadata.directory.endpoint(startJoin.nodeId()), metadata.placements, startJoin.delta());
-        MovementMap strictMovementMap = toStrict(movementMap, finishJoin.delta());
+        MovementMap movementMap = movementMap(metadata.directory, metadata.directory.endpoint(startJoin.nodeId()), metadata.placements(), startJoin.delta());
+        MovementMap strictMovementMap = toStrict(metadata.directory, movementMap, finishJoin.delta());
         return Pair.create(movementMap, strictMovementMap);
     }
 
@@ -355,13 +382,37 @@ public class BootstrapAndJoin extends MultiStepOperation<Epoch>
         }
 
         StorageService.instance.repairPaxosForTopologyChange("bootstrap");
-        Future<StreamState> bootstrapStream = StorageService.instance.startBootstrap(metadata, beingReplaced, movements, strictMovements);
+        List<Future<?>> bootstraps = new ArrayList<>();
+        if (AccordService.instance().isEnabled())
+        {
+            IAccordService service = AccordService.instance();
+            {
+                Future<?> ready = AccordService.toFuture(service.epochReadyFor(metadata, EpochReady::active));
+                logger.info("Waiting for Accord metadata to be ready");
+                ready.syncThrowUncheckedOnInterrupt();
+                ready.rethrowIfFailed();
+            }
+
+            logger.info("Accord metadata is ready, continuing with bootstrap");
+            bootstraps.add(service.epochReadyFor(metadata, EpochReady::reads));
+
+            Node node = service.node();
+            node.commandStores().forAllUnsafe(commandStore -> {
+                AsyncResult<EpochReady> ready = commandStore.resumeBootstrap(node, GAIN_OWNERSHIP);
+                bootstraps.add(AccordService.toFuture(ready.flatMap(e -> e.reads)));
+            });
+        }
+        bootstraps.add(StorageService.instance.startBootstrap(metadata, beingReplaced, movements, strictMovements));
+
+        Future<?> ready = FutureCombiner.allOf(bootstraps);
+
         try
         {
             if (bootstrapTimeoutMillis > 0)
-                bootstrapStream.get(bootstrapTimeoutMillis, MILLISECONDS);
+                ready.get(bootstrapTimeoutMillis, MILLISECONDS);
             else
-                bootstrapStream.get();
+                ready.get();
+
             StorageService.instance.markViewsAsBuilt();
             StorageService.instance.clearOngoingBootstrap();
             logger.info("Bootstrap completed for tokens {}", tokens);
@@ -375,7 +426,7 @@ public class BootstrapAndJoin extends MultiStepOperation<Epoch>
         }
     }
 
-    private static MovementMap movementMap(InetAddressAndPort joining, DataPlacements placements, PlacementDeltas startDelta)
+    private static MovementMap movementMap(EndpointLookup endpointLookup, InetAddressAndPort joining, DataPlacements placements, PlacementDeltas startDelta)
     {
         MovementMap.Builder movementMapBuilder = MovementMap.builder();
         // we need all original placements for the ranges to stream - after initial split these new ranges exist in placements
@@ -383,7 +434,7 @@ public class BootstrapAndJoin extends MultiStepOperation<Epoch>
         startDelta.forEach((params, delta) -> {
             EndpointsByReplica.Builder movements = new EndpointsByReplica.Builder();
             DataPlacement oldPlacement = placements.get(params);
-            delta.writes.additions.flattenValues().forEach((destination) -> {
+            delta.writes.additions(endpointLookup).flattenValues().forEach((destination) -> {
                 assert destination.endpoint().equals(joining);
                 oldPlacement.reads.forRange(destination.range())
                                   .get()
@@ -395,11 +446,11 @@ public class BootstrapAndJoin extends MultiStepOperation<Epoch>
         return movementMapBuilder.build();
     }
 
-    private static MovementMap toStrict(MovementMap completeMovementMap, PlacementDeltas finishDelta)
+    private static MovementMap toStrict(EndpointLookup endpointLookup, MovementMap completeMovementMap, PlacementDeltas finishDelta)
     {
         MovementMap.Builder movementMapBuilder = MovementMap.builder();
         completeMovementMap.forEach((params, byreplica) -> {
-            Set<Replica> strictCandidates = Iterables.toSet(finishDelta.get(params).writes.removals.flattenValues());
+            Set<Replica> strictCandidates = Iterables.toSet(finishDelta.get(params).writes.removals(endpointLookup).flattenValues());
             EndpointsByReplica.Builder movements = new EndpointsByReplica.Builder();
             for (Replica destination : byreplica.keySet())
             {

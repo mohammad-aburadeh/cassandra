@@ -25,6 +25,7 @@ import org.junit.Test;
 
 import org.apache.cassandra.Util;
 import org.apache.cassandra.cql3.CQLTester;
+import org.apache.cassandra.cql3.Relation;
 import org.apache.cassandra.cql3.restrictions.StatementRestrictions;
 
 public class SelectSingleColumnRelationTest extends CQLTester
@@ -33,7 +34,7 @@ public class SelectSingleColumnRelationTest extends CQLTester
     public void textInvalidMapEntryPredicate()  throws Throwable
     {
         createTable("CREATE TABLE %s (pk int, ck frozen<map<int, int>>, v int, PRIMARY KEY(pk, ck)) WITH CLUSTERING ORDER BY (ck DESC)");
-        assertInvalidMessage("Map-entry predicates on frozen map column ck are not supported",
+        assertInvalidMessage(String.format(Relation.FROZEN_MAP_ENTRY_PREDICATES_NOT_SUPPORTED, "ck"),
                              "SELECT * FROM %s WHERE pk=? AND ck[0] = ?", 0, 0);
     }
 
@@ -586,11 +587,9 @@ public class SelectSingleColumnRelationTest extends CQLTester
         assertInvalidMessage(StatementRestrictions.REQUIRES_ALLOW_FILTERING_MESSAGE,
                              "SELECT * FROM %s WHERE a = ? AND c = ? AND d BETWEEN ? AND ? AND f = ?", 0, 1, 1, 5, 0);
 
-        assertRows(execute("SELECT * FROM %s WHERE a = ? AND b = ? AND c = ? AND d BETWEEN ? AND ? AND f = ?", 0, 0, 1, 1, 0, 5),
-                   row(0, 0, 1, 1, 1, 5));
+        assertEmpty(execute("SELECT * FROM %s WHERE a = ? AND b = ? AND c = ? AND d BETWEEN ? AND ? AND f = ?", 0, 0, 1, 1, 0, 5));
 
-        assertRows(execute("SELECT * FROM %s WHERE a = ? AND c = ? AND d BETWEEN ? AND ? AND f = ? ALLOW FILTERING", 0, 1, 1, 0, 5),
-                   row(0, 0, 1, 1, 1, 5));
+        assertEmpty(execute("SELECT * FROM %s WHERE a = ? AND c = ? AND d BETWEEN ? AND ? AND f = ? ALLOW FILTERING", 0, 1, 1, 0, 5));
     }
 
     @Test
@@ -1352,9 +1351,7 @@ public class SelectSingleColumnRelationTest extends CQLTester
                        row (0, 2, 2, "MA"),
                        row (0, 3, 3, "MA"));
 
-            assertRows(execute("SELECT * FROM %s WHERE c2 BETWEEN 3 AND 2 ALLOW FILTERING"),
-                       row (0, 2, 2, "MA"),
-                       row (0, 3, 3, "MA"));
+            assertEmpty(execute("SELECT * FROM %s WHERE c2 BETWEEN 3 AND 2 ALLOW FILTERING"));
         });
 
         createTable("CREATE TABLE %s(p int, c int, c2 int, abbreviation ascii, PRIMARY KEY (p, c, c2)) WITH CLUSTERING ORDER BY (c DESC, c2 DESC)");
@@ -1369,9 +1366,7 @@ public class SelectSingleColumnRelationTest extends CQLTester
                        row(0, 3, 3, "MA"),
                        row(0, 2, 2, "MA"));
 
-            assertRows(execute("SELECT * FROM %s WHERE c2 BETWEEN 3 AND 2 ALLOW FILTERING"),
-                       row(0, 3, 3, "MA"),
-                       row(0, 2, 2, "MA"));
+            assertEmpty(execute("SELECT * FROM %s WHERE c2 BETWEEN 3 AND 2 ALLOW FILTERING"));
         });
     }
 }

@@ -28,14 +28,15 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLongArray;
 import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
 
-import com.google.common.annotations.VisibleForTesting;
-import com.google.common.primitives.Ints;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
-
 import com.codahale.metrics.ExponentiallyDecayingReservoir;
 import com.codahale.metrics.Reservoir;
 import com.codahale.metrics.Snapshot;
+import com.google.common.annotations.VisibleForTesting;
+import com.google.common.primitives.Ints;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
 import org.apache.cassandra.utils.EstimatedHistogram;
 import org.apache.cassandra.utils.MonotonicClock;
 import org.apache.cassandra.utils.NoSpamLogger;
@@ -84,7 +85,7 @@ import static org.apache.cassandra.config.CassandraRelevantProperties.DECAYING_E
  *
  * @see ExponentiallyDecayingReservoir
  */
-public class DecayingEstimatedHistogramReservoir implements SnapshottingReservoir
+public class DecayingEstimatedHistogramReservoir implements CassandraReservoir
 {
     private static final Logger logger = LoggerFactory.getLogger(DecayingEstimatedHistogramReservoir.class);
     private static final NoSpamLogger noSpamLogger = NoSpamLogger.getLogger(logger, 5L, TimeUnit.MINUTES);
@@ -343,6 +344,20 @@ public class DecayingEstimatedHistogramReservoir implements SnapshottingReservoi
         return rescaleIfNeeded(clock.now());
     }
 
+    @Override
+    public long[] buckets(int length)
+    {
+        if (length == bucketOffsets.length)
+            return bucketOffsets;
+        return EstimatedHistogram.newOffsets(length, bucketOffsets[0] == 0);
+    }
+
+    @Override
+    public BucketStrategy bucketStrategy()
+    {
+        return bucketOffsets[0] == 0 ? BucketStrategy.exp_12 : BucketStrategy.exp_12_nozero;
+    }
+
     /**
      * @return true if this histogram has overflowed -- that is, a value larger than our largest bucket could bound was added
      */
@@ -564,15 +579,18 @@ public class DecayingEstimatedHistogramReservoir implements SnapshottingReservoi
                 throw new IllegalStateException("Unable to compute when histogram overflowed");
 
             long elements = 0;
-            long sum = 0;
+            double sum = 0;
             for (int i = 0; i < lastBucket; i++)
             {
                 long bCount = decayingBuckets[i];
                 elements += bCount;
-                sum += bCount * bucketOffsets[i];
+                sum += bCount * (double)bucketOffsets[i];
             }
 
-            return (double) sum / elements;
+            if (elements == 0)
+                return 0d;
+
+            return sum / elements;
         }
 
         /**

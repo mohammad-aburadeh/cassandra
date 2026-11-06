@@ -18,12 +18,16 @@
 
 package org.apache.cassandra.tcm.sequences;
 
+import java.util.Collection;
 import java.util.Collections;
 import java.util.EnumSet;
+
+import javax.annotation.Nullable;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.gms.Gossiper;
 import org.apache.cassandra.locator.InetAddressAndPort;
@@ -36,10 +40,12 @@ import org.apache.cassandra.tcm.membership.NodeState;
 import org.apache.cassandra.tcm.transformations.CancelInProgressSequence;
 import org.apache.cassandra.tcm.transformations.PrepareLeave;
 import org.apache.cassandra.tcm.transformations.PrepareMove;
+import org.apache.cassandra.utils.FBUtilities;
 
-import static org.apache.cassandra.service.StorageService.Mode.LEAVING;
-import static org.apache.cassandra.service.StorageService.Mode.NORMAL;
 import static org.apache.cassandra.service.StorageService.Mode.DECOMMISSION_FAILED;
+import static org.apache.cassandra.service.StorageService.Mode.LEAVING;
+import static org.apache.cassandra.service.StorageService.Mode.MOVE_FAILED;
+import static org.apache.cassandra.service.StorageService.Mode.NORMAL;
 import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
 
 /**
@@ -70,17 +76,23 @@ public interface SingleNodeSequences
         logger.debug("DECOMMISSIONING");
 
         NodeId self = metadata.myNodeId();
-
+        Collection<Token> tokens = metadata.tokenMap.tokens(self);
         ReconfigureCMS.maybeReconfigureCMS(metadata, getBroadcastAddressAndPort());
         MultiStepOperation<?> inProgress = metadata.inProgressSequences.get(self);
 
         if (inProgress == null)
         {
             logger.info("starting decommission with {} {}", metadata.epoch, self);
+            // We reset transferred ranges upon starting a decommission so that we fully stream
+            // anything written since a previous attempt which may not have been persisted to a pending endpoint
+            SystemKeyspace.resetTransferredRanges();
+            logger.info("done resetting transferred ranges {} {}", metadata.epoch, self);
             ClusterMetadataService.instance().commit(new PrepareLeave(self,
                                                                       force,
                                                                       ClusterMetadataService.instance().placementProvider(),
-                                                                      LeaveStreams.Kind.UNBOOTSTRAP));
+                                                                      LeaveStreams.Kind.UNBOOTSTRAP),
+                                                     m -> m,
+                                                     failureHandler("PrepareLeave", StorageService.instance::markDecommissionFailed));
         }
         else if (InProgressSequences.isLeave(inProgress))
         {
@@ -91,9 +103,18 @@ public interface SingleNodeSequences
             throw new IllegalArgumentException("Can not decommission a node that has an in-progress sequence");
         }
 
+        StorageService.instance.clearTransientMode();
         InProgressSequences.finishInProgressSequences(self);
+        Gossiper.instance.unsafeBroadcastLeftStatus(FBUtilities.getBroadcastAddressAndPort(),
+                                                    tokens,
+                                                    metadata.directory.allJoinedEndpoints());
         if (shutdownNetworking)
             StorageService.instance.shutdownNetworking();
+    }
+
+    static void abortDecommission(String nodeId)
+    {
+        abortHelper(nodeId, MultiStepOperation.Kind.LEAVE, DECOMMISSION_FAILED);
     }
 
     /**
@@ -126,12 +147,18 @@ public interface SingleNodeSequences
         ReconfigureCMS.maybeReconfigureCMS(metadata, endpoint);
 
         logger.info("starting removenode with {} {}", metadata.epoch, toRemove);
-
+        Collection<Token> tokens  = metadata.tokenMap.tokens(toRemove);
         ClusterMetadataService.instance().commit(new PrepareLeave(toRemove,
                                                                   force,
                                                                   ClusterMetadataService.instance().placementProvider(),
                                                                   LeaveStreams.Kind.REMOVENODE));
         InProgressSequences.finishInProgressSequences(toRemove);
+        Gossiper.instance.unsafeBroadcastLeftStatus(endpoint, tokens, metadata.directory.allJoinedEndpoints());
+    }
+
+    static void abortRemoveNode(String nodeId)
+    {
+        abortHelper(nodeId, MultiStepOperation.Kind.REMOVE, null);
     }
 
     /**
@@ -163,11 +190,22 @@ public interface SingleNodeSequences
         ClusterMetadataService.instance().commit(new PrepareMove(self,
                                                                  Collections.singleton(newToken),
                                                                  ClusterMetadataService.instance().placementProvider(),
-                                                                 true));
+                                                                 true),
+                                                 m -> m,
+                                                 failureHandler("PrepareMove", StorageService.instance::markMoveFailed));
         InProgressSequences.finishInProgressSequences(self);
 
         if (logger.isDebugEnabled())
             logger.debug("Successfully moved to new token {}", StorageService.instance.getLocalTokens().iterator().next());
+    }
+
+    private static ClusterMetadataService.CommitFailureHandler<ClusterMetadata> failureHandler(String type, Runnable markFailed)
+    {
+        return (code, msg) -> {
+            logger.warn("Got failure committing {} transformation: {} {}", type, code, msg);
+            markFailed.run();
+            throw new IllegalStateException(String.format("Can not commit transformation: \"%s\"(%s).", code, msg));
+        };
     }
 
     static void resumeMove()
@@ -182,9 +220,14 @@ public interface SingleNodeSequences
         {
             String msg = "No move operation in progress, can't resume";
             logger.info(msg);
+            if (StorageService.instance.operationMode() == MOVE_FAILED)
+            {
+                // there is no ongoing move to resume, but operation mode thinks there is
+                StorageService.instance.clearTransientMode();
+            }
             throw new IllegalStateException(msg);
         }
-        if (StorageService.instance.operationMode() != StorageService.Mode.MOVE_FAILED)
+        if (StorageService.instance.operationMode() != MOVE_FAILED)
         {
             String msg = "Can't resume a move operation unless it has failed";
             logger.info(msg);
@@ -194,28 +237,58 @@ public interface SingleNodeSequences
         InProgressSequences.finishInProgressSequences(self);
     }
 
-    static void abortMove()
+    static void abortMove(String nodeId)
     {
-        if (ClusterMetadataService.instance().isMigrating() || ClusterMetadataService.state() == ClusterMetadataService.State.GOSSIP)
-            throw new IllegalStateException("This cluster is migrating to cluster metadata, can't move until that is done.");
-
-        ClusterMetadata metadata = ClusterMetadata.current();
-        NodeId self = metadata.myNodeId();
-        MultiStepOperation<?> sequence = metadata.inProgressSequences.get(self);
-        if (sequence == null || sequence.kind() != MultiStepOperation.Kind.MOVE)
-        {
-            String msg = "No move operation in progress, can't abort";
-            logger.info(msg);
-            throw new IllegalStateException(msg);
-        }
-        if (StorageService.instance.operationMode() != StorageService.Mode.MOVE_FAILED)
-        {
-            String msg = "Can't abort a move operation unless it has failed";
-            logger.info(msg);
-            throw new IllegalStateException(msg);
-        }
-        StorageService.instance.clearTransientMode();
-        ClusterMetadataService.instance().commit(new CancelInProgressSequence(self));
+        abortHelper(nodeId, MultiStepOperation.Kind.MOVE, MOVE_FAILED);
     }
 
+    /**
+     *
+     * @param nodeId node id to abort the MSO for, null for local node
+     * @param kind the expected kind of the multi step operation to abort
+     * @param ssMode the legacy mode we want storage service to be in, null for any
+     */
+    private static void abortHelper(@Nullable String nodeId, MultiStepOperation.Kind kind, @Nullable StorageService.Mode ssMode)
+    {
+        if (ClusterMetadataService.instance().isMigrating() || ClusterMetadataService.state() == ClusterMetadataService.State.GOSSIP)
+            throw new IllegalStateException(String.format("This cluster is migrating to cluster metadata, can't abort %s until that is done.", kind));
+
+        ClusterMetadata metadata = ClusterMetadata.current();
+        NodeId toAbort = nodeId == null ? metadata.myNodeId() : NodeId.fromString(nodeId);
+        MultiStepOperation<?> sequence = metadata.inProgressSequences.get(toAbort);
+        if (sequence == null || sequence.kind() != kind)
+        {
+            if (toAbort.equals(metadata.myNodeId()) && ssMode != null && StorageService.instance.operationMode() == ssMode)
+            {
+                // there is no ongoing sequence with the given kind, but storage service operation mode is set, clear it
+                logger.debug("There is no ongoing {} sequence for this node, but operation mode is {} - clearing transient mode", kind, ssMode);
+                StorageService.instance.clearTransientMode();
+                return;
+            }
+            else
+            {
+                String msg = String.format("No %s operation in progress for %s, can't abort (%s)", kind, toAbort, sequence);
+                logger.info(msg);
+                throw new IllegalStateException(msg);
+            }
+        }
+        if (toAbort.equals(metadata.myNodeId()))
+        {
+            if (ssMode != null && StorageService.instance.operationMode() != ssMode)
+            {
+                String msg = String.format("Can't abort a %s operation unless it has failed", kind);
+                logger.info(msg);
+                throw new IllegalStateException(msg);
+            }
+            StorageService.instance.clearTransientMode();
+        }
+        else if (Gossiper.instance.isAlive(metadata.directory.endpoint(toAbort)))
+        {
+            String msg = String.format("Can't abort a %s operation for a node %s (%s) that is UP - run abortdecommission on that instance",
+                                       kind, toAbort, metadata.directory.endpoint(toAbort));
+            logger.info(msg);
+            throw new IllegalStateException(msg);
+        }
+        ClusterMetadataService.instance().commit(new CancelInProgressSequence(toAbort));
+    }
 }

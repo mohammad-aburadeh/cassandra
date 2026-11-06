@@ -72,6 +72,8 @@ cqlsh> select * from system_metrics.all_groups  ;
 
  group_name        | virtual_table
 -------------------+---------------------------
+ AccordCoordinator |  accord_coordinator_group
+     AccordReplica |      accord_replica_group
              Batch |               batch_group
         BufferPool |         buffer_pool_group
     CIDRAuthorizer |     cidr_authorizer_group
@@ -98,6 +100,7 @@ cqlsh> select * from system_metrics.all_groups  ;
              Paxos |               paxos_group
         ReadRepair |         read_repair_group
             Repair |              repair_group
+        RouteIndex |         route_index_group
            Storage |             storage_group
       StorageProxy |       storage_proxy_group
          Streaming |           streaming_group
@@ -187,7 +190,7 @@ cqlsh> SELECT * FROM system_views.clients;
  connection_stage | ready
  driver_name      | DataStax Python Driver
  driver_version   | 3.25.0
- hostname         | localhost
+ hostname         | 127.0.0.1
  protocol_version | 5
  request_count    | 16
  ssl_cipher_suite | null
@@ -203,7 +206,7 @@ cqlsh> SELECT * FROM system_views.clients;
  connection_stage | ready
  driver_name      | DataStax Python Driver
  driver_version   | 3.25.0
- hostname         | localhost
+ hostname         | 127.0.0.1
  protocol_version | 5
  request_count    | 4
  ssl_cipher_suite | null
@@ -219,7 +222,7 @@ cqlsh> SELECT * FROM system_views.clients;
  connection_stage | ready
  driver_name      | DataStax Java driver for Apache Cassandra(R)
  driver_version   | 4.13.0
- hostname         | localhost
+ hostname         | 127.0.0.1
  protocol_version | 5
  request_count    | 18
  ssl_cipher_suite | null
@@ -235,7 +238,7 @@ cqlsh> SELECT * FROM system_views.clients;
  connection_stage | ready
  driver_name      | DataStax Java driver for Apache Cassandra(R)
  driver_version   | 4.13.0
- hostname         | localhost
+ hostname         | 127.0.0.1
  protocol_version | 5
  request_count    | 7
  ssl_cipher_suite | null
@@ -435,7 +438,7 @@ Thread pool information includes active tasks, active tasks limit,
 blocked tasks, blocked tasks all time, completed tasks, and pending
 tasks. A query on the `thread_pools` returns following details:
 
-From 5.1 (CASSANDRA-19289), this table also displays core pool size, max pool size and max queued tasks values (visible
+From 6.0 (CASSANDRA-19289), this table also displays core pool size, max pool size and max queued tasks values (visible
 from `nodetool tpstats --verbose` as well.)
 
 [source, console]
@@ -515,6 +518,53 @@ tasks, use the following query:
 SELECT total - progress AS remaining
 FROM system_views.sstable_tasks;
 ----
+
+=== Virtual table for primary id's
+
+Since https://issues.apache.org/jira/browse/CASSANDRA-20161[CASSANDRA-20161], there is
+a virtual table `system_views.partition_key_statistics` to allow users to query partition keys and related metadata for a specific table within a keyspace. This feature provides insights into SSTable-level details, such as token values, size estimates, and SSTable counts, without requiring expensive disk-based operations.
+
+[source,console]
+----
+cassandra@cqlsh> select * from ks.tbl;
+
+ id | cl1 | i
+----+-----+-----
+  1 | 202 | 999
+  1 | 200 | 999
+  1 | 101 | 600
+  2 | 101 | 600
+----
+
+[source,console]
+----
+cassandra@cqlsh> use system_views;
+cassandra@cqlsh> select * from partition_key_statistics where keyspace_name = 'ks' and table_name = 'tbl' and key = '1';
+
+@ Row 1
+---------------+----------------------
+ keyspace_name | ks
+ table_name    | tbl
+ token_value   | -4069959284402364209
+ key           | 1
+ size_estimate | 83
+ sstables      | 3
+
+cassandra@cqlsh> select * from partition_key_statistics where keyspace_name = 'ks' and table_name = 'tbl' and key = '2';
+
+@ Row 1
+---------------+----------------------
+ keyspace_name | ks
+ table_name    | tbl
+ token_value   | -3248873570005575792
+ key           | 2
+ size_estimate | 25
+ sstables      | 1
+----
+
+The value in `sstables` column means how many SSTables a particular key is located in.
+
+If there is a composite partition key, you can separate the values by a colon for `key`.
 
 === Other Virtual Tables
 
@@ -624,9 +674,9 @@ results in:
 [source, cql]
 ----
  address   | port  | connection_stage | driver_name            | driver_version | hostname  | protocol_version | request_count | ssl_cipher_suite | ssl_enabled | ssl_protocol | username
------------+-------+------------------+------------------------+----------------+-----------|||+------------------+---------------+------------------+-------------+--------------+-----------
- 127.0.0.1 | 37308 |            ready | DataStax Python Driver |   3.21.0.post0 | localhost |                4 |            17 |             null |       False |         null | anonymous
- 127.0.0.1 | 37310 |            ready | DataStax Python Driver |   3.21.0.post0 | localhost |                4 |             8 |             null |       False |         null | anonymous
+-----------+-------+------------------+------------------------+----------------+-----------+------------------+---------------+------------------+-------------+--------------+-----------
+ 127.0.0.1 | 37308 |            ready | DataStax Python Driver |   3.21.0.post0 | 127.0.0.1 |                4 |            17 |             null |       False |         null | anonymous
+ 127.0.0.1 | 37310 |            ready | DataStax Python Driver |   3.21.0.post0 | 127.0.0.1 |                4 |             8 |             null |       False |         null | anonymous
 
 (2 rows)
 ----

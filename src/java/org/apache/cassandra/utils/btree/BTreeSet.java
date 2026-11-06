@@ -38,7 +38,6 @@ import org.apache.cassandra.utils.btree.BTree.Dir;
 
 import static org.apache.cassandra.utils.btree.BTree.findIndex;
 
-
 public class BTreeSet<V> extends AbstractSet<V> implements NavigableSet<V>, List<V>
 {
     protected final Comparator<? super V> comparator;
@@ -239,6 +238,8 @@ public class BTreeSet<V> extends AbstractSet<V> implements NavigableSet<V>, List
                 return false;
         return true;
     }
+
+    @Override
     public int hashCode()
     {
         // we can't just delegate to Arrays.deepHashCode(),
@@ -324,6 +325,40 @@ public class BTreeSet<V> extends AbstractSet<V> implements NavigableSet<V>, List
     }
 
     public ListIterator<V> listIterator(int index)
+    {
+        throw new UnsupportedOperationException();
+    }
+    public BTreeSet<V> reversed()
+    {
+        throw new UnsupportedOperationException();
+    }
+
+    public V removeLast()
+    {
+        throw new UnsupportedOperationException();
+    }
+
+    public V removeFirst()
+    {
+        throw new UnsupportedOperationException();
+    }
+
+    public V getLast()
+    {
+        throw new UnsupportedOperationException();
+    }
+
+    public V getFirst()
+    {
+        throw new UnsupportedOperationException();
+    }
+
+    public void addLast(V v)
+    {
+        throw new UnsupportedOperationException();
+    }
+
+    public void addFirst(V v)
     {
         throw new UnsupportedOperationException();
     }

@@ -25,10 +25,13 @@ import java.util.Set;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.RangeSet;
 
+import org.apache.cassandra.cql3.FunctionContext;
 import org.apache.cassandra.cql3.Operator;
-import org.apache.cassandra.cql3.QueryOptions;
+import org.apache.cassandra.cql3.Relation;
 import org.apache.cassandra.cql3.functions.Function;
+import org.apache.cassandra.db.filter.IndexHints;
 import org.apache.cassandra.db.filter.RowFilter;
+import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.IndexRegistry;
 import org.apache.cassandra.schema.ColumnMetadata;
@@ -124,9 +127,21 @@ public final class MergedRestriction implements SingleRestriction
         checkOperator(other);
 
         if (restriction.isContains() != other.isContains())
+        {
+            SimpleRestriction mapEntryRestriction = restriction.isContains() ? restriction : other;
+            if (mapEntryRestriction.isMapElementExpression())
+            {
+                ColumnMetadata column = mapEntryRestriction.firstColumn();
+                if (column.type.isFrozenCollection())
+                {
+                    throw invalidRequest(Relation.FROZEN_MAP_ENTRY_PREDICATES_NOT_SUPPORTED, column.name);
+                }
+            }
+
             throw invalidRequest("Collection column %s can only be restricted by CONTAINS, CONTAINS KEY, NOT_CONTAINS, NOT_CONTAINS_KEY" +
                                  " or map-entry equality if it already restricted by one of those",
                                  restriction.firstColumn().name);
+        }
 
         if (restriction.isSlice() && other.isSlice())
         {
@@ -276,13 +291,16 @@ public final class MergedRestriction implements SingleRestriction
     }
 
     @Override
-    public boolean needsFiltering(Index.Group indexGroup)
+    public boolean needsFiltering(Index.Group indexGroup, IndexHints indexHints)
     {
         // multiple contains might require filtering on some indexes, since that is equivalent to a disjunction (or)
         boolean hasMultipleContains = containsCount > 1;
 
         for (Index index : indexGroup.getIndexes())
         {
+            if (indexHints.excludes(index))
+                continue;
+
             if (isSupportedBy(index) && !(hasMultipleContains && index.filtersMultipleContains()))
                 return false;
         }
@@ -291,11 +309,11 @@ public final class MergedRestriction implements SingleRestriction
     }
 
     @Override
-    public Index findSupportingIndex(Iterable<Index> indexes)
+    public Index findSupportingIndex(Iterable<Index> indexes, IndexHints indexHints)
     {
         for (int i = 0, m = restrictions.size(); i < m; i++)
         {
-            Index index = restrictions.get(i).findSupportingIndex(indexes);
+            Index index = restrictions.get(i).findSupportingIndex(indexes, indexHints);
             if (index != null)
                 return index;
         }
@@ -314,31 +332,31 @@ public final class MergedRestriction implements SingleRestriction
     }
 
     @Override
-    public List<ClusteringElements> values(QueryOptions options)
+    public List<ClusteringElements> values(FunctionContext context)
     {
-        List<ClusteringElements> values = restrictions.get(0).values(options);
+        List<ClusteringElements> values = restrictions.get(0).values(context);
         for (int i = 1, m = restrictions.size(); i < m; i++)
         {
-            values.retainAll(restrictions.get(i).values(options));
+            values.retainAll(restrictions.get(i).values(context));
         }
         return values;
     }
 
     @Override
-    public void restrict(RangeSet<ClusteringElements> rangeSet, QueryOptions options)
+    public void restrict(RangeSet<ClusteringElements> rangeSet, FunctionContext context, IPartitioner partitioner)
     {
         for (int i = 0, m = restrictions.size(); i < m; i++)
         {
-            restrictions.get(i).restrict(rangeSet, options);
+            restrictions.get(i).restrict(rangeSet, context, partitioner);
         }
     }
 
     @Override
-    public void addToRowFilter(RowFilter filter, IndexRegistry indexRegistry, QueryOptions options)
+    public void addToRowFilter(RowFilter filter, IndexRegistry indexRegistry, FunctionContext context, IndexHints indexHints)
     {
         for (int i = 0, m = restrictions.size(); i < m; i++)
         {
-            restrictions.get(i).addToRowFilter(filter, indexRegistry, options);
+            restrictions.get(i).addToRowFilter(filter, indexRegistry, context, indexHints);
         }
     }
 }

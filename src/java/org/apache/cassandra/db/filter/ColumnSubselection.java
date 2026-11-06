@@ -44,7 +44,17 @@ public abstract class ColumnSubselection implements Comparable<ColumnSubselectio
     public static final Serializer serializer = new Serializer();
 
     /* this enum is used in serialization; preserve order for compatibility */
-    private enum Kind { SLICE, ELEMENT }
+    private enum Kind
+    {
+        SLICE, ELEMENT;
+
+        private static final Kind[] VALUES = values();
+
+        static Kind fromOrdinal(int ordinal)
+        {
+            return VALUES[ordinal];
+        }
+    }
 
     protected final ColumnMetadata column;
 
@@ -75,6 +85,8 @@ public abstract class ColumnSubselection implements Comparable<ColumnSubselectio
     protected abstract Kind kind();
 
     protected abstract CellPath comparisonPath();
+
+    protected abstract ColumnSubselection rebind(TableMetadata newTable);
 
     public int compareTo(ColumnSubselection other)
     {
@@ -118,6 +130,12 @@ public abstract class ColumnSubselection implements Comparable<ColumnSubselectio
             return from;
         }
 
+        @Override
+        protected ColumnSubselection rebind(TableMetadata newTable)
+        {
+            return new Slice(newTable.getColumn(column.name), from, to);
+        }
+
         public int compareInclusionOf(CellPath path)
         {
             Comparator<CellPath> cmp = column.cellPathComparator();
@@ -158,6 +176,12 @@ public abstract class ColumnSubselection implements Comparable<ColumnSubselectio
         public CellPath comparisonPath()
         {
             return element;
+        }
+
+        @Override
+        protected ColumnSubselection rebind(TableMetadata newTable)
+        {
+            return new Element(newTable.getColumn(column.name), element);
         }
 
         public int compareInclusionOf(CellPath path)
@@ -215,7 +239,7 @@ public abstract class ColumnSubselection implements Comparable<ColumnSubselectio
                 }
             }
 
-            Kind kind = Kind.values()[in.readUnsignedByte()];
+            Kind kind = Kind.fromOrdinal(in.readUnsignedByte());
             switch (kind)
             {
                 case SLICE:

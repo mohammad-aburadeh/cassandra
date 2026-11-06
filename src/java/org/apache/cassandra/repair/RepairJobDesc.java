@@ -149,7 +149,7 @@ public class RepairJobDesc
             String keyspace = in.readUTF();
             String columnFamily = in.readUTF();
 
-            IPartitioner partitioner = version >= MessagingService.VERSION_51
+            IPartitioner partitioner = version >= MessagingService.VERSION_60
                                        ? partitioner(keyspace, columnFamily)
                                        : IPartitioner.global();
 
@@ -167,7 +167,7 @@ public class RepairJobDesc
 
         public long serializedSize(RepairJobDesc desc, int version)
         {
-            int size = TypeSizes.sizeof(desc.parentSessionId != null);
+            long size = TypeSizes.sizeof(desc.parentSessionId != null);
             if (desc.parentSessionId != null)
                 size += TimeUUID.sizeInBytes();
             size += TimeUUID.sizeInBytes();

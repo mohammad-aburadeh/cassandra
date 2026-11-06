@@ -29,11 +29,13 @@ import java.util.Set;
 import java.util.TreeMap;
 
 import com.google.common.collect.AbstractIterator;
+
 import org.apache.commons.lang3.builder.ToStringBuilder;
 import org.apache.commons.lang3.builder.ToStringStyle;
 
-import org.apache.cassandra.cql3.QueryOptions;
+import org.apache.cassandra.cql3.FunctionContext;
 import org.apache.cassandra.cql3.functions.Function;
+import org.apache.cassandra.db.filter.IndexHints;
 import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.Index;
@@ -68,6 +70,9 @@ final class RestrictionSet implements Restrictions, Iterable<SingleRestriction>
      */
     private final NavigableMap<ColumnMetadata, SingleRestriction> restrictions;
 
+    private final SingleRestriction lastRestriction;
+
+
     /**
      * {@code true} if it contains multi-column restrictions, {@code false} otherwise.
      */
@@ -98,6 +103,8 @@ final class RestrictionSet implements Restrictions, Iterable<SingleRestriction>
                            boolean needsFilteringOrIndexing)
     {
         this.restrictions = restrictions;
+        // Map.lastEntry allocates an object, so we cache the value to avoid it, restrictions is immutable
+        this.lastRestriction = restrictions.isEmpty() ? null : restrictions.lastEntry().getValue();
         this.hasMultiColumnRestrictions = hasMultiColumnRestrictions;
         this.hasIn = hasIn;
         this.hasSlice = hasSlice;
@@ -106,10 +113,10 @@ final class RestrictionSet implements Restrictions, Iterable<SingleRestriction>
     }
 
     @Override
-    public void addToRowFilter(RowFilter filter, IndexRegistry indexRegistry, QueryOptions options) throws InvalidRequestException
+    public void addToRowFilter(RowFilter filter, IndexRegistry indexRegistry, FunctionContext context, IndexHints indexHints) throws InvalidRequestException
     {
         for (Restriction restriction : this)
-            restriction.addToRowFilter(filter, indexRegistry, options);
+            restriction.addToRowFilter(filter, indexRegistry, context, indexHints);
     }
 
     @Override
@@ -246,11 +253,11 @@ final class RestrictionSet implements Restrictions, Iterable<SingleRestriction>
     }
 
     @Override
-    public Index findSupportingIndex(Iterable<Index> indexes)
+    public Index findSupportingIndex(Iterable<Index> indexes, IndexHints indexHints)
     {
         for (SingleRestriction restriction : restrictions.values())
         {
-            Index index = restriction.findSupportingIndex(indexes);
+            Index index = restriction.findSupportingIndex(indexes, indexHints);
             if (index != null)
                 return index;
         }
@@ -258,11 +265,11 @@ final class RestrictionSet implements Restrictions, Iterable<SingleRestriction>
     }
 
     @Override
-    public boolean needsFiltering(Index.Group indexGroup)
+    public boolean needsFiltering(Index.Group indexGroup, IndexHints indexHints)
     {
         for (SingleRestriction restriction : this)
         {
-            if (restriction.needsFiltering(indexGroup))
+            if (restriction.needsFiltering(indexGroup, indexHints))
                 return true;
         }
         return false;
@@ -310,7 +317,7 @@ final class RestrictionSet implements Restrictions, Iterable<SingleRestriction>
      */
     SingleRestriction lastRestriction()
     {
-        return restrictions.lastEntry().getValue();
+        return lastRestriction;
     }
 
     /**

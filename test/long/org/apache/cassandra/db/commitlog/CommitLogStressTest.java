@@ -23,15 +23,23 @@ package org.apache.cassandra.db.commitlog;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
-import java.util.*;
-import java.util.concurrent.*;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.Iterator;
+import java.util.List;
+import java.util.Map;
+import java.util.Random;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
 import com.google.common.util.concurrent.RateLimiter;
 
-import org.apache.cassandra.io.util.File;
-import org.apache.cassandra.io.util.FileInputStreamPlus;
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.BeforeClass;
@@ -39,20 +47,26 @@ import org.junit.Ignore;
 import org.junit.Test;
 import org.junit.runners.Parameterized.Parameters;
 
-import io.netty.util.concurrent.FastThreadLocalThread;
 import org.apache.cassandra.SchemaLoader;
-import org.apache.cassandra.Util;
 import org.apache.cassandra.UpdateBuilder;
-import org.apache.cassandra.config.*;
+import org.apache.cassandra.Util;
+import org.apache.cassandra.concurrent.CassandraThread;
+import org.apache.cassandra.config.Config;
+import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.config.ParameterizedClass;
 import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
-import org.apache.cassandra.db.rows.*;
+import org.apache.cassandra.db.rows.Cell;
+import org.apache.cassandra.db.rows.DeserializationHelper;
+import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.io.compress.DeflateCompressor;
 import org.apache.cassandra.io.compress.LZ4Compressor;
 import org.apache.cassandra.io.compress.SnappyCompressor;
 import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataInputPlus;
+import org.apache.cassandra.io.util.File;
+import org.apache.cassandra.io.util.FileInputStreamPlus;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.security.EncryptionContext;
 import org.apache.cassandra.security.EncryptionContextGenerator;
@@ -222,8 +236,8 @@ public abstract class CommitLogStressTest
             for (CommitlogThread t: threads)
             {
                 t.join();
-                if (t.clsp.compareTo(discardedPos) > 0)
-                    discardedPos = t.clsp;
+                if (t.runnable.clsp.compareTo(discardedPos) > 0)
+                    discardedPos = t.runnable.clsp;
             }
             verifySizes(commitLog);
 
@@ -247,8 +261,8 @@ public abstract class CommitLogStressTest
         for (CommitlogThread t: threads)
         {
             t.join();
-            hash += t.hash;
-            cells += t.cells;
+            hash += t.runnable.hash;
+            cells += t.runnable.cells;
         }
         verifySizes(commitLog);
 
@@ -322,7 +336,7 @@ public abstract class CommitLogStressTest
     {
         stop = false;
         for (int ii = 0; ii < NUM_THREADS; ii++) {
-            final CommitlogThread t = new CommitlogThread(commitLog, new Random(ii));
+            final CommitlogThread t = buildCommitlogThread(commitLog, new Random(ii));
             threads.add(t);
             t.start();
         }
@@ -342,8 +356,8 @@ public abstract class CommitLogStressTest
                 long sz = 0;
                 for (CommitlogThread clt : threads)
                 {
-                    temp += clt.counter.get();
-                    sz += clt.dataSize;
+                    temp += clt.runnable.counter.get();
+                    sz += clt.runnable.dataSize;
                 }
                 double time = (currentTimeMillis() - start) / 1000.0;
                 double avg = (temp / time);
@@ -388,7 +402,22 @@ public abstract class CommitLogStressTest
         return slice;
     }
 
-    public class CommitlogThread extends FastThreadLocalThread
+    public class CommitlogThread extends CassandraThread
+    {
+        final CommitlogRunnable runnable;
+        CommitlogThread(CommitlogRunnable runnable)
+        {
+            super(runnable);
+            this.runnable = runnable;
+        }
+    }
+
+    public CommitlogThread buildCommitlogThread(CommitLog commitLog, Random rand)
+    {
+        return new CommitlogThread(new CommitlogRunnable(commitLog, rand));
+    }
+
+    public class CommitlogRunnable implements Runnable
     {
         final AtomicLong counter = new AtomicLong();
         int hash = 0;
@@ -400,10 +429,10 @@ public abstract class CommitLogStressTest
 
         volatile CommitLogPosition clsp;
 
-        CommitlogThread(CommitLog commitLog, Random rand)
+        public CommitlogRunnable(CommitLog commitLog, Random random)
         {
             this.commitLog = commitLog;
-            this.random = rand;
+            this.random = random;
         }
 
         public void run()

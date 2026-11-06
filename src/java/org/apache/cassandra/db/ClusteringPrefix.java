@@ -19,17 +19,19 @@ package org.apache.cassandra.db;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
-import java.util.*;
+import java.util.Objects;
 import java.util.function.ToIntFunction;
 
 import org.apache.cassandra.cache.IMeasurableMemory;
-import org.apache.cassandra.config.*;
+import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.cql3.constraints.ColumnConstraints;
+import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.ByteArrayAccessor;
 import org.apache.cassandra.db.marshal.ByteBufferAccessor;
 import org.apache.cassandra.db.marshal.CompositeType;
 import org.apache.cassandra.db.marshal.ValueAccessor;
-import org.apache.cassandra.db.rows.*;
-import org.apache.cassandra.db.marshal.AbstractType;
+import org.apache.cassandra.db.rows.Unfiltered;
+import org.apache.cassandra.db.rows.UnfilteredSerializer;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
@@ -81,6 +83,8 @@ public interface ClusteringPrefix<V> extends IMeasurableMemory, Clusterable<V>
         SSTABLE_UPPER_BOUND          ( 4,  1, v -> ByteSource.GTGT_NEXT_COMPONENT);
         // @formatter:on
 
+        private static final Kind[] VALUES = values();
+
         private final int comparison;
 
         /**
@@ -96,6 +100,11 @@ public interface ClusteringPrefix<V> extends IMeasurableMemory, Clusterable<V>
             this.comparison = comparison;
             this.comparedToClustering = comparedToClustering;
             this.asByteComparable = asByteComparable;
+        }
+
+        public static Kind fromOrdinal(int ordinal)
+        {
+            return VALUES[ordinal];
         }
 
         /**
@@ -257,11 +266,62 @@ public interface ClusteringPrefix<V> extends IMeasurableMemory, Clusterable<V>
      */
     public V get(int i);
 
+
+    /**
+     * A dedicated method to write ith value of this prefix,
+     * it is introduced for optimization reasons to avoid retrieval (and potential allocation) of ith value object.
+     * For the same reason null and empty check are performed inside the method.
+     */
+    default void writeValueSkippingNullAndEmpty(AbstractType<?> type, int i, DataOutputPlus out) throws IOException
+    {
+        V v = get(i);
+        if (v != null && !isEmpty(i))
+            type.writeValue(v, accessor(), out);
+    }
+
+    /**
+     * A dedicated method to get a written length of ith value of this prefix,
+     * it is introduced for optimization reasons to avoid retrieval (and potential allocation) of ith value object.
+     * For the same reason null and empty check are performed inside the method.
+     */
+    default long writtenLengthSkippingNullAndEmpty(AbstractType<?> type, int i)
+    {
+        V v = get(i);
+        if (v == null || isEmpty(i))
+            return 0;
+
+        return type.writtenLength(v, accessor());
+    }
+
+    /**
+     * The method is introduced to allow to avoid a value object retrieval/allocation for simple checks
+     */
+    public default boolean isNull(int i)
+    {
+        return get(i) == null;
+    }
+
+    /**
+     * The method is introduced to allow to avoid a value object retrieval/allocation for simple checks
+     */
+    public default boolean isEmpty(int i)
+    {
+        V v = get(i);
+        if (v == null)
+            return true;
+        return accessor().isEmpty(v);
+    }
+
     public ValueAccessor<V> accessor();
 
     default ByteBuffer bufferAt(int i)
     {
         return accessor().toBuffer(get(i));
+    }
+
+    default byte[] arrayAt(int i)
+    {
+        return accessor().toArray(get(i));
     }
 
     default String stringAt(int i, ClusteringComparator comparator)
@@ -370,7 +430,7 @@ public interface ClusteringPrefix<V> extends IMeasurableMemory, Clusterable<V>
      * Produce a human-readable representation of the clustering given the list of types.
      * Easier to access than metadata for debugging.
      */
-    public default String clusteringString(List<AbstractType<?>> types)
+    public default String clusteringString(AbstractType<?>[] types)
     {
         StringBuilder sb = new StringBuilder();
         sb.append(kind()).append('(');
@@ -378,7 +438,7 @@ public interface ClusteringPrefix<V> extends IMeasurableMemory, Clusterable<V>
         {
             if (i > 0)
                 sb.append(", ");
-            sb.append(types.get(i).getString(get(i), accessor()));
+            sb.append(types[i].getString(get(i), accessor()));
         }
         return sb.append(')').toString();
     }
@@ -401,11 +461,11 @@ public interface ClusteringPrefix<V> extends IMeasurableMemory, Clusterable<V>
      * memory (i.e. in memtables) to minimized on-heap versions.
      * If the object is already in minimal form, no action will be taken.
      */
-    public ClusteringPrefix<V> retainable();
+    public ClusteringPrefix<?> retainable();
 
     public static class Serializer
     {
-        public void serialize(ClusteringPrefix<?> clustering, DataOutputPlus out, int version, List<AbstractType<?>> types) throws IOException
+        public void serialize(ClusteringPrefix<?> clustering, DataOutputPlus out, int version, AbstractType<?>[] types) throws IOException
         {
             // We shouldn't serialize static clusterings
             assert clustering.kind() != Kind.STATIC_CLUSTERING;
@@ -420,9 +480,9 @@ public interface ClusteringPrefix<V> extends IMeasurableMemory, Clusterable<V>
             }
         }
 
-        public void skip(DataInputPlus in, int version, List<AbstractType<?>> types) throws IOException
+        public void skip(DataInputPlus in, int version, AbstractType<?>[] types) throws IOException
         {
-            Kind kind = Kind.values()[in.readByte()];
+            Kind kind = Kind.fromOrdinal(in.readByte());
             // We shouldn't serialize static clusterings
             assert kind != Kind.STATIC_CLUSTERING;
             if (kind == Kind.CLUSTERING)
@@ -431,9 +491,9 @@ public interface ClusteringPrefix<V> extends IMeasurableMemory, Clusterable<V>
                 ClusteringBoundOrBoundary.serializer.skipValues(in, kind, version, types);
         }
 
-        public ClusteringPrefix<byte[]> deserialize(DataInputPlus in, int version, List<AbstractType<?>> types) throws IOException
+        public ClusteringPrefix<byte[]> deserialize(DataInputPlus in, int version, AbstractType<?>[] types) throws IOException
         {
-            Kind kind = Kind.values()[in.readByte()];
+            Kind kind = Kind.fromOrdinal(in.readByte());
             // We shouldn't serialize static clusterings
             assert kind != Kind.STATIC_CLUSTERING;
             if (kind == Kind.CLUSTERING)
@@ -442,7 +502,7 @@ public interface ClusteringPrefix<V> extends IMeasurableMemory, Clusterable<V>
                 return ClusteringBoundOrBoundary.serializer.deserializeValues(in, kind, version, types);
         }
 
-        public long serializedSize(ClusteringPrefix<?> clustering, int version, List<AbstractType<?>> types)
+        public long serializedSize(ClusteringPrefix<?> clustering, int version, AbstractType<?>[] types)
         {
             // We shouldn't serialize static clusterings
             assert clustering.kind() != Kind.STATIC_CLUSTERING;
@@ -452,11 +512,10 @@ public interface ClusteringPrefix<V> extends IMeasurableMemory, Clusterable<V>
                 return ClusteringBoundOrBoundary.serializer.serializedSize((ClusteringBoundOrBoundary<?>)clustering, version, types);
         }
 
-        <V> void serializeValuesWithoutSize(ClusteringPrefix<V> clustering, DataOutputPlus out, int version, List<AbstractType<?>> types) throws IOException
+        <V> void serializeValuesWithoutSize(ClusteringPrefix<V> clustering, DataOutputPlus out, int version, AbstractType<?>[] types) throws IOException
         {
             int offset = 0;
             int clusteringSize = clustering.size();
-            ValueAccessor<V> accessor = clustering.accessor();
             // serialize in batches of 32, to avoid garbage when deserializing headers
             while (offset < clusteringSize)
             {
@@ -468,15 +527,13 @@ public interface ClusteringPrefix<V> extends IMeasurableMemory, Clusterable<V>
                 out.writeUnsignedVInt(makeHeader(clustering, offset, limit));
                 while (offset < limit)
                 {
-                    V v = clustering.get(offset);
-                    if (v != null && !accessor.isEmpty(v))
-                        types.get(offset).writeValue(v, accessor, out);
+                    clustering.writeValueSkippingNullAndEmpty(types[offset], offset, out);
                     offset++;
                 }
             }
         }
 
-        <V> long valuesWithoutSizeSerializedSize(ClusteringPrefix<V> clustering, int version, List<AbstractType<?>> types)
+        <V> long valuesWithoutSizeSerializedSize(ClusteringPrefix<V> clustering, int version, AbstractType<?>[] types)
         {
             long result = 0;
             int offset = 0;
@@ -487,19 +544,14 @@ public interface ClusteringPrefix<V> extends IMeasurableMemory, Clusterable<V>
                 result += TypeSizes.sizeofUnsignedVInt(makeHeader(clustering, offset, limit));
                 offset = limit;
             }
-            ValueAccessor<V> accessor = clustering.accessor();
             for (int i = 0; i < clusteringSize; i++)
             {
-                V v = clustering.get(i);
-                if (v == null || accessor.isEmpty(v))
-                    continue; // handled in the header
-
-                result += types.get(i).writtenLength(v, accessor);
+                result += clustering.writtenLengthSkippingNullAndEmpty(types[i], i);
             }
             return result;
         }
 
-        byte[][] deserializeValuesWithoutSize(DataInputPlus in, int size, int version, List<AbstractType<?>> types) throws IOException
+        public byte[][] deserializeValuesWithoutSize(DataInputPlus in, int size, int version, AbstractType<?>[] types) throws IOException
         {
             // Callers of this method should handle the case where size = 0 (in all case we want to return a special value anyway).
             assert size > 0;
@@ -514,14 +566,14 @@ public interface ClusteringPrefix<V> extends IMeasurableMemory, Clusterable<V>
                     values[offset] = isNull(header, offset)
                                      ? null
                                      : (isEmpty(header, offset) ? ByteArrayUtil.EMPTY_BYTE_ARRAY
-                                                                : types.get(offset).readArray(in, DatabaseDescriptor.getMaxValueSize()));
+                                                                : types[offset].readArray(in, DatabaseDescriptor.getMaxValueSize()));
                     offset++;
                 }
             }
             return values;
         }
 
-        void skipValuesWithoutSize(DataInputPlus in, int size, int version, List<AbstractType<?>> types) throws IOException
+        void skipValuesWithoutSize(DataInputPlus in, int size, int version, AbstractType<?>[] types) throws IOException
         {
             // Callers of this method should handle the case where size = 0 (in all case we want to return a special value anyway).
             assert size > 0;
@@ -533,7 +585,7 @@ public interface ClusteringPrefix<V> extends IMeasurableMemory, Clusterable<V>
                 while (offset < limit)
                 {
                     if (!isNull(header, offset) && !isEmpty(header, offset))
-                         types.get(offset).skipValue(in);
+                         types[offset].skipValue(in);
                     offset++;
                 }
             }
@@ -548,14 +600,12 @@ public interface ClusteringPrefix<V> extends IMeasurableMemory, Clusterable<V>
         private static <V> long makeHeader(ClusteringPrefix<V> clustering, int offset, int limit)
         {
             long header = 0;
-            ValueAccessor<V> accessor = clustering.accessor();
             for (int i = offset ; i < limit ; i++)
             {
-                V v = clustering.get(i);
                 // no need to do modulo arithmetic for i, since the left-shift execute on the modulus of RH operand by definition
-                if (v == null)
+                if (clustering.isNull(i))
                     header |= (1L << (i * 2) + 1);
-                else if (accessor.isEmpty(v))
+                else if (clustering.isEmpty(i))
                     header |= (1L << (i * 2));
             }
             return header;
@@ -613,7 +663,7 @@ public interface ClusteringPrefix<V> extends IMeasurableMemory, Clusterable<V>
                 throw new IOException("Corrupt flags value for clustering prefix (isStatic flag set): " + flags);
 
             this.nextIsRow = UnfilteredSerializer.kind(flags) == Unfiltered.Kind.ROW;
-            this.nextKind = nextIsRow ? Kind.CLUSTERING : ClusteringPrefix.Kind.values()[in.readByte()];
+            this.nextKind = nextIsRow ? Kind.CLUSTERING : Kind.fromOrdinal(in.readByte());
             this.nextSize = nextIsRow ? comparator.size() : in.readUnsignedShort();
             this.deserializedSize = 0;
 
@@ -653,13 +703,14 @@ public interface ClusteringPrefix<V> extends IMeasurableMemory, Clusterable<V>
             if (i >= nextSize)
                 return false;
 
+            AbstractType<?>[] clusteringTypes = serializationHeader.clusteringTypes();
             while (deserializedSize <= i)
-                deserializeOne();
+                deserializeOne(clusteringTypes);
 
             return true;
         }
 
-        private boolean deserializeOne() throws IOException
+        private boolean deserializeOne(AbstractType<?>[] clusteringTypes) throws IOException
         {
             if (deserializedSize == nextSize)
                 return false;
@@ -671,13 +722,14 @@ public interface ClusteringPrefix<V> extends IMeasurableMemory, Clusterable<V>
             nextValues[i] = Serializer.isNull(nextHeader, i)
                           ? null
                           : (Serializer.isEmpty(nextHeader, i) ? ByteArrayUtil.EMPTY_BYTE_ARRAY
-                                                               : serializationHeader.clusteringTypes().get(i).readArray(in, DatabaseDescriptor.getMaxValueSize()));
+                                                               : clusteringTypes[i].readArray(in, DatabaseDescriptor.getMaxValueSize()));
             return true;
         }
 
         private void deserializeAll() throws IOException
         {
-            while (deserializeOne())
+            AbstractType<?>[] clusteringTypes = serializationHeader.clusteringTypes();
+            while (deserializeOne(clusteringTypes))
                 continue;
         }
 
@@ -701,12 +753,13 @@ public interface ClusteringPrefix<V> extends IMeasurableMemory, Clusterable<V>
 
         public ClusteringPrefix.Kind skipNext() throws IOException
         {
+            AbstractType<?>[] clusteringTypes = serializationHeader.clusteringTypes();
             for (int i = deserializedSize; i < nextSize; i++)
             {
                 if ((i % 32) == 0)
                     nextHeader = in.readUnsignedVInt();
                 if (!Serializer.isNull(nextHeader, i) && !Serializer.isEmpty(nextHeader, i))
-                    serializationHeader.clusteringTypes().get(i).skipValue(in);
+                    clusteringTypes[i].skipValue(in);
             }
             deserializedSize = nextSize;
             return nextKind;
@@ -750,6 +803,11 @@ public interface ClusteringPrefix<V> extends IMeasurableMemory, Clusterable<V>
             return false;
 
         return equals(prefix, (ClusteringPrefix<?>) o);
+    }
+
+    default void checkConstraints(int clusterIndex, ClusteringComparator comparator, ColumnConstraints constraints)
+    {
+        comparator.subtype(clusterIndex).checkConstraints(accessor().toBuffer(get(clusterIndex)), constraints);
     }
 
 }

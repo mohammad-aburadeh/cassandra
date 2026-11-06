@@ -32,6 +32,7 @@ import java.util.concurrent.TimeoutException;
 import java.util.stream.Collectors;
 
 import com.google.common.collect.ImmutableList;
+
 import org.junit.Assert;
 import org.junit.BeforeClass;
 import org.junit.Test;
@@ -141,6 +142,11 @@ public class LocalLogTest
 
             @Override
             public EntryHolder getEntries(Epoch since) throws IOException
+            {
+                return new EntryHolder(since);
+            }
+
+            public EntryHolder getEntries(Epoch since, Epoch until) throws IOException
             {
                 return new EntryHolder(since);
             }

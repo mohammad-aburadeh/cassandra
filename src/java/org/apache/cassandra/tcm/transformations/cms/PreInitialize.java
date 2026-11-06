@@ -20,46 +20,46 @@ package org.apache.cassandra.tcm.transformations.cms;
 
 import java.io.IOException;
 
+import com.google.common.collect.ImmutableSet;
+
 import org.apache.cassandra.db.TypeSizes;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.MetaStrategy;
 import org.apache.cassandra.locator.Replica;
+import org.apache.cassandra.schema.DistributedMetadataLogKeyspace;
+import org.apache.cassandra.schema.DistributedSchema;
+import org.apache.cassandra.schema.Keyspaces;
+import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.tcm.Transformation;
+import org.apache.cassandra.tcm.ownership.DataPlacement;
+import org.apache.cassandra.tcm.sequences.LockedRanges;
 import org.apache.cassandra.tcm.serialization.AsymmetricMetadataSerializer;
 import org.apache.cassandra.tcm.serialization.Version;
-import org.apache.cassandra.schema.ReplicationParams;
-import org.apache.cassandra.tcm.ClusterMetadata;
-import org.apache.cassandra.tcm.ownership.DataPlacement;
-import org.apache.cassandra.tcm.ownership.DataPlacements;
-import org.apache.cassandra.tcm.sequences.LockedRanges;
 
 public class PreInitialize implements Transformation
 {
     public static Serializer serializer = new Serializer();
 
     public final InetAddressAndPort addr;
+    public final String datacenter;
 
-    private PreInitialize(InetAddressAndPort addr)
+    private PreInitialize(InetAddressAndPort addr, String datacenter)
     {
         this.addr = addr;
-    }
-
-    public static PreInitialize forTesting()
-    {
-        return new PreInitialize(null);
+        this.datacenter = datacenter;
     }
 
     public static PreInitialize blank()
     {
-        return new PreInitialize(null);
+        return new PreInitialize(null, null);
     }
 
-    public static PreInitialize withFirstCMS(InetAddressAndPort addr)
+    public static PreInitialize withFirstCMS(InetAddressAndPort addr, String datacenter)
     {
-        return new PreInitialize(addr);
+        return new PreInitialize(addr, datacenter);
     }
 
     public Kind kind()
@@ -72,34 +72,56 @@ public class PreInitialize implements Transformation
         assert metadata.epoch.isBefore(Epoch.FIRST);
 
         ClusterMetadata.Transformer transformer = metadata.transformer();
+        // This null check is a leftover from previous implementations. In earlier versions the address and datacenter
+        // were not be included in the serialized form of this transform and so were not written to the local or
+        // distributed logs nor included in the log entries sent over the wire between peers.
+        // The null check remains to handle log entries written in that legacy format. The log entry which immediately
+        // follows PRE_INITIALIZE_CMS must contain an INITIALIZE_CMS transform, which will necessarily include the
+        // distributed metadata keyspace definition with the replication settings bootstrapped by PRE_INITIALIZE. This
+        // full ClusterMetadata becomes the starting point upon which further log entries are applied. The ultimate
+        // effect of this sequence is that once INITIALIZE_CMS has been committed to the log, the actual content of
+        // PRE_INITIALIZE_CMS becomes irrelevant.
         if (addr != null)
         {
-            DataPlacement.Builder dataPlacementBuilder = DataPlacement.builder();
+            // create the distributed metadata keyspace in schema with replication settings based on the DC of the
+            // initial CMS node
+            Keyspaces updated = metadata.schema.getKeyspaces()
+                                               .withAddedOrReplaced(DistributedMetadataLogKeyspace.initialMetadata(datacenter));
+            transformer.with(new DistributedSchema(updated, Epoch.FIRST));
+            ClusterMetadata.Transformer.Transformed transformed = transformer.build();
+
+            // This is required to bootstrap the initialization process. Because committing to the metadata log uses the
+            // previous ClusterMetadata to identify CMS members who form the consensus group, the first CMS member must
+            // be routable at that point. After the INITIALIZE_CMS is committed, and on instances other than the first
+            // CMS member, this placement is derived from the CMS membership list of node ids.
+            DataPlacement.Builder initialPlacement = DataPlacement.builder();
             Replica replica = new Replica(addr,
                                           MetaStrategy.partitioner.getMinimumToken(),
                                           MetaStrategy.partitioner.getMinimumToken(),
                                           true);
-            dataPlacementBuilder.reads.withReplica(Epoch.FIRST, replica);
-            dataPlacementBuilder.writes.withReplica(Epoch.FIRST, replica);
-            DataPlacements initialPlacement = metadata.placements.unbuild().with(ReplicationParams.meta(metadata), dataPlacementBuilder.build()).build();
-
-            transformer.with(initialPlacement);
+            initialPlacement.reads.withReplica(Epoch.FIRST, replica);
+            initialPlacement.writes.withReplica(Epoch.FIRST, replica);
+            metadata = transformed.metadata.forcePreInitializedState(initialPlacement.build());
         }
-        ClusterMetadata.Transformer.Transformed transformed = transformer.build();
-        metadata = transformed.metadata.forceEpoch(Epoch.FIRST);
-        assert metadata.epoch.is(Epoch.FIRST) : metadata.epoch;
+        else
+        {
+            metadata = metadata.forceEpoch(Epoch.FIRST);
+        }
 
-        return new Success(metadata, LockedRanges.AffectedRanges.EMPTY, transformed.modifiedKeys);
+        assert metadata.epoch.is(Epoch.FIRST) : metadata.epoch;
+        return new Success(metadata, LockedRanges.AffectedRanges.EMPTY, ImmutableSet.of());
     }
 
+    @Override
     public String toString()
     {
         return "PreInitialize{" +
                "addr=" + addr +
+               ", datacenter='" + datacenter + '\'' +
                '}';
     }
 
-    static class Serializer implements AsymmetricMetadataSerializer<Transformation, PreInitialize>
+    public static class Serializer implements AsymmetricMetadataSerializer<Transformation, PreInitialize>
     {
 
         public void serialize(Transformation t, DataOutputPlus out, Version version) throws IOException
@@ -108,7 +130,9 @@ public class PreInitialize implements Transformation
             PreInitialize bcms = (PreInitialize)t;
             out.writeBoolean(bcms.addr != null);
             if (bcms.addr != null)
-                InetAddressAndPort.MetadataSerializer.serializer.serialize(((PreInitialize)t).addr, out, version);
+                InetAddressAndPort.MetadataSerializer.serializer.serialize(bcms.addr, out, version);
+            if (bcms.datacenter != null && version.isAtLeast(Version.V5))
+                out.writeUTF(bcms.datacenter);
         }
 
         public PreInitialize deserialize(DataInputPlus in, Version version) throws IOException
@@ -118,7 +142,8 @@ public class PreInitialize implements Transformation
                 return PreInitialize.blank();
 
             InetAddressAndPort addr = InetAddressAndPort.MetadataSerializer.serializer.deserialize(in, version);
-            return new PreInitialize(addr);
+            String datacenter = version.isAtLeast(Version.V5) ? in.readUTF() : "";
+            return new PreInitialize(addr, datacenter);
         }
 
         public long serializedSize(Transformation t, Version version)
@@ -126,7 +151,11 @@ public class PreInitialize implements Transformation
             PreInitialize bcms = (PreInitialize)t;
             long size = TypeSizes.sizeof(bcms.addr != null);
 
-            return size + (bcms.addr != null ? InetAddressAndPort.MetadataSerializer.serializer.serializedSize(((PreInitialize)t).addr, version) : 0);
+            if (bcms.addr != null)
+                size += InetAddressAndPort.MetadataSerializer.serializer.serializedSize(bcms.addr, version);
+            if (bcms.datacenter != null && version.isAtLeast(Version.V5))
+                size += TypeSizes.sizeof(bcms.datacenter);
+            return size;
         }
     }
 }

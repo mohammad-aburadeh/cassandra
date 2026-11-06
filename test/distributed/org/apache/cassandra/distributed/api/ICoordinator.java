@@ -21,6 +21,7 @@ package org.apache.cassandra.distributed.api;
 import java.util.Iterator;
 import java.util.UUID;
 import java.util.concurrent.Future;
+import java.util.function.BiConsumer;
 
 import org.apache.cassandra.distributed.shared.FutureUtils;
 
@@ -60,6 +61,8 @@ public interface ICoordinator
     }
 
     SimpleQueryResult executeWithResult(String query, ConsistencyLevel consistencyLevel, Object... boundValues);
+    Future<?> executeWithResult(BiConsumer<SimpleQueryResult, Throwable> callback, String query, ConsistencyLevel consistencyLevel, Object... boundValues);
+    Future<?> executeWithResult(BiConsumer<SimpleQueryResult, Throwable> callback, String query, ConsistencyLevel serialConsistencyLevel, ConsistencyLevel commitConsistencyLevel, Object... boundValues);
 
     default SimpleQueryResult executeWithResult(String query, ConsistencyLevel serialConsistencyLevel, ConsistencyLevel commitConsistencyLevel, Object... boundValues)
     {
@@ -73,12 +76,23 @@ public interface ICoordinator
 
     QueryResult executeWithPagingWithResult(String query, ConsistencyLevel consistencyLevel, int pageSize, Object... boundValues);
 
+    default Iterator<Object[]> executeWithPagingInBytes(String query, ConsistencyLevel consistencyLevel, int pageSizeInBytes, Object... boundValues)
+    {
+        return executeWithPagingInBytesWithResult(query, consistencyLevel, pageSizeInBytes, boundValues).map(Row::toObjectArray);
+    }
+
+    default QueryResult executeWithPagingInBytesWithResult(String query, ConsistencyLevel consistencyLevel, int pageSizeInBytes, Object... boundValues)
+    {
+        throw new UnsupportedOperationException();
+    }
+
     default Future<Object[][]> asyncExecuteWithTracing(UUID sessionId, String query, ConsistencyLevel consistencyLevel, Object... boundValues)
     {
         return FutureUtils.map(asyncExecuteWithTracingWithResult(sessionId, query, consistencyLevel, boundValues), r -> r.toObjectArrays());
     }
 
     Future<SimpleQueryResult> asyncExecuteWithTracingWithResult(UUID sessionId, String query, ConsistencyLevel consistencyLevel, Object... boundValues);
+    Future<SimpleQueryResult> asyncExecuteWithResult(String query, ConsistencyLevel consistencyLevel, Object... boundValues);
 
     default Object[][] executeWithTracing(UUID sessionId, String query, ConsistencyLevel consistencyLevel, Object... boundValues)
     {

@@ -26,6 +26,8 @@ import com.google.common.collect.Iterables;
 
 import org.apache.commons.lang3.tuple.Pair;
 
+import org.apache.cassandra.cql3.statements.SelectOptions;
+import org.apache.cassandra.db.ReadCommand.PotentialTxnConflicts;
 import org.apache.cassandra.db.filter.ClusteringIndexFilter;
 import org.apache.cassandra.db.filter.ColumnFilter;
 import org.apache.cassandra.db.filter.DataLimits;
@@ -33,6 +35,7 @@ import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.partitions.PartitionIterator;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterators;
+import org.apache.cassandra.index.IndexRegistry;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.pager.MultiPartitionPager;
 import org.apache.cassandra.service.pager.PagingState;
@@ -51,9 +54,10 @@ public interface SinglePartitionReadQuery extends ReadQuery
                                                                         RowFilter rowFilter,
                                                                         DataLimits limits,
                                                                         List<DecoratedKey> partitionKeys,
-                                                                        ClusteringIndexFilter clusteringIndexFilter)
+                                                                        ClusteringIndexFilter clusteringIndexFilter,
+                                                                        PotentialTxnConflicts potentialTxnConflicts)
     {
-        return SinglePartitionReadCommand.Group.create(metadata, nowInSec, columnFilter, rowFilter, limits, partitionKeys, clusteringIndexFilter);
+        return SinglePartitionReadCommand.Group.create(metadata, nowInSec, columnFilter, rowFilter, limits, partitionKeys, clusteringIndexFilter, potentialTxnConflicts);
     }
 
 
@@ -173,14 +177,20 @@ public interface SinglePartitionReadQuery extends ReadQuery
             this.nowInSec = firstQuery.nowInSec();
             this.selectsFullPartitions = firstQuery.selectsFullPartition();
             for (int i = 1; i < queries.size(); i++)
+            {
                 assert queries.get(i).nowInSec() == nowInSec;
+                assert queries.get(i).limits() == DataLimits.NONE || queries.get(i).limits().equals(limits) : String.format("Limits set on individual queries should be either undefined or the same as the limits passed to this constructor: query(%d).limits=%s != %s", i, queries.get(i).limits(), limits);
+            }
         }
 
         @Override
-        public void maybeValidateIndex()
+        public void maybeValidateIndex(SelectOptions selectOptions)
         {
             for (ReadQuery query : queries)
-                query.maybeValidateIndex();
+            {
+                query.maybeValidateIndex(selectOptions);
+                selectOptions.validate(metadata(), IndexRegistry.obtain(metadata()), query.indexQueryPlan());
+            }
         }
 
         public long nowInSec()

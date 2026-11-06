@@ -27,17 +27,17 @@ import java.util.function.Function;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.Epoch;
-import org.apache.cassandra.tcm.MultiStepOperation;
 import org.apache.cassandra.tcm.MetadataValue;
+import org.apache.cassandra.tcm.MultiStepOperation;
 import org.apache.cassandra.tcm.Transformation;
 import org.apache.cassandra.tcm.membership.NodeId;
-
 import org.apache.cassandra.tcm.serialization.MetadataSerializer;
 import org.apache.cassandra.tcm.serialization.Version;
 
@@ -59,27 +59,27 @@ public class InProgressSequences implements MetadataValue<InProgressSequences>, 
         this.state = state;
     }
 
-    public static void finishInProgressSequences(MultiStepOperation.SequenceKey sequenceKey)
+    public static ClusterMetadata finishInProgressSequences(MultiStepOperation.SequenceKey sequenceKey)
     {
-        finishInProgressSequences(sequenceKey, false);
+        return finishInProgressSequences(sequenceKey, false);
     }
 
-    public static void finishInProgressSequences(MultiStepOperation.SequenceKey sequenceKey, boolean onlyStartupSafeSequences)
+    public static ClusterMetadata finishInProgressSequences(MultiStepOperation.SequenceKey sequenceKey, boolean onlyStartupSafeSequences)
     {
         ClusterMetadata metadata = ClusterMetadata.current();
         while (true)
         {
             MultiStepOperation<?> sequence = metadata.inProgressSequences.get(sequenceKey);
             if (sequence == null)
-                break;
+                return metadata;
             if (onlyStartupSafeSequences && !sequence.finishDuringStartup())
-                break;
+                return metadata;
             if (isLeave(sequence))
                 StorageService.instance.maybeInitializeServices();
             if (resume(sequence))
                 metadata = ClusterMetadata.current();
             else
-                return;
+                return metadata;
         }
     }
 
@@ -223,6 +223,12 @@ public class InProgressSequences implements MetadataValue<InProgressSequences>, 
     public Iterator<MultiStepOperation<?>> iterator()
     {
         return state.values().iterator();
+    }
+
+    @VisibleForTesting
+    public ImmutableSet<MultiStepOperation.SequenceKey> keys()
+    {
+        return state.keySet();
     }
 
     public static class Serializer implements MetadataSerializer<InProgressSequences>

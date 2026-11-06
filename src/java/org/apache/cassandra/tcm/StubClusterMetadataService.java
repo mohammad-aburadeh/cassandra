@@ -28,6 +28,8 @@ import org.apache.cassandra.schema.DistributedMetadataLogKeyspace;
 import org.apache.cassandra.schema.DistributedSchema;
 import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.Keyspaces;
+import org.apache.cassandra.service.accord.topology.AccordNodeInfos;
+import org.apache.cassandra.service.consensus.migration.ConsensusMigrationState;
 import org.apache.cassandra.tcm.Commit.Replicator;
 import org.apache.cassandra.tcm.log.Entry;
 import org.apache.cassandra.tcm.log.LocalLog;
@@ -44,7 +46,6 @@ public class StubClusterMetadataService extends ClusterMetadataService
 
     public static StubClusterMetadataService forClientTools()
     {
-        DatabaseDescriptor.setLocalDataCenter("DC1");
         KeyspaceMetadata ks = DistributedMetadataLogKeyspace.initialMetadata(Collections.singleton("DC1"));
         DistributedSchema schema = new DistributedSchema(Keyspaces.of(ks));
         return new StubClusterMetadataService(new ClusterMetadata(DatabaseDescriptor.getPartitioner(),
@@ -54,7 +55,6 @@ public class StubClusterMetadataService extends ClusterMetadataService
 
     public static StubClusterMetadataService forClientTools(DistributedSchema initialSchema)
     {
-        DatabaseDescriptor.setLocalDataCenter("DC1");
         ClusterMetadata metadata = new ClusterMetadata(DatabaseDescriptor.getPartitioner());
         metadata = metadata.transformer().with(initialSchema).build().metadata.forceEpoch(Epoch.EMPTY);
         return new StubClusterMetadataService(metadata);
@@ -72,7 +72,7 @@ public class StubClusterMetadataService extends ClusterMetadataService
 
     private ClusterMetadata metadata;
 
-    private StubClusterMetadataService(ClusterMetadata initial)
+    protected StubClusterMetadataService(ClusterMetadata initial)
     {
         super(new UniformRangePlacement(),
               MetadataSnapshots.NO_OP,
@@ -103,13 +103,18 @@ public class StubClusterMetadataService extends ClusterMetadataService
     @Override
     public <T1> T1 commit(Transformation transform, CommitSuccessHandler<T1> onSuccess, CommitFailureHandler<T1> onFailure)
     {
-        Transformation.Result result = transform.execute(metadata);
+        Transformation.Result result = execute(transform);
         if (result.isSuccess())
         {
-            metadata = result.success().metadata;
+            setMetadata(result.success().metadata);
             return  onSuccess.accept(result.success().metadata);
         }
         return onFailure.accept(result.rejected().code, result.rejected().reason);
+    }
+
+    protected Transformation.Result execute(Transformation transform)
+    {
+        return transform.execute(metadata());
     }
 
     @Override
@@ -135,18 +140,17 @@ public class StubClusterMetadataService extends ClusterMetadataService
         private StubProcessor() {}
 
         @Override
-        public Commit.Result commit(Entry.Id entryId, Transformation transform, Epoch lastKnown, Retry.Deadline retryPolicy)
+        public Commit.Result commit(Entry.Id entryId, Transformation transform, Epoch lastKnown, Retry retryPolicy)
         {
             throw new UnsupportedOperationException();
         }
 
         @Override
-        public ClusterMetadata fetchLogAndWait(Epoch waitFor, Retry.Deadline retryPolicy)
+        public ClusterMetadata fetchLogAndWait(Epoch waitFor, Retry retryPolicy)
         {
             throw new UnsupportedOperationException();
         }
     }
-
 
     public static Builder builder()
     {
@@ -167,15 +171,20 @@ public class StubClusterMetadataService extends ClusterMetadataService
         public StubClusterMetadataService build()
         {
             if (initial == null)
+            {
                 initial = new ClusterMetadata(Epoch.EMPTY,
                                               partitioner,
                                               DistributedSchema.empty(),
                                               Directory.EMPTY,
                                               new TokenMap(partitioner),
                                               DataPlacements.EMPTY,
+                                              AccordNodeInfos.EMPTY,
                                               LockedRanges.EMPTY,
                                               InProgressSequences.EMPTY,
-                                              ImmutableMap.of());
+                                              ConsensusMigrationState.EMPTY,
+                                              ImmutableMap.of(),
+                                              CMSMembership.EMPTY);
+            }
             return new StubClusterMetadataService(new UniformRangePlacement(),
                                                   snapshots != null ? snapshots : MetadataSnapshots.NO_OP,
                                                   LocalLog.logSpec().withInitialState(initial).createLog(),

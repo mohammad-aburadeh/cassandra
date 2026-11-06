@@ -17,22 +17,33 @@
  */
 package org.apache.cassandra.cql3.statements;
 
-import java.util.*;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.Set;
+
+import org.apache.commons.lang3.builder.ToStringBuilder;
+import org.apache.commons.lang3.builder.ToStringStyle;
 
 import org.apache.cassandra.audit.AuditLogContext;
 import org.apache.cassandra.audit.AuditLogEntryType;
-import org.apache.cassandra.auth.*;
+import org.apache.cassandra.auth.IResource;
+import org.apache.cassandra.auth.Permission;
+import org.apache.cassandra.auth.PermissionDetails;
+import org.apache.cassandra.auth.Resources;
+import org.apache.cassandra.auth.RoleResource;
 import org.apache.cassandra.config.DatabaseDescriptor;
-import org.apache.cassandra.schema.SchemaConstants;
-import org.apache.cassandra.cql3.*;
+import org.apache.cassandra.cql3.ColumnIdentifier;
+import org.apache.cassandra.cql3.ColumnSpecification;
+import org.apache.cassandra.cql3.ResultSet;
+import org.apache.cassandra.cql3.RoleName;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.exceptions.RequestExecutionException;
 import org.apache.cassandra.exceptions.RequestValidationException;
+import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.transport.messages.ResultMessage;
-import org.apache.commons.lang3.builder.ToStringBuilder;
-import org.apache.commons.lang3.builder.ToStringStyle;
 
 public class ListPermissionsStatement extends AuthorizationStatement
 {
@@ -69,26 +80,23 @@ public class ListPermissionsStatement extends AuthorizationStatement
         // a check to ensure the existence of the user isn't being leaked by user existence check.
         state.ensureNotAnonymous();
 
+        // Resolve the resource (fills in the current keyspace) so execute() can query it, but
+        // defer the existence checks until after the authorizer has confirmed access, so that
+        // an unauthorized caller cannot use the "doesn't exist" error as an existence oracle.
         if (resource != null)
-        {
             resource = maybeCorrectResource(resource, state);
-            if (!resource.exists())
-                throw new InvalidRequestException(String.format("%s doesn't exist", resource));
-        }
-
-        if ((grantee != null) && !DatabaseDescriptor.getRoleManager().isExistingRole(grantee))
-            throw new InvalidRequestException(String.format("%s doesn't exist", grantee));
-   }
+    }
 
     public void authorize(ClientState state)
     {
-        // checked in validate
+        // Authorization is enforced by IAuthorizer.list() inside execute(), which throws
+        // UnauthorizedException before any existence check is reached.
     }
 
     // TODO: Create a new ResultMessage type (?). Rows will do for now.
     public ResultMessage execute(ClientState state) throws RequestValidationException, RequestExecutionException
     {
-        List<PermissionDetails> details = new ArrayList<PermissionDetails>();
+        List<PermissionDetails> details = new ArrayList<>();
 
         if (resource != null && recursive)
         {
@@ -99,6 +107,12 @@ public class ListPermissionsStatement extends AuthorizationStatement
         {
             details.addAll(list(state, resource));
         }
+
+        if (resource != null && !resource.exists())
+            throw new InvalidRequestException(String.format("%s doesn't exist", resource));
+
+        if ((grantee != null) && !DatabaseDescriptor.getRoleManager().isExistingRole(grantee))
+            throw new InvalidRequestException(String.format("%s doesn't exist", grantee));
 
         Collections.sort(details);
         return resultMessage(details);

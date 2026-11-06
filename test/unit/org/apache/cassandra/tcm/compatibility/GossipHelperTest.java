@@ -38,22 +38,34 @@ import org.apache.cassandra.gms.HeartBeatState;
 import org.apache.cassandra.gms.VersionedValue;
 import org.apache.cassandra.locator.EndpointsForToken;
 import org.apache.cassandra.locator.InetAddressAndPort;
-import org.apache.cassandra.tcm.serialization.Version;
 import org.apache.cassandra.schema.DistributedSchema;
 import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.KeyspaceParams;
 import org.apache.cassandra.schema.Keyspaces;
 import org.apache.cassandra.tcm.ClusterMetadata;
-import org.apache.cassandra.tcm.ownership.DataPlacements;
 import org.apache.cassandra.tcm.membership.NodeId;
+import org.apache.cassandra.tcm.ownership.DataPlacements;
 import org.apache.cassandra.tcm.ownership.ReplicaGroups;
+import org.apache.cassandra.tcm.serialization.Version;
 import org.apache.cassandra.utils.CassandraVersion;
 
-import static org.apache.cassandra.gms.ApplicationState.*;
-import static org.apache.cassandra.gms.VersionedValue.*;
+import static org.apache.cassandra.gms.ApplicationState.DC;
+import static org.apache.cassandra.gms.ApplicationState.HOST_ID;
+import static org.apache.cassandra.gms.ApplicationState.INTERNAL_ADDRESS_AND_PORT;
+import static org.apache.cassandra.gms.ApplicationState.NATIVE_ADDRESS_AND_PORT;
+import static org.apache.cassandra.gms.ApplicationState.RACK;
+import static org.apache.cassandra.gms.ApplicationState.RELEASE_VERSION;
+import static org.apache.cassandra.gms.ApplicationState.STATUS_WITH_PORT;
+import static org.apache.cassandra.gms.ApplicationState.TOKENS;
+import static org.apache.cassandra.gms.VersionedValue.REMOVING_TOKEN;
+import static org.apache.cassandra.gms.VersionedValue.STATUS_BOOTSTRAPPING;
+import static org.apache.cassandra.gms.VersionedValue.STATUS_BOOTSTRAPPING_REPLACE;
+import static org.apache.cassandra.gms.VersionedValue.STATUS_LEAVING;
+import static org.apache.cassandra.gms.VersionedValue.STATUS_MOVING;
 import static org.apache.cassandra.locator.InetAddressAndPort.getByName;
 import static org.apache.cassandra.tcm.compatibility.GossipHelper.fromEndpointStates;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
@@ -92,7 +104,7 @@ public class GossipHelperTest
         assertEquals(internal, metadata.directory.addresses.get(nodeId).localAddress);
         assertEquals(nativeAddress, metadata.directory.addresses.get(nodeId).nativeAddress);
 
-        DataPlacements dp = metadata.placements;
+        DataPlacements dp = metadata.placements();
         assertEquals(1, dp.get(KSM.params.replication).reads.forToken(token).get().size());
         assertTrue(dp.get(KSM.params.replication).reads.forToken(token).get().contains(endpoint));
         assertEquals(1, dp.get(KSM.params.replication).writes.forToken(token).get().size());
@@ -146,6 +158,33 @@ public class GossipHelperTest
         verifyPlacements(endpoints, metadata);
     }
 
+    @Test
+    public void duplicateHostIdTest() throws UnknownHostException
+    {
+        int nodes = 10;
+        Keyspaces kss = Keyspaces.NONE.with(KSM_NTS);
+        DistributedSchema schema = new DistributedSchema(kss);
+
+        Map<InetAddressAndPort, EndpointState> epstates = new HashMap<>();
+        UUID toDupe = UUID.randomUUID();
+        for (int i = 1; i < nodes; i++)
+        {
+            long t = i * 1000L;
+            InetAddressAndPort endpoint = getByName("127.0.0."+i);
+            Token token = t(t);
+            UUID hostId = i == 1 ? toDupe : UUID.randomUUID();
+            EndpointState endpointState = epstate(100, endpoint, endpoint, token, hostId, i % 2 == 1 ? "dc1" : "dc2");
+            epstates.put(endpoint, endpointState);
+        }
+
+        InetAddressAndPort oldDuplicate = getByName("127.0.0." + nodes);
+        epstates.put(oldDuplicate, epstate(50, oldDuplicate, oldDuplicate, t(nodes), toDupe, "dc2"));
+
+        ClusterMetadata metadata = fromEndpointStates(epstates, Murmur3Partitioner.instance, schema);
+        assertEquals(epstates.size() - 1, metadata.directory.addresses.size());
+        assertNull(metadata.directory.peerId(oldDuplicate));
+    }
+
     private static void verifyPlacements(Map<Integer, Token> endpoints, ClusterMetadata metadata) throws UnknownHostException
     {
         // quick check to make sure cm.placements is populated
@@ -157,8 +196,8 @@ public class GossipHelperTest
             assertEquals(entry.getValue(), metadata.tokenMap.tokens(nodeId).iterator().next());
         }
 
-        ReplicaGroups reads = metadata.placements.get(KSM_NTS.params.replication).reads;
-        ReplicaGroups writes = metadata.placements.get(KSM_NTS.params.replication).writes;
+        ReplicaGroups reads = metadata.placement(KSM_NTS.params.replication).reads;
+        ReplicaGroups writes = metadata.placement(KSM_NTS.params.replication).writes;
         assertEquals(reads, writes);
         // tokens are
         // dc1: 1: 1000, 3: 3000, 5: 5000, 6: 7000, 7: 9000
@@ -185,8 +224,11 @@ public class GossipHelperTest
             assertTrue("endpoint "+ep+" should be in " + eps, eps.contains(ep));
         }
     }
-
     private static EndpointState epstate(InetAddressAndPort internalAddress, InetAddressAndPort nativeAddress, Token token, UUID hostId, String dc)
+    {
+        return epstate(1, internalAddress, nativeAddress, token, hostId, dc);
+    }
+    private static EndpointState epstate(int generation, InetAddressAndPort internalAddress, InetAddressAndPort nativeAddress, Token token, UUID hostId, String dc)
     {
         Map<ApplicationState, VersionedValue> versionedValues = new EnumMap<>(ApplicationState.class);
         versionedValues.put(STATUS_WITH_PORT, vvf.normal(Collections.singleton(token)));
@@ -197,7 +239,7 @@ public class GossipHelperTest
         versionedValues.put(RELEASE_VERSION, vvf.releaseVersion("3.0.24"));
         versionedValues.put(NATIVE_ADDRESS_AND_PORT, vvf.nativeaddressAndPort(nativeAddress));
         versionedValues.put(INTERNAL_ADDRESS_AND_PORT, vvf.internalAddressAndPort(internalAddress));
-        return new EndpointState(new HeartBeatState(1, 1), versionedValues);
+        return new EndpointState(new HeartBeatState(generation, 1), versionedValues);
     }
 
     private EndpointState withState(String status) throws UnknownHostException

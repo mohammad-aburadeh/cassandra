@@ -20,30 +20,56 @@ package org.apache.cassandra.cql3.terms;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.nio.ByteBuffer;
-import java.nio.charset.StandardCharsets;
 
 import org.apache.cassandra.cql3.AssignmentTestable;
 import org.apache.cassandra.cql3.CQL3Type;
 import org.apache.cassandra.cql3.ColumnSpecification;
+import org.apache.cassandra.cql3.FunctionContext;
 import org.apache.cassandra.cql3.Operation;
-import org.apache.cassandra.cql3.QueryOptions;
-import org.apache.cassandra.cql3.UpdateParameters;
+import org.apache.cassandra.cql3.RowUpdateBuilder;
 import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.DecoratedKey;
-import org.apache.cassandra.db.marshal.*;
+import org.apache.cassandra.db.marshal.AbstractType;
+import org.apache.cassandra.db.marshal.AsciiType;
+import org.apache.cassandra.db.marshal.BooleanType;
+import org.apache.cassandra.db.marshal.ByteType;
+import org.apache.cassandra.db.marshal.BytesType;
+import org.apache.cassandra.db.marshal.CounterColumnType;
+import org.apache.cassandra.db.marshal.DecimalType;
+import org.apache.cassandra.db.marshal.DoubleType;
+import org.apache.cassandra.db.marshal.DurationType;
+import org.apache.cassandra.db.marshal.Int32Type;
+import org.apache.cassandra.db.marshal.IntegerType;
+import org.apache.cassandra.db.marshal.LongType;
+import org.apache.cassandra.db.marshal.NumberType;
+import org.apache.cassandra.db.marshal.ReversedType;
+import org.apache.cassandra.db.marshal.StringType;
+import org.apache.cassandra.db.marshal.TimeUUIDType;
+import org.apache.cassandra.db.marshal.UTF8Type;
+import org.apache.cassandra.db.marshal.UUIDType;
 import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.serializers.MarshalException;
+import org.apache.cassandra.utils.ByteArrayUtil;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FastByteOperations;
+
+import static java.nio.charset.StandardCharsets.US_ASCII;
 
 /**
  * Static helper methods and classes for constants.
  */
 public abstract class Constants
 {
+    private static ByteBuffer getCurrentCellBuffer(ColumnMetadata column, DecoratedKey key, RowUpdateBuilder builder)
+    {
+        Row currentRow = builder.getPrefetchedRow(key, column.isStatic() ? Clustering.STATIC_CLUSTERING : builder.currentClustering());
+        Cell<?> currentCell = currentRow == null ? null : currentRow.getCell(column);
+        return currentCell == null ? null : currentCell.buffer();
+    }
+
     public enum Type
     {
         STRING
@@ -51,7 +77,7 @@ public abstract class Constants
             @Override
             public AbstractType<?> getPreferedTypeFor(String text)
             {
-                 if (StandardCharsets.US_ASCII.newEncoder().canEncode(text))
+                 if (US_ASCII.newEncoder().canEncode(text))
                  {
                      return AsciiType.instance;
                  }
@@ -202,7 +228,7 @@ public abstract class Constants
     {
         // TODO: The bind overriding should be removed. A user does not have to call bind on a Terminal.
         @Override
-        public Terminal bind(QueryOptions options)
+        public Terminal bind(FunctionContext context)
         {
             // We return null because that makes life easier for collections
             return null;
@@ -264,6 +290,7 @@ public abstract class Constants
             return new Literal(Type.DURATION, text);
         }
 
+        @Override
         public Value prepare(String keyspace, ColumnSpecification receiver) throws InvalidRequestException
         {
             if (!testAssignment(keyspace, receiver).isAssignable())
@@ -432,7 +459,7 @@ public abstract class Constants
         }
 
         @Override
-        public ByteBuffer bindAndGet(QueryOptions options)
+        public ByteBuffer bindAndGet(FunctionContext context)
         {
             return bytes;
         }
@@ -451,13 +478,24 @@ public abstract class Constants
             super(column, t);
         }
 
-        public void execute(DecoratedKey partitionKey, UpdateParameters params) throws InvalidRequestException
+        public void execute(DecoratedKey partitionKey, RowUpdateBuilder builder) throws InvalidRequestException
         {
-            ByteBuffer value = t.bindAndGet(params.options);
-            if (value == null)
-                params.addTombstone(column);
-            else if (value != ByteBufferUtil.UNSET_BYTE_BUFFER) // use reference equality and not object equality
-                params.addCell(column, value);
+            if (t.isByteArrayGetSupported(builder))
+            {
+                byte[] value = t.bindAndGetByteArray(builder);
+                if (value == null)
+                    builder.addTombstone(column);
+                else if (value != ByteArrayUtil.UNSET_BYTE_ARRAY) // use reference equality and not object equality
+                    builder.addCell(column, value);
+            }
+            else
+            {
+                ByteBuffer value = t.bindAndGet(builder);
+                if (value == null)
+                    builder.addTombstone(column);
+                else if (value != ByteBufferUtil.UNSET_BYTE_BUFFER) // use reference equality and not object equality
+                    builder.addCell(column, value);
+            }
         }
     }
 
@@ -473,47 +511,44 @@ public abstract class Constants
             return !(column.type instanceof CounterColumnType);
         }
 
-        public void execute(DecoratedKey partitionKey, UpdateParameters params) throws InvalidRequestException
+        public void execute(DecoratedKey partitionKey, RowUpdateBuilder builder) throws InvalidRequestException
         {
             if (column.type instanceof CounterColumnType)
             {
-                ByteBuffer bytes = t.bindAndGet(params.options);
+                ByteBuffer bytes = t.bindAndGet(builder);
                 if (bytes == null)
                     throw new InvalidRequestException("Invalid null value for counter increment");
                 if (bytes == ByteBufferUtil.UNSET_BYTE_BUFFER)
                     return;
 
                 long increment = ByteBufferUtil.toLong(bytes);
-                params.addCounter(column, increment);
+                builder.addCounter(column, increment);
             }
             else if (column.type instanceof NumberType<?>)
             {
                 @SuppressWarnings("unchecked") NumberType<Number> type = (NumberType<Number>) column.type;
-                ByteBuffer increment = t.bindAndGet(params.options);
-                ByteBuffer current = getCurrentCellBuffer(partitionKey, params);
+                ByteBuffer increment = type.sanitize(t.bindAndGet(builder));
+                if (increment == null)
+                    return;
+                ByteBuffer current = type.sanitize(getCurrentCellBuffer(column, partitionKey, builder));
                 if (current == null)
                     return;
                 ByteBuffer newValue = type.add(type.compose(current), type.compose(increment));
-                params.addCell(column, newValue);
+                builder.addCell(column, newValue);
             }
             else if (column.type instanceof StringType)
             {
-                ByteBuffer append = t.bindAndGet(params.options);
-                ByteBuffer current = getCurrentCellBuffer(partitionKey, params);
+                ByteBuffer append = t.bindAndGet(builder);
+                if (append == null)
+                    return;
+                ByteBuffer current = getCurrentCellBuffer(column, partitionKey, builder);
                 if (current == null)
                     return;
                 ByteBuffer newValue = ByteBuffer.allocate(current.remaining() + append.remaining());
                 FastByteOperations.copy(current, current.position(), newValue, newValue.position(), current.remaining());
                 FastByteOperations.copy(append, append.position(), newValue, newValue.position() + current.remaining(), append.remaining());
-                params.addCell(column, newValue);
+                builder.addCell(column, newValue);
             }
-        }
-
-        private ByteBuffer getCurrentCellBuffer(DecoratedKey key, UpdateParameters params)
-        {
-            Row currentRow = params.getPrefetchedRow(key, column.isStatic() ? Clustering.STATIC_CLUSTERING : params.currentClustering());
-            Cell<?> currentCell = currentRow == null ? null : currentRow.getCell(column);
-            return currentCell == null ? null : currentCell.buffer();
         }
     }
 
@@ -524,19 +559,40 @@ public abstract class Constants
             super(column, t);
         }
 
-        public void execute(DecoratedKey partitionKey, UpdateParameters params) throws InvalidRequestException
+        @Override
+        public boolean requiresRead()
         {
-            ByteBuffer bytes = t.bindAndGet(params.options);
-            if (bytes == null)
-                throw new InvalidRequestException("Invalid null value for counter increment");
-            if (bytes == ByteBufferUtil.UNSET_BYTE_BUFFER)
-                return;
+            return !column.type.isCounter();
+        }
 
-            long increment = ByteBufferUtil.toLong(bytes);
-            if (increment == Long.MIN_VALUE)
-                throw new InvalidRequestException("The negation of " + increment + " overflows supported counter precision (signed 8 bytes integer)");
+        public void execute(DecoratedKey partitionKey, RowUpdateBuilder builder) throws InvalidRequestException
+        {
+            if (column.type instanceof CounterColumnType)
+            {
+                ByteBuffer bytes = t.bindAndGet(builder);
+                if (bytes == null)
+                    throw new InvalidRequestException("Invalid null value for counter increment");
+                if (bytes == ByteBufferUtil.UNSET_BYTE_BUFFER)
+                    return;
 
-            params.addCounter(column, -increment);
+                long increment = ByteBufferUtil.toLong(bytes);
+                if (increment == Long.MIN_VALUE)
+                    throw new InvalidRequestException("The negation of " + increment + " overflows supported counter precision (signed 8 bytes integer)");
+
+                builder.addCounter(column, -increment);
+            }
+            else if (column.type instanceof NumberType<?>)
+            {
+                @SuppressWarnings("unchecked") NumberType<Number> type = (NumberType<Number>) column.type;
+                ByteBuffer increment = type.sanitize(t.bindAndGet(builder));
+                if (increment == null)
+                    return;
+                ByteBuffer current = type.sanitize(getCurrentCellBuffer(column, partitionKey, builder));
+                if (current == null)
+                    return;
+                ByteBuffer newValue = type.substract(type.compose(current), type.compose(increment));
+                builder.addCell(column, newValue);
+            }
         }
     }
 
@@ -549,12 +605,12 @@ public abstract class Constants
             super(column, null);
         }
 
-        public void execute(DecoratedKey partitionKey, UpdateParameters params) throws InvalidRequestException
+        public void execute(DecoratedKey partitionKey, RowUpdateBuilder builder) throws InvalidRequestException
         {
             if (column.type.isMultiCell())
-                params.setComplexDeletionTime(column);
+                builder.setComplexDeletionTime(column);
             else
-                params.addTombstone(column);
+                builder.addTombstone(column);
         }
     }
 }

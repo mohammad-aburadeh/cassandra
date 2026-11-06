@@ -18,17 +18,38 @@
 package org.apache.cassandra.cql3.restrictions;
 
 import java.nio.ByteBuffer;
-import java.util.*;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.HashSet;
+import java.util.LinkedList;
+import java.util.List;
+import java.util.NavigableSet;
+import java.util.Optional;
+import java.util.Set;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 import com.google.common.base.Joiner;
 import com.google.common.collect.Streams;
 
-import org.apache.cassandra.cql3.*;
+import org.apache.commons.lang3.builder.ToStringBuilder;
+import org.apache.commons.lang3.builder.ToStringStyle;
+
+import org.apache.cassandra.cql3.ColumnIdentifier;
+import org.apache.cassandra.cql3.Operator;
+import org.apache.cassandra.cql3.Ordering;
+import org.apache.cassandra.cql3.QualifiedName;
+import org.apache.cassandra.cql3.QueryOptions;
+import org.apache.cassandra.cql3.Relation;
+import org.apache.cassandra.cql3.VariableSpecifications;
+import org.apache.cassandra.cql3.WhereClause;
 import org.apache.cassandra.cql3.functions.Function;
 import org.apache.cassandra.cql3.statements.StatementType;
-import org.apache.cassandra.db.*;
+import org.apache.cassandra.db.Clustering;
+import org.apache.cassandra.db.Keyspace;
+import org.apache.cassandra.db.PartitionPosition;
+import org.apache.cassandra.db.Slices;
+import org.apache.cassandra.db.filter.IndexHints;
 import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.guardrails.Guardrails;
 import org.apache.cassandra.db.marshal.AbstractType;
@@ -36,7 +57,7 @@ import org.apache.cassandra.db.marshal.FloatType;
 import org.apache.cassandra.db.marshal.VectorType;
 import org.apache.cassandra.db.virtual.VirtualKeyspaceRegistry;
 import org.apache.cassandra.db.virtual.VirtualTable;
-import org.apache.cassandra.dht.*;
+import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.IndexRegistry;
@@ -44,9 +65,6 @@ import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.utils.btree.BTreeSet;
-
-import org.apache.commons.lang3.builder.ToStringBuilder;
-import org.apache.commons.lang3.builder.ToStringStyle;
 
 import static org.apache.cassandra.cql3.statements.RequestValidations.checkFalse;
 import static org.apache.cassandra.cql3.statements.RequestValidations.invalidRequest;
@@ -83,6 +101,11 @@ public final class StatementRestrictions
      * The Column Family meta data
      */
     public final TableMetadata table;
+
+    /**
+     * The index hints, needed to validate {@code ALLOW FILTERING}.
+     */
+    protected final IndexHints indexHints;
 
     /**
      * Restrictions on partitioning columns
@@ -131,15 +154,16 @@ public final class StatementRestrictions
      */
     public static StatementRestrictions empty(StatementType type, TableMetadata table)
     {
-        return new StatementRestrictions(type, table, false);
+        return new StatementRestrictions(type, table, IndexHints.NONE, false);
     }
 
-    private StatementRestrictions(StatementType type, TableMetadata table, boolean allowFiltering)
+    private StatementRestrictions(StatementType type, TableMetadata table, IndexHints indexHints, boolean allowFilteringOfPrimaryKeys)
     {
         this.type = type;
         this.table = table;
+        this.indexHints = indexHints;
         this.partitionKeyRestrictions = new PartitionKeyRestrictions(table.partitionKeyAsClusteringComparator());
-        this.clusteringColumnsRestrictions = new ClusteringColumnRestrictions(table, allowFiltering);
+        this.clusteringColumnsRestrictions = new ClusteringColumnRestrictions(table, allowFilteringOfPrimaryKeys);
         this.nonPrimaryKeyRestrictions = RestrictionSet.empty();
         this.notNullColumns = new HashSet<>();
     }
@@ -147,14 +171,16 @@ public final class StatementRestrictions
     public StatementRestrictions(ClientState state,
                                  StatementType type,
                                  TableMetadata table,
+                                 IndexHints indexHints,
                                  WhereClause whereClause,
                                  VariableSpecifications boundNames,
                                  List<Ordering> orderings,
+                                 Object owner,
                                  boolean selectsOnlyStaticColumns,
                                  boolean allowFiltering,
                                  boolean forView)
     {
-        this(state, type, table, whereClause, boundNames, orderings, selectsOnlyStaticColumns, type.allowUseOfSecondaryIndices(), allowFiltering, forView);
+        this(state, type, table, indexHints, whereClause, boundNames, orderings, owner, selectsOnlyStaticColumns, type.allowUseOfSecondaryIndices(), allowFiltering, forView);
     }
 
     /*
@@ -164,15 +190,17 @@ public final class StatementRestrictions
     public StatementRestrictions(ClientState state,
                                  StatementType type,
                                  TableMetadata table,
+                                 IndexHints indexHints,
                                  WhereClause whereClause,
                                  VariableSpecifications boundNames,
                                  List<Ordering> orderings,
+                                 Object owner,
                                  boolean selectsOnlyStaticColumns,
                                  boolean allowUseOfSecondaryIndices,
                                  boolean allowFiltering,
                                  boolean forView)
     {
-        this(type, table, allowFiltering);
+        this(type, table, indexHints, allowFiltering);
 
         final IndexRegistry indexRegistry = type.allowUseOfSecondaryIndices() && allowUseOfSecondaryIndices
                                             ? IndexRegistry.obtain(table)
@@ -201,21 +229,21 @@ public final class StatementRestrictions
                 if (!forView)
                     throw new InvalidRequestException("Unsupported restriction: " + relation);
 
-                this.notNullColumns.addAll(relation.toRestriction(table, boundNames).columns());
+                this.notNullColumns.addAll(relation.toRestriction(table, boundNames, owner, allowFiltering).columns());
             }
             else if (operator.requiresIndexing())
             {
-                Restriction restriction = relation.toRestriction(table, boundNames);
+                Restriction restriction = relation.toRestriction(table, boundNames, owner, allowFiltering);
 
-                if (!type.allowUseOfSecondaryIndices() || !restriction.hasSupportingIndex(indexRegistry))
+                if (!type.allowUseOfSecondaryIndices() || !restriction.hasSupportingIndex(indexRegistry, indexHints))
                     throw invalidRequest("%s restriction is only supported on properly " +
                                                         "indexed columns. %s is not valid.", operator, relation);
 
-                addRestriction(restriction, indexRegistry);
+                addRestriction(restriction, indexRegistry, indexHints);
             }
             else
             {
-                addRestriction(relation.toRestriction(table, boundNames), indexRegistry);
+                addRestriction(relation.toRestriction(table, boundNames, owner, allowFiltering), indexRegistry, indexHints);
             }
         }
 
@@ -233,11 +261,11 @@ public final class StatementRestrictions
             if (whereClause.containsCustomExpressions())
                 processCustomIndexExpressions(whereClause.expressions, boundNames, indexRegistry);
 
-            hasQueriableClusteringColumnIndex = clusteringColumnsRestrictions.hasSupportingIndex(indexRegistry);
+            hasQueriableClusteringColumnIndex = clusteringColumnsRestrictions.hasSupportingIndex(indexRegistry, indexHints);
             hasQueriableIndex = !filterRestrictions.getCustomIndexExpressions().isEmpty()
                     || hasQueriableClusteringColumnIndex
-                    || partitionKeyRestrictions.hasSupportingIndex(indexRegistry)
-                    || nonPrimaryKeyRestrictions.hasSupportingIndex(indexRegistry);
+                    || partitionKeyRestrictions.hasSupportingIndex(indexRegistry, indexHints)
+                    || nonPrimaryKeyRestrictions.hasSupportingIndex(indexRegistry, indexHints);
         }
 
         // At this point, the select statement if fully constructed, but we still have a few things to validate
@@ -345,7 +373,7 @@ public final class StatementRestrictions
             }
             else
             {
-                if (!allowFiltering && requiresAllowFilteringIfNotSpecified())
+                if (!allowFiltering && requiresAllowFilteringIfNotSpecified(table, false))
                     throw invalidRequest(allowFilteringMessage(state));
             }
 
@@ -356,23 +384,23 @@ public final class StatementRestrictions
             validateSecondaryIndexSelections();
     }
 
-    public boolean requiresAllowFilteringIfNotSpecified()
+    public static boolean requiresAllowFilteringIfNotSpecified(TableMetadata metadata, boolean isPrimaryKey)
     {
-        if (!table.isVirtual())
+        if (!metadata.isVirtual())
             return true;
 
-        VirtualTable tableNullable = VirtualKeyspaceRegistry.instance.getTableNullable(table.id);
+        VirtualTable tableNullable = VirtualKeyspaceRegistry.instance.getTableNullable(metadata.id);
         assert tableNullable != null;
-        return !tableNullable.allowFilteringImplicitly();
+        return isPrimaryKey ? !tableNullable.allowFilteringPrimaryKeysImplicitly() : !tableNullable.allowFilteringImplicitly();
     }
 
-    private void addRestriction(Restriction restriction, IndexRegistry indexRegistry)
+    private void addRestriction(Restriction restriction, IndexRegistry indexRegistry, IndexHints indexHints)
     {
         ColumnMetadata def = restriction.firstColumn();
         if (def.isPartitionKey())
             partitionKeyRestrictions = partitionKeyRestrictions.mergeWith(restriction);
         else if (def.isClusteringColumn())
-            clusteringColumnsRestrictions = clusteringColumnsRestrictions.mergeWith(restriction, indexRegistry);
+            clusteringColumnsRestrictions = clusteringColumnsRestrictions.mergeWith(restriction, indexRegistry, indexHints);
         else
             nonPrimaryKeyRestrictions = nonPrimaryKeyRestrictions.addRestriction((SingleRestriction) restriction);
     }
@@ -568,7 +596,7 @@ public final class StatementRestrictions
             // components must have a EQ. Only the last partition key component can be in IN relation.
             if (partitionKeyRestrictions.needFiltering())
             {
-                if (!allowFiltering && !forView && !hasQueriableIndex && requiresAllowFilteringIfNotSpecified())
+                if (!allowFiltering && !forView && !hasQueriableIndex && requiresAllowFilteringIfNotSpecified(table, true))
                     throw new InvalidRequestException(allowFilteringMessage(state));
 
                 isKeyRange = true;
@@ -709,30 +737,31 @@ public final class StatementRestrictions
                                                VariableSpecifications boundNames,
                                                IndexRegistry indexRegistry)
     {
-        if (expressions.size() > 1)
+        if (expressions.size() > 1 && !indexRegistry.supportsMultipleIndexExpressions())
             throw new InvalidRequestException(IndexRestrictions.MULTIPLE_EXPRESSIONS);
 
-        CustomIndexExpression expression = expressions.get(0);
+        for (CustomIndexExpression expression : expressions)
+        {
+            QualifiedName name = expression.targetIndex;
 
-        QualifiedName name = expression.targetIndex;
+            if (name.hasKeyspace() && !name.getKeyspace().equals(table.keyspace))
+                throw IndexRestrictions.invalidIndex(expression.targetIndex, table);
 
-        if (name.hasKeyspace() && !name.getKeyspace().equals(table.keyspace))
-            throw IndexRestrictions.invalidIndex(expression.targetIndex, table);
+            if (!table.indexes.has(expression.targetIndex.getName()))
+                throw IndexRestrictions.indexNotFound(expression.targetIndex, table);
 
-        if (!table.indexes.has(expression.targetIndex.getName()))
-            throw IndexRestrictions.indexNotFound(expression.targetIndex, table);
+            Index index = indexRegistry.getIndex(table.indexes.get(expression.targetIndex.getName()).get());
+            if (!index.getIndexMetadata().isCustom())
+                throw IndexRestrictions.nonCustomIndexInExpression(expression.targetIndex);
 
-        Index index = indexRegistry.getIndex(table.indexes.get(expression.targetIndex.getName()).get());
-        if (!index.getIndexMetadata().isCustom())
-            throw IndexRestrictions.nonCustomIndexInExpression(expression.targetIndex);
+            AbstractType<?> expressionType = index.customExpressionValueType();
+            if (expressionType == null)
+                throw IndexRestrictions.customExpressionNotSupported(expression.targetIndex);
 
-        AbstractType<?> expressionType = index.customExpressionValueType();
-        if (expressionType == null)
-            throw IndexRestrictions.customExpressionNotSupported(expression.targetIndex);
+            expression.prepareValue(table, expressionType, boundNames, table);
 
-        expression.prepareValue(table, expressionType, boundNames);
-
-        filterRestrictions.add(expression);
+            filterRestrictions.add(expression);
+        }
     }
 
     public RowFilter getRowFilter(IndexRegistry indexRegistry, QueryOptions options)
@@ -745,9 +774,9 @@ public final class StatementRestrictions
                                       && options.getConsistency().needsReconciliation()
                                       && Keyspace.open(table.keyspace).getReplicationStrategy().getReplicationFactor().allReplicas > 1;
 
-        RowFilter filter = RowFilter.create(needsReconciliation);
+        RowFilter filter = RowFilter.create(needsReconciliation, indexHints);
         for (Restrictions restrictions : filterRestrictions.getRestrictions())
-            restrictions.addToRowFilter(filter, indexRegistry, options);
+            restrictions.addToRowFilter(filter, indexRegistry, options, indexHints);
 
         for (CustomIndexExpression expression : filterRestrictions.getCustomIndexExpressions())
             expression.addToRowFilter(filter, table, options);
@@ -846,7 +875,7 @@ public final class StatementRestrictions
     public boolean needFiltering(TableMetadata table)
     {
         IndexRegistry indexRegistry = IndexRegistry.obtain(table);
-        if (filterRestrictions.needsFiltering(indexRegistry))
+        if (filterRestrictions.needsFiltering(indexRegistry, indexHints))
             return true;
 
         int numberOfRestrictions = filterRestrictions.getCustomIndexExpressions().size();
@@ -868,13 +897,23 @@ public final class StatementRestrictions
      *
      * @return <code>true</code> if all the primary key columns are restricted by an equality relation.
      */
-    public boolean hasAllPKColumnsRestrictedByEqualities()
+    public boolean hasAllPrimaryKeyColumnsRestrictedByEqualities()
+    {
+        return hasAllPartitionKeyColumnsRestrictedByEqualities()
+               && !hasUnrestrictedClusteringColumns()
+               && (clusteringColumnsRestrictions.hasOnlyEqualityRestrictions());
+    }
+
+    /**
+     * Checks that all the partition key columns are restricted by an equality relation ('=' or 'IN').
+     *
+     * @return <code>true</code> if all the partition key columns are restricted by an equality relation.
+     */
+    public boolean hasAllPartitionKeyColumnsRestrictedByEqualities()
     {
         return !isPartitionKeyRestrictionsOnToken()
-                && !partitionKeyRestrictions.hasUnrestrictedPartitionKeyComponents()
-                && (partitionKeyRestrictions.hasOnlyEqualityRestrictions())
-                && !hasUnrestrictedClusteringColumns()
-                && (clusteringColumnsRestrictions.hasOnlyEqualityRestrictions());
+               && !partitionKeyRestrictions.hasUnrestrictedPartitionKeyComponents()
+               && (partitionKeyRestrictions.hasOnlyEqualityRestrictions());
     }
 
     /**

@@ -17,6 +17,7 @@
  */
 package org.apache.cassandra.config;
 
+import java.time.Duration;
 import java.util.Arrays;
 import java.util.Objects;
 import java.util.concurrent.TimeUnit;
@@ -24,6 +25,7 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
+import com.fasterxml.jackson.annotation.JsonValue;
 import com.google.common.primitives.Ints;
 
 import static java.util.concurrent.TimeUnit.DAYS;
@@ -33,7 +35,6 @@ import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static java.util.concurrent.TimeUnit.MINUTES;
 import static java.util.concurrent.TimeUnit.NANOSECONDS;
 import static java.util.concurrent.TimeUnit.SECONDS;
-
 import static org.apache.cassandra.utils.LocalizeString.toLowerCaseLocalized;
 
 /**
@@ -137,11 +138,16 @@ public abstract class DurationSpec
         return unit;
     }
 
+    public Duration toDuration()
+    {
+        return Duration.of(quantity(), unit().toChronoUnit());
+    }
+
     /**
      * @param symbol the time unit symbol
      * @return the time unit associated to the specified symbol
      */
-    static TimeUnit fromSymbol(String symbol)
+    public static TimeUnit fromSymbol(String symbol)
     {
         switch (toLowerCaseLocalized(symbol))
         {
@@ -194,6 +200,7 @@ public abstract class DurationSpec
         return unit.convert(other.quantity, other.unit) == quantity && other.unit.convert(quantity, unit) == other.quantity;
     }
 
+    @JsonValue
     @Override
     public String toString()
     {
@@ -231,6 +238,8 @@ public abstract class DurationSpec
      */
     public final static class LongNanosecondsBound extends DurationSpec
     {
+        private final long valueInNanoseconds;
+
         /**
          * Creates a {@code DurationSpec.LongNanosecondsBound} of the specified amount.
          * The bound is [0, Long.MAX_VALUE) in nanoseconds.
@@ -240,6 +249,7 @@ public abstract class DurationSpec
         public LongNanosecondsBound(String value)
         {
             super(value, NANOSECONDS, Long.MAX_VALUE);
+            valueInNanoseconds = unit().toNanos(quantity());
         }
 
         /**
@@ -252,6 +262,7 @@ public abstract class DurationSpec
         public LongNanosecondsBound(long quantity, TimeUnit unit)
         {
             super(quantity, unit, NANOSECONDS, Long.MAX_VALUE);
+            valueInNanoseconds = unit().toNanos(quantity());
         }
 
         /**
@@ -270,7 +281,7 @@ public abstract class DurationSpec
          */
         public long toNanoseconds()
         {
-            return unit().toNanos(quantity());
+            return valueInNanoseconds;
         }
     }
 
@@ -281,6 +292,8 @@ public abstract class DurationSpec
      */
     public final static class LongMicrosecondsBound extends DurationSpec
     {
+        private final long valueInMicroseconds;
+
         /**
          * Creates a {@code DurationSpec.LongMicrosecondsBound} of the specified amount.
          * The bound is [0, Long.MAX_VALUE) in microseconds.
@@ -290,6 +303,7 @@ public abstract class DurationSpec
         public LongMicrosecondsBound(String value)
         {
             super(value, MICROSECONDS, Long.MAX_VALUE);
+            valueInMicroseconds = unit().toMicros(quantity());
         }
 
         /**
@@ -302,6 +316,7 @@ public abstract class DurationSpec
         public LongMicrosecondsBound(long quantity, TimeUnit unit)
         {
             super(quantity, unit, MICROSECONDS, Long.MAX_VALUE);
+            valueInMicroseconds = unit().toMicros(quantity());
         }
 
         /**
@@ -320,7 +335,7 @@ public abstract class DurationSpec
          */
         public long toMicroseconds()
         {
-            return unit().toMicros(quantity());
+            return valueInMicroseconds;
         }
 
         /**
@@ -339,6 +354,8 @@ public abstract class DurationSpec
      */
     public final static class LongMillisecondsBound extends DurationSpec
     {
+        private final long valueInMilliseconds;
+
         /**
          * Creates a {@code DurationSpec.LongMillisecondsBound} of the specified amount.
          * The bound is [0, Long.MAX_VALUE) in milliseconds.
@@ -348,6 +365,7 @@ public abstract class DurationSpec
         public LongMillisecondsBound(String value)
         {
             super(value, MILLISECONDS, Long.MAX_VALUE);
+            valueInMilliseconds = unit().toMillis(quantity());
         }
 
         /**
@@ -360,6 +378,7 @@ public abstract class DurationSpec
         public LongMillisecondsBound(long quantity, TimeUnit unit)
         {
             super(quantity, unit, MILLISECONDS, Long.MAX_VALUE);
+            valueInMilliseconds = unit().toMillis(quantity());
         }
 
         /**
@@ -378,7 +397,7 @@ public abstract class DurationSpec
          */
         public long toMilliseconds()
         {
-            return unit().toMillis(quantity());
+            return valueInMilliseconds;
         }
     }
 
@@ -389,6 +408,8 @@ public abstract class DurationSpec
      */
     public final static class LongSecondsBound extends DurationSpec
     {
+        private final long valueInSeconds;
+
         /**
          * Creates a {@code DurationSpec.LongSecondsBound} of the specified amount.
          * The bound is [0, Long.MAX_VALUE) in seconds.
@@ -398,6 +419,7 @@ public abstract class DurationSpec
         public LongSecondsBound(String value)
         {
             super(value, SECONDS, Long.MAX_VALUE);
+            valueInSeconds = unit().toSeconds(quantity());
         }
 
         /**
@@ -410,6 +432,7 @@ public abstract class DurationSpec
         public LongSecondsBound(long quantity, TimeUnit unit)
         {
             super(quantity, unit, SECONDS, Long.MAX_VALUE);
+            valueInSeconds = unit().toSeconds(quantity());
         }
 
         /**
@@ -436,7 +459,7 @@ public abstract class DurationSpec
          */
         public long toSeconds()
         {
-            return unit().toSeconds(quantity());
+            return valueInSeconds;
         }
     }
 
@@ -447,6 +470,8 @@ public abstract class DurationSpec
      */
     public final static class IntMinutesBound extends DurationSpec
     {
+        private final int valueInMinutes;
+
         /**
          * Creates a {@code DurationSpec.IntMinutesBound} of the specified amount. The bound is [0, Integer.MAX_VALUE) in minutes.
          * The bound is [0, Integer.MAX_VALUE) in minutes.
@@ -456,6 +481,7 @@ public abstract class DurationSpec
         public IntMinutesBound(String value)
         {
             super(value, MINUTES, Integer.MAX_VALUE);
+            valueInMinutes = Ints.saturatedCast(unit().toMinutes(quantity()));
         }
 
         /**
@@ -468,6 +494,7 @@ public abstract class DurationSpec
         public IntMinutesBound(long quantity, TimeUnit unit)
         {
             super(quantity, unit, MINUTES, Integer.MAX_VALUE);
+            valueInMinutes = Ints.saturatedCast(unit().toMinutes(quantity()));
         }
 
         /**
@@ -508,7 +535,7 @@ public abstract class DurationSpec
          */
         public int toMinutes()
         {
-            return Ints.saturatedCast(unit().toMinutes(quantity()));
+            return valueInMinutes;
         }
     }
 
@@ -521,6 +548,8 @@ public abstract class DurationSpec
     {
         private static final Pattern VALUES_PATTERN = Pattern.compile(("\\d+"));
 
+        private final int valueInSeconds;
+
         /**
          * Creates a {@code DurationSpec.IntSecondsBound} of the specified amount. The bound is [0, Integer.MAX_VALUE) in seconds.
          * The bound is [0, Integer.MAX_VALUE) in seconds.
@@ -530,6 +559,7 @@ public abstract class DurationSpec
         public IntSecondsBound(String value)
         {
             super(value, SECONDS, Integer.MAX_VALUE);
+            valueInSeconds = Ints.saturatedCast(unit().toSeconds(quantity()));
         }
 
         /**
@@ -542,6 +572,7 @@ public abstract class DurationSpec
         public IntSecondsBound(long quantity, TimeUnit unit)
         {
             super(quantity, unit, SECONDS, Integer.MAX_VALUE);
+            valueInSeconds = Ints.saturatedCast(unit().toSeconds(quantity()));
         }
 
         /**
@@ -581,13 +612,11 @@ public abstract class DurationSpec
         }
 
         /**
-         * Returns this duration in the number of nanoseconds as an {@code int}
-         *
-         * @return this duration in number of nanoseconds or {@code Integer.MAX_VALUE} if the number of nanoseconds is too large.
+         * Returns this duration in the number of nanoseconds as a {@code long}
          */
-        public int toNanoseconds()
+        public long toNanoseconds()
         {
-            return Ints.saturatedCast(unit().toNanos(quantity()));
+            return unit().toNanos(quantity());
         }
 
         /**
@@ -607,7 +636,7 @@ public abstract class DurationSpec
          */
         public int toSeconds()
         {
-            return Ints.saturatedCast(unit().toSeconds(quantity()));
+            return valueInSeconds;
         }
     }
 
@@ -618,6 +647,8 @@ public abstract class DurationSpec
      */
     public final static class IntMillisecondsBound extends DurationSpec
     {
+        private final int valueInMilliseconds;
+
         /**
          * Creates a {@code DurationSpec.IntMillisecondsBound} of the specified amount. The bound is [0, Integer.MAX_VALUE) in milliseconds.
          * The bound is [0, Integer.MAX_VALUE) in milliseconds.
@@ -627,6 +658,7 @@ public abstract class DurationSpec
         public IntMillisecondsBound(String value)
         {
             super(value, MILLISECONDS, Integer.MAX_VALUE);
+            valueInMilliseconds = Ints.saturatedCast(unit().toMillis(quantity()));
         }
 
         /**
@@ -639,6 +671,7 @@ public abstract class DurationSpec
         public IntMillisecondsBound(long quantity, TimeUnit unit)
         {
             super(quantity, unit, MILLISECONDS, Integer.MAX_VALUE);
+            valueInMilliseconds = Ints.saturatedCast(unit().toMillis(quantity()));
         }
 
         /**
@@ -662,6 +695,7 @@ public abstract class DurationSpec
         public IntMillisecondsBound(double quantity, TimeUnit unit)
         {
             super(quantity, unit, MILLISECONDS, Integer.MAX_VALUE);
+            valueInMilliseconds = Ints.saturatedCast(unit().toMillis(quantity()));
         }
 
         /**
@@ -671,7 +705,7 @@ public abstract class DurationSpec
          */
         public int toMilliseconds()
         {
-            return Ints.saturatedCast(unit().toMillis(quantity()));
+            return valueInMilliseconds;
         }
     }
 }

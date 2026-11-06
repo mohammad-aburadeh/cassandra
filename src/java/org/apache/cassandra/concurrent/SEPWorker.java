@@ -25,7 +25,6 @@ import java.util.concurrent.locks.LockSupport;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import io.netty.util.concurrent.FastThreadLocalThread;
 import org.apache.cassandra.utils.JVMStabilityInspector;
 
 import static org.apache.cassandra.concurrent.SEPExecutor.TakeTaskPermitResult.RETURNED_WORK_PERMIT;
@@ -33,12 +32,13 @@ import static org.apache.cassandra.concurrent.SEPExecutor.TakeTaskPermitResult.T
 import static org.apache.cassandra.config.CassandraRelevantProperties.SET_SEP_THREAD_NAME;
 import static org.apache.cassandra.utils.Clock.Global.nanoTime;
 
-final class SEPWorker extends AtomicReference<SEPWorker.Work> implements Runnable
+final class SEPWorker extends AtomicReference<SEPWorker.Work> implements Runnable, DebuggableTask.DebuggableTaskRunner
 {
     private static final Logger logger = LoggerFactory.getLogger(SEPWorker.class);
     private static final boolean SET_THREAD_NAME = SET_SEP_THREAD_NAME.getBoolean();
 
     final Long workerId;
+    final String workerIdThreadSuffix;
     final Thread thread;
     final SharedExecutorPool pool;
 
@@ -51,32 +51,78 @@ final class SEPWorker extends AtomicReference<SEPWorker.Work> implements Runnabl
 
     private final AtomicReference<Runnable> currentTask = new AtomicReference<>();
 
+    private class ImmediateDebuggableTaskRunner implements DebuggableTask.DebuggableTaskRunner, ImmediateTaskHolder
+    {
+        private final AtomicReference<Runnable> immediateCurrentTask = new AtomicReference<>();
+
+        @Override
+        public DebuggableTask running()
+        {
+            return getDebuggableTask(immediateCurrentTask.get());
+        }
+
+        @Override
+        public String id()
+        {
+            // derive from the current thread name so the nested row tracks renames and correlates with the worker's main row
+            return thread.getName() + "(immediate)";
+        }
+
+        @Override
+        public Runnable setImmediateTask(Runnable currentTask)
+        {
+            // plain is used to reduce overheads, the method is expected to be invoked only by a single thread
+            Runnable previousTask = immediateCurrentTask.getPlain();
+            immediateCurrentTask.lazySet(currentTask);
+            return previousTask;
+        }
+    }
+
+    private final ImmediateDebuggableTaskRunner immediateDebuggableTaskRunner;
+
+    private String lastUsedExecutorName;
+
     SEPWorker(ThreadGroup threadGroup, Long workerId, Work initialState, SharedExecutorPool pool)
     {
         this.pool = pool;
         this.workerId = workerId;
-        thread = new FastThreadLocalThread(threadGroup, this, threadGroup.getName() + "-Worker-" + workerId);
+        this.workerIdThreadSuffix = '-' + workerId.toString();
+        String threadName = threadGroup.getName() + "-Worker-" + workerId;
+        this.immediateDebuggableTaskRunner = new ImmediateDebuggableTaskRunner();
+        thread = new CassandraThread(threadGroup, this, threadName, immediateDebuggableTaskRunner);
         thread.setDaemon(true);
         set(initialState);
         thread.start();
     }
 
-    /**
-     * @return the current {@link DebuggableTask}, if one exists
-     */
-    public DebuggableTask currentDebuggableTask()
+    public DebuggableTask.DebuggableTaskRunner immediateRunner()
     {
-        // can change after null check so go off local reference
-        Runnable task = currentTask.get();
+        return immediateDebuggableTaskRunner;
+    }
 
+    @Override
+    public DebuggableTask running()
+    {
+        return getDebuggableTask(currentTask.get());
+    }
+
+    private static DebuggableTask getDebuggableTask(Runnable task)
+    {
         // Local read and mutation Runnables are themselves debuggable
         if (task instanceof DebuggableTask)
             return (DebuggableTask) task;
 
         if (task instanceof FutureTask)
             return ((FutureTask<?>) task).debuggableTask();
-            
+
         return null;
+    }
+
+    // note this is not guaranteed to be in sync with running()
+    @Override
+    public String id()
+    {
+        return thread.getName();
     }
 
     public void run()
@@ -121,8 +167,11 @@ final class SEPWorker extends AtomicReference<SEPWorker.Work> implements Runnabl
                 assigned = get().assigned;
                 if (assigned == null)
                     continue;
-                if (SET_THREAD_NAME)
-                    Thread.currentThread().setName(assigned.name + '-' + workerId);
+                if (SET_THREAD_NAME && assigned.name != lastUsedExecutorName) // .equals is not used intentionally
+                {
+                    Thread.currentThread().setName(assigned.name + workerIdThreadSuffix);
+                    lastUsedExecutorName = assigned.name;
+                }
 
                 task = assigned.tasks.poll();
                 currentTask.lazySet(task);

@@ -28,9 +28,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
-import io.netty.buffer.Unpooled;
-import io.netty.buffer.ByteBuf;
-
 import org.apache.commons.lang3.RandomStringUtils;
 import org.junit.BeforeClass;
 import org.junit.Test;
@@ -39,17 +36,19 @@ import org.apache.cassandra.Util;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.cql3.ColumnSpecification;
-import org.apache.cassandra.cql3.terms.Constants;
 import org.apache.cassandra.cql3.FieldIdentifier;
-import org.apache.cassandra.cql3.terms.Lists;
-import org.apache.cassandra.cql3.terms.Maps;
+import org.apache.cassandra.cql3.PageSize;
 import org.apache.cassandra.cql3.QueryOptions;
 import org.apache.cassandra.cql3.ResultSet;
+import org.apache.cassandra.cql3.terms.Constants;
+import org.apache.cassandra.cql3.terms.Lists;
+import org.apache.cassandra.cql3.terms.Maps;
 import org.apache.cassandra.cql3.terms.Sets;
 import org.apache.cassandra.cql3.terms.Term;
 import org.apache.cassandra.cql3.terms.UserTypes;
 import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.marshal.AbstractType;
+import org.apache.cassandra.db.marshal.ByteBufferAccessor;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.marshal.ListType;
 import org.apache.cassandra.db.marshal.LongType;
@@ -60,16 +59,19 @@ import org.apache.cassandra.db.marshal.UserType;
 import org.apache.cassandra.serializers.MarshalException;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.service.QueryState;
-import org.apache.cassandra.transport.Event.TopologyChange;
 import org.apache.cassandra.transport.Event.SchemaChange;
 import org.apache.cassandra.transport.Event.StatusChange;
+import org.apache.cassandra.transport.Event.TopologyChange;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.Pair;
 
+import io.netty.buffer.ByteBuf;
+import io.netty.buffer.Unpooled;
+
+import static org.apache.cassandra.utils.ByteBufferUtil.bytes;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNotSame;
-import static org.apache.cassandra.utils.ByteBufferUtil.bytes;
 
 /**
  * Serialization/deserialization tests for protocol objects and messages.
@@ -94,7 +96,7 @@ public class SerDeserTest
         for (Integer i : l)
             lb.add(Int32Type.instance.decompose(i));
 
-        assertEquals(l, lt.compose(lt.pack(lb)));
+        assertEquals(l, lt.compose(lt.pack(lb, ByteBufferAccessor.instance)));
 
         // Sets
         SetType<?> st = SetType.getInstance(UTF8Type.instance, true);
@@ -104,7 +106,7 @@ public class SerDeserTest
         for (String t : s)
             sb.add(UTF8Type.instance.decompose(t));
 
-        assertEquals(s, st.compose(st.pack(sb)));
+        assertEquals(s, st.compose(st.pack(sb, ByteBufferAccessor.instance)));
 
         // Maps
         MapType<?, ?> mt = MapType.getInstance(UTF8Type.instance, LongType.instance, true);
@@ -120,7 +122,7 @@ public class SerDeserTest
             mb.add(LongType.instance.decompose(entry.getValue()));
         }
 
-        assertEquals(m, mt.compose(mt.pack(mb)));
+        assertEquals(m, mt.compose(mt.pack(mb, ByteBufferAccessor.instance)));
     }
 
     @Test(expected = MarshalException.class)
@@ -130,7 +132,7 @@ public class SerDeserTest
         List<ByteBuffer> sb = new ArrayList<>(1);
         sb.add(null);
 
-        st.compose(st.pack(sb));
+        st.compose(st.pack(sb, ByteBufferAccessor.instance));
     }
 
     @Test(expected = MarshalException.class)
@@ -141,7 +143,7 @@ public class SerDeserTest
         mb.add(null);
         mb.add(LongType.instance.decompose(999L));
 
-        mt.compose(mt.pack(mb));
+        mt.compose(mt.pack(mb, ByteBufferAccessor.instance));
     }
 
     @Test(expected = MarshalException.class)
@@ -152,7 +154,7 @@ public class SerDeserTest
         mb.add(UTF8Type.instance.decompose("danger"));
         mb.add(null);
 
-        mt.compose(mt.pack(mb));
+        mt.compose(mt.pack(mb, ByteBufferAccessor.instance));
     }
 
     @Test
@@ -382,7 +384,7 @@ public class SerDeserTest
                 QueryOptions.create(ConsistencyLevel.ALL,
                                     Collections.singletonList(ByteBuffer.wrap(new byte[] { 0x00, 0x01, 0x02 })),
                                     false,
-                                    5000,
+                                    PageSize.inRows(5000),
                                     Util.makeSomePagingState(version),
                                     ConsistencyLevel.SERIAL,
                                     version,
@@ -398,7 +400,7 @@ public class SerDeserTest
                                     Arrays.asList(ByteBuffer.wrap(new byte[] { 0x00, 0x01, 0x02 }),
                                                   ByteBuffer.wrap(new byte[] { 0x03, 0x04, 0x05, 0x03, 0x04, 0x05 })),
                                     true,
-                                    10,
+                                    PageSize.inRows(10),
                                     Util.makeSomePagingState(version),
                                     ConsistencyLevel.SERIAL,
                                     version,
@@ -414,7 +416,7 @@ public class SerDeserTest
                                     Arrays.asList(ByteBuffer.wrap(new byte[] { 0x00, 0x01, 0x02 }),
                                                   ByteBuffer.wrap(new byte[] { 0x03, 0x04, 0x05, 0x03, 0x04, 0x05 })),
                                     true,
-                                    10,
+                                    PageSize.inBytes(10),
                                     Util.makeSomePagingState(version),
                                     ConsistencyLevel.SERIAL,
                                     version,
@@ -422,6 +424,37 @@ public class SerDeserTest
                                     FBUtilities.timestampMicros(),
                                     FBUtilities.nowInSeconds())
             );
+        }
+    }
+
+    @Test
+    public void bytePagingAndArtificialLatencyFlagsAreIndependent()
+    {
+        for (ProtocolVersion version : ProtocolVersion.supportedVersionsStartingWith(ProtocolVersion.V5))
+        {
+            for (boolean inBytes : new boolean[] { false, true })
+            {
+                for (boolean artificialLatency : new boolean[] { false, true })
+                {
+                    ByteBuf buf = Unpooled.buffer();
+                    try
+                    {
+                        CBUtil.writeConsistencyLevel(ConsistencyLevel.ONE, buf);
+                        // Wire flag positions: PAGE_SIZE=2, ELIGIBLE_FOR_ARTIFICIAL_LATENCY=9, PAGE_SIZE_IN_BYTES=10.
+                        buf.writeInt((1 << 2) | (artificialLatency ? 1 << 9 : 0) | (inBytes ? 1 << 10 : 0));
+                        buf.writeInt(13);
+
+                        QueryOptions options = QueryOptions.codec.decode(buf, version);
+                        assertEquals(inBytes ? PageSize.inBytes(13) : PageSize.inRows(13), options.getPageSize());
+                        assertEquals(artificialLatency, options.isEligibleForArtificialLatency());
+                        assertEquals(0, buf.readableBytes());
+                    }
+                    finally
+                    {
+                        buf.release();
+                    }
+                }
+            }
         }
     }
 

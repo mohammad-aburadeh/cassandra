@@ -23,8 +23,12 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.function.Function;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.primitives.Longs;
+
+import accord.primitives.Ranges;
 
 import org.apache.cassandra.db.CachedHashDecoratedKey;
 import org.apache.cassandra.db.DecoratedKey;
@@ -108,6 +112,11 @@ public class ReversedLongLocalPartitioner implements IPartitioner
             return new ReversedLongLocalToken(tokenData);
         }
 
+        public void skipComparableBytes(ByteSource.Peekable comparableBytes, ByteComparable.Version version, IPartitioner partitioner)
+        {
+            ByteSourceInverse.skipBytes(comparableBytes, Long.BYTES);
+        }
+
         public ByteBuffer toByteArray(Token token)
         {
             ReversedLongLocalToken longToken = (ReversedLongLocalToken) token;
@@ -155,7 +164,14 @@ public class ReversedLongLocalPartitioner implements IPartitioner
         return LongType.instance;
     }
 
-    private static class ReversedLongLocalToken extends Token
+    @Override
+    public Function<Ranges, AccordSplitter> accordSplitter()
+    {
+        throw new UnsupportedOperationException("Accord is not supported by " + getClass().getName());
+    }
+
+    @VisibleForTesting
+    public static class ReversedLongLocalToken extends Token
     {
         private final long token;
 
@@ -183,6 +199,12 @@ public class ReversedLongLocalPartitioner implements IPartitioner
         }
 
         @Override
+        public int tokenHash()
+        {
+            return Long.hashCode(token);
+        }
+
+        @Override
         public long getLongValue()
         {
             return token;
@@ -203,6 +225,13 @@ public class ReversedLongLocalPartitioner implements IPartitioner
 
         @Override
         public Token nextValidToken()
+        {
+            throw new UnsupportedOperationException(String.format("Token type %s does not support token allocation.",
+                                                                  getClass().getSimpleName()));
+        }
+
+        @Override
+        public Token decreaseSlightly()
         {
             throw new UnsupportedOperationException(String.format("Token type %s does not support token allocation.",
                                                                   getClass().getSimpleName()));

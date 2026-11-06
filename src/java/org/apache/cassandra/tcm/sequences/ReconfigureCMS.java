@@ -24,18 +24,20 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ExecutionException;
 import java.util.function.Supplier;
+import java.util.stream.Collectors;
 
 import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.Lists;
+
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import org.apache.cassandra.config.DatabaseDescriptor;
-import org.apache.cassandra.dht.Range;
-import org.apache.cassandra.dht.Token;
+import org.apache.cassandra.db.TypeSizes;
 import org.apache.cassandra.gms.FailureDetector;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
@@ -64,6 +66,8 @@ import org.apache.cassandra.tcm.MetadataKey;
 import org.apache.cassandra.tcm.MultiStepOperation;
 import org.apache.cassandra.tcm.Retry;
 import org.apache.cassandra.tcm.Transformation;
+import org.apache.cassandra.tcm.membership.Directory;
+import org.apache.cassandra.tcm.membership.EndpointLookup;
 import org.apache.cassandra.tcm.membership.NodeId;
 import org.apache.cassandra.tcm.ownership.MovementMap;
 import org.apache.cassandra.tcm.serialization.AsymmetricMetadataSerializer;
@@ -74,9 +78,18 @@ import org.apache.cassandra.tcm.transformations.cms.PrepareCMSReconfiguration;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.concurrent.Future;
 
-import static org.apache.cassandra.streaming.StreamOperation.RESTORE_REPLICA_COUNT;
 import static org.apache.cassandra.locator.MetaStrategy.entireRange;
+import static org.apache.cassandra.streaming.StreamOperation.RESTORE_REPLICA_COUNT;
 
+/**
+ * This class is slightly different from most other MultiStepOperations in that it doesn't reify every component
+ * transformation when it is constructed (see how {@link BootstrapAndJoin} encloses its StartJoin/MidJoin/FinishJoin
+ * transforms for a counter example). Instead, each instance includes a single transformation with kind {@link
+ * Transformation.Kind#ADVANCE_CMS_RECONFIGURATION}, representing the _next_ step to be executed. That transformation
+ * instance holds all the state necessary to generate the subsequent ADVANCE_CMS_RECONFIGURATION step. As each of these
+ * transformations is applied, they logically progress the multi-step operation by installing a new ReconfigureCMS
+ * instance with the idx pointer bumped and the next step encoded.
+ */
 public class ReconfigureCMS extends MultiStepOperation<AdvanceCMSReconfiguration>
 {
     public static final Serializer serializer = new Serializer();
@@ -119,6 +132,7 @@ public class ReconfigureCMS extends MultiStepOperation<AdvanceCMSReconfiguration
     {
         return MultiStepOperation.Kind.RECONFIGURE_CMS;
     }
+
     @Override
     protected SequenceKey sequenceKey()
     {
@@ -134,6 +148,16 @@ public class ReconfigureCMS extends MultiStepOperation<AdvanceCMSReconfiguration
     @Override public Transformation.Kind nextStep()
     {
         return next.kind();
+    }
+
+    @Override
+    public Set<NodeId> affectedPeers(Directory directory)
+    {
+        Set<NodeId> affected = new HashSet<>(next.diff.additions);
+        affected.addAll(next.diff.removals);
+        if (next.activeTransition != null)
+            affected.add(next.activeTransition.nodeId);
+        return affected;
     }
 
     @Override
@@ -174,8 +198,15 @@ public class ReconfigureCMS extends MultiStepOperation<AdvanceCMSReconfiguration
                 ActiveTransition activeTransition = transitionCMS.next.activeTransition;
                 InetAddressAndPort endpoint = metadata.directory.endpoint(activeTransition.nodeId);
                 Replica replica = new Replica(endpoint, entireRange, true);
-                streamRanges(replica, activeTransition.streamCandidates);
+                streamRanges(replica, activeTransition.streamCandidates(metadata.directory));
             }
+            else
+            {
+                // Run a paxos repair before starting either the addition or removal of a CMS member, where in both
+                // cases there is no active transition.
+                repairPaxosForCMSTopologyChange();
+            }
+
             // Commit the next step in the sequence
             ClusterMetadataService.instance().commit(transitionCMS.next);
             return SequenceState.continuable();
@@ -184,7 +215,7 @@ public class ReconfigureCMS extends MultiStepOperation<AdvanceCMSReconfiguration
         {
             String message = "Some data streaming failed. Use nodetool to check CMS reconfiguration state and resume. " +
                              "For more, see `nodetool help cms reconfigure`.";
-            logger.warn(message);
+            logger.warn(message, t);
             return SequenceState.error(new RuntimeException(message));
         }
     }
@@ -298,25 +329,49 @@ public class ReconfigureCMS extends MultiStepOperation<AdvanceCMSReconfiguration
                '}';
     }
 
-    static void repairPaxosTopology()
+    static void repairPaxosForCMSTopologyChange()
     {
-        Retry.Backoff retry = new Retry.Backoff(TCMMetrics.instance.repairPaxosTopologyRetries);
+        // This *should* be redundant, primarily because the state machine which manages a node's cluster metadata
+        // doesn't rely on the distributed metadata log table directly but is driven by metadata replication messages
+        // which distribute log entries around the cluster.
+        //
+        // However, it is still worthwhile to guard against a failure to sync paxos accept/commit operations by a subset
+        // of replicas, in this case the CMS members. Paxos repair is designed to ensure that any operation witnessed by
+        // at least one replica prior to a topology change is witnessed by a majority of the replica set after the
+        // topology change. Essentially ensuring that the pre- and post- change quorums overlap.
+        //
+        // The way that CMS reconfiguration proceeds is to first expand the membership to the maximal state by adding all
+        // new members and then to shrink back down to the desired size by pruning out the leaving members. Each step
+        // only modifies the membership group by adding or removing a single member and unlike operations on other
+        // keyspaces, there are no changes to the ranges involved. As all CMS members replicate the entire token
+        // range for that keyspace, these ownership changes are relatively simple.
+        //
+        // For example, if the CMS membership is currently {1, 2, 3} and we want to transition it to {4, 5, 6} the
+        // reconfiguration goes through these steps:
+        // * {1, 2, 3}
+        // * {1, 2, 3, 4}
+        // * {1, 2, 3, 4, 5}
+        // * {1, 2, 3, 4, 5, 6}
+        // * {2, 3, 4, 5, 6}
+        // * {3, 4, 5, 6}
+        // * {4, 5, 6}
+        // When adding a member, the new member streams data in from an existing member, analogous to bootstrapping.
+        // When removing, there is no need for streaming as the existing members' ownership is not changing. Running a
+        // paxos repair at the beginning of each step, before streaming where applicable, will ensure that the
+        // overlapping quorums invariant holds.
 
-        // The system.paxos table is what we're actually repairing and that uses the system configured partitioner
-        // so although we use MetaStrategy.entireRange for streaming between CMS members, we don't use it here
-        Range<Token> entirePaxosRange = new Range<>(DatabaseDescriptor.getPartitioner().getMinimumToken(),
-                                                    DatabaseDescriptor.getPartitioner().getMinimumToken());
-        List<Supplier<Future<?>>> remaining = ActiveRepairService.instance().repairPaxosForTopologyChangeAsync(SchemaConstants.METADATA_KEYSPACE_NAME,
-                                                                                                               Collections.singletonList(entirePaxosRange),
-                                                                                                               "bootstrap");
+        Retry retry = Retry.withNoTimeLimit(TCMMetrics.instance.repairPaxosTopologyRetries);
+        List<Supplier<Future<?>>> remaining = Lists.newArrayList(ActiveRepairService.instance()
+                                                                                    .repairPaxosForTopologyChangeAsync(SchemaConstants.METADATA_KEYSPACE_NAME,
+                                                                                                                       Collections.singletonList(entireRange),
+                                                                                                                       "CMS reconfiguration"));
 
-        while (!retry.reachedMax())
+        while (true)
         {
             Map<Supplier<Future<?>>, Future<?>> tasks = new HashMap<>();
             for (Supplier<Future<?>> supplier : remaining)
                 tasks.put(supplier, supplier.get());
             remaining.clear();
-            logger.info("Performing paxos topology repair on: {}", remaining);
 
             for (Map.Entry<Supplier<Future<?>>, Future<?>> e : tasks.entrySet())
             {
@@ -331,6 +386,7 @@ public class ReconfigureCMS extends MultiStepOperation<AdvanceCMSReconfiguration
                 }
                 catch (InterruptedException t)
                 {
+                    logger.info("Interrupted while repairing paxos topology, aborting.", t);
                     return;
                 }
             }
@@ -338,20 +394,47 @@ public class ReconfigureCMS extends MultiStepOperation<AdvanceCMSReconfiguration
             if (remaining.isEmpty())
                 return;
 
-            retry.maybeSleep();
+            if (!retry.maybeSleep())
+                break;
         }
         logger.error("Added node as a CMS, but failed to repair paxos topology after this operation.");
     }
 
     public static class ActiveTransition
     {
-        public final NodeId nodeId;
-        public final Set<InetAddressAndPort> streamCandidates;
+        public static final Serializer serializer = new Serializer();
 
-        public ActiveTransition(NodeId nodeId, Set<InetAddressAndPort> streamCandidates)
+        public final NodeId nodeId;
+        private final Set<NodeId> streamCandidates;
+        private final Set<InetAddressAndPort> streamCandidateEndpoints;
+
+        private ActiveTransition(NodeId nodeId, Set<NodeId> streamCandidates, Set<InetAddressAndPort> streamCandidateEndpoints)
         {
             this.nodeId = nodeId;
-            this.streamCandidates = Collections.unmodifiableSet(streamCandidates);
+            this.streamCandidateEndpoints = streamCandidateEndpoints == null ? null : Collections.unmodifiableSet(streamCandidateEndpoints);
+            this.streamCandidates = streamCandidates == null ? null : Collections.unmodifiableSet(streamCandidates);
+        }
+
+        public static ActiveTransition withEndpoints(NodeId nodeId, Set<InetAddressAndPort> streamCandidateEndpoints)
+        {
+            return new ActiveTransition(nodeId, null, streamCandidateEndpoints);
+        }
+
+        public static ActiveTransition withNodeIds(NodeId nodeId, Set<NodeId> streamCandidates)
+        {
+            return new ActiveTransition(nodeId, streamCandidates, null);
+        }
+
+        public Set<InetAddressAndPort> streamCandidates(EndpointLookup epLookup)
+        {
+            if (streamCandidateEndpoints != null)
+                return streamCandidateEndpoints;
+            Set<InetAddressAndPort> candidates = streamCandidates.stream().map(epLookup::endpoint).filter(Objects::nonNull).collect(Collectors.toSet());
+            if (candidates.isEmpty())
+                throw new IllegalStateException("Could not resolve any streamCandidates node ids to endpoints: " + streamCandidates);
+            if (candidates.size() != streamCandidates.size())
+                logger.warn("Could not resolve all streamCandidates to endpoints: {} {}", candidates, streamCandidates);
+            return candidates;
         }
 
         @Override
@@ -359,8 +442,112 @@ public class ReconfigureCMS extends MultiStepOperation<AdvanceCMSReconfiguration
         {
             return "ActiveTransition{" +
                    "nodeId=" + nodeId +
+                   ", streamCandidateEndpoints=" + streamCandidateEndpoints +
                    ", streamCandidates=" + streamCandidates +
                    '}';
+        }
+
+        public static class Serializer implements MetadataSerializer<ActiveTransition>
+        {
+            @Override
+            public void serialize(ActiveTransition activeTransition, DataOutputPlus out, Version version) throws IOException
+            {
+                NodeId.serializer.serialize(activeTransition.nodeId, out, version);
+                assert activeTransition.streamCandidates == null ^ activeTransition.streamCandidateEndpoints == null;
+                if (version.isBefore(Version.V10))
+                {
+                    assert activeTransition.streamCandidateEndpoints != null;
+                    out.writeInt(activeTransition.streamCandidateEndpoints.size());
+                    for (InetAddressAndPort e : activeTransition.streamCandidateEndpoints)
+                        InetAddressAndPort.MetadataSerializer.serializer.serialize(e, out, version);
+                }
+                else
+                {
+                    // we might reserialize a V9 ActiveTransition as V10 when a node is catching up, so we need to handle both cases here
+                    if (activeTransition.streamCandidates != null)
+                    {
+                        out.writeBoolean(true);
+                        out.writeUnsignedVInt32(activeTransition.streamCandidates.size());
+                        for (NodeId nodeId : activeTransition.streamCandidates)
+                            NodeId.serializer.serialize(nodeId, out, version);
+                    }
+                    else
+                    {
+                        out.writeBoolean(false);
+                        out.writeUnsignedVInt32(activeTransition.streamCandidateEndpoints.size());
+                        for (InetAddressAndPort e : activeTransition.streamCandidateEndpoints)
+                            InetAddressAndPort.MetadataSerializer.serializer.serialize(e, out, version);
+                    }
+                }
+            }
+
+            @Override
+            public ActiveTransition deserialize(DataInputPlus in, Version version) throws IOException
+            {
+                NodeId nodeId = NodeId.serializer.deserialize(in, version);
+                if (version.isBefore(Version.V10))
+                {
+                    return deserializeOld(nodeId, in.readInt(), in, version);
+                }
+                else
+                {
+                    boolean hasNodeIdCandidates = in.readBoolean();
+                    int streamCandidatesCount = in.readUnsignedVInt32();
+                    if (hasNodeIdCandidates)
+                    {
+                        Set<NodeId> candidates = new HashSet<>();
+                        for (int i = 0; i < streamCandidatesCount; i++)
+                            candidates.add(NodeId.serializer.deserialize(in, version));
+                        return ReconfigureCMS.ActiveTransition.withNodeIds(nodeId, candidates);
+                    }
+                    else
+                    {
+                        logger.debug("Deserialized V9-serialized streamCandidates in V10");
+                        return deserializeOld(nodeId, streamCandidatesCount, in, version);
+                    }
+                }
+            }
+
+            private static ActiveTransition deserializeOld(NodeId nodeId, int streamCandidatesCount, DataInputPlus in, Version version) throws IOException
+            {
+                Set<InetAddressAndPort> streamCandidates = new HashSet<>();
+                for (int i = 0; i < streamCandidatesCount; i++)
+                    streamCandidates.add(InetAddressAndPort.MetadataSerializer.serializer.deserialize(in, version));
+                return ReconfigureCMS.ActiveTransition.withEndpoints(nodeId, streamCandidates);
+            }
+
+            @Override
+            public long serializedSize(ActiveTransition activeTransition, Version version)
+            {
+                assert activeTransition.streamCandidates == null ^ activeTransition.streamCandidateEndpoints == null;
+                long size = 0;
+                size += NodeId.serializer.serializedSize(activeTransition.nodeId, version);
+                if (version.isBefore(Version.V10))
+                {
+                    assert activeTransition.streamCandidateEndpoints != null;
+                    size += TypeSizes.INT_SIZE;
+                    for (InetAddressAndPort e : activeTransition.streamCandidateEndpoints)
+                        size += InetAddressAndPort.MetadataSerializer.serializer.serializedSize(e, version);
+                }
+                else
+                {
+                    if (activeTransition.streamCandidates != null)
+                    {
+                        size += TypeSizes.sizeofUnsignedVInt(activeTransition.streamCandidates.size());
+                        size += TypeSizes.BOOL_SIZE;
+                        for (NodeId nodeId : activeTransition.streamCandidates)
+                            size += NodeId.serializer.serializedSize(nodeId, version);
+                    }
+                    else
+                    {
+                        size += TypeSizes.sizeofUnsignedVInt(activeTransition.streamCandidateEndpoints.size());
+                        size += TypeSizes.BOOL_SIZE;
+                        for (InetAddressAndPort e : activeTransition.streamCandidateEndpoints)
+                            size += InetAddressAndPort.MetadataSerializer.serializer.serializedSize(e, version);
+                    }
+                }
+                return size;
+            }
         }
     }
 

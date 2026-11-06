@@ -111,12 +111,28 @@ public interface VersionedEndpoints<E extends Endpoints<E>> extends MetadataValu
             return new ForToken(lastModified, endpointsForRange.forToken(token));
         }
 
+        public ForRange changeIp(InetAddressAndPort oldAddress, InetAddressAndPort newAddress)
+        {
+            EndpointsForRange.Builder builder = endpointsForRange.newBuilder(endpointsForRange.size());
+            for (Replica replica : endpointsForRange)
+            {
+                if (replica.endpoint().equals(oldAddress))
+                    builder.add(new Replica(newAddress, replica.range(), replica.isFull()));
+                else
+                    builder.add(replica);
+            }
+            // todo: should we bump lastModified?
+            return new ForRange(lastModified, builder.build());
+        }
+
         public boolean equals(Object o)
         {
             if (this == o) return true;
             if (o == null || getClass() != o.getClass()) return false;
             ForRange forRange = (ForRange) o;
-            return Objects.equals(endpointsForRange.sorted(Replica::compareTo), forRange.endpointsForRange.sorted(Replica::compareTo));
+            return lastModified.equals(forRange.lastModified) &&
+                   Objects.equals(endpointsForRange.sorted(Replica::compareTo),
+                                  forRange.endpointsForRange.sorted(Replica::compareTo));
         }
 
         public boolean isEmpty()
@@ -184,7 +200,8 @@ public interface VersionedEndpoints<E extends Endpoints<E>> extends MetadataValu
             if (this == o) return true;
             if (o == null || getClass() != o.getClass()) return false;
             ForToken forToken = (ForToken) o;
-            return Objects.equals(endpointsForToken, forToken.endpointsForToken);
+            return lastModified.equals(forToken.lastModified) &&
+                   Objects.equals(endpointsForToken, forToken.endpointsForToken);
         }
 
         public boolean isEmpty()

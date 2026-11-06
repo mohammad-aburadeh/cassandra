@@ -21,9 +21,11 @@ package org.apache.cassandra.utils;
 import java.util.Map;
 
 import com.google.common.jimfs.Jimfs;
+
 import org.junit.Test;
 
 import accord.utils.Gen;
+
 import org.apache.cassandra.config.Config;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.config.ParameterizedClass;
@@ -32,12 +34,14 @@ import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.locator.SimpleSeedProvider;
 
 import static accord.utils.Property.qt;
+import static org.apache.cassandra.config.CassandraRelevantProperties.STORAGE_DIR;
 
 public class ConfigGenBuilderTest
 {
     static
     {
         File.unsafeSetFilesystem(Jimfs.newFileSystem("testing"));
+        STORAGE_DIR.setString("/data");
     }
 
     private static final Gen<Map<String, Object>> GEN = new ConfigGenBuilder().build();

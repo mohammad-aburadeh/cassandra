@@ -23,6 +23,7 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
+import com.fasterxml.jackson.annotation.JsonValue;
 import com.google.common.primitives.Ints;
 
 import static org.apache.cassandra.config.DataStorageSpec.DataStorageUnit.BYTES;
@@ -157,6 +158,7 @@ public abstract class DataStorageSpec
         return unit.convert(other.quantity, other.unit) == quantity && other.unit.convert(quantity, unit) == other.quantity;
     }
 
+    @JsonValue
     @Override
     public String toString()
     {
@@ -170,6 +172,8 @@ public abstract class DataStorageSpec
      */
     public final static class LongBytesBound extends DataStorageSpec
     {
+        private final long bytes;
+
         /**
          * Creates a {@code DataStorageSpec.LongBytesBound} of the specified amount.
          *
@@ -178,6 +182,7 @@ public abstract class DataStorageSpec
         public LongBytesBound(String value)
         {
             super(value, BYTES, Long.MAX_VALUE);
+            bytes = unit().toBytes(quantity());
         }
 
         /**
@@ -189,6 +194,7 @@ public abstract class DataStorageSpec
         public LongBytesBound(long quantity, DataStorageUnit unit)
         {
             super(quantity, unit, BYTES, Long.MAX_VALUE, quantity + unit.symbol);
+            bytes = unit().toBytes(quantity());
         }
 
         /**
@@ -206,7 +212,7 @@ public abstract class DataStorageSpec
          */
         public long toBytes()
         {
-            return unit().toBytes(quantity());
+            return bytes;
         }
 
         /**
@@ -225,6 +231,8 @@ public abstract class DataStorageSpec
      */
     public final static class IntBytesBound extends DataStorageSpec
     {
+        private final int bytes;
+
         /**
          * Creates a {@code DataStorageSpec.IntBytesBound} of the specified amount.
          *
@@ -233,6 +241,7 @@ public abstract class DataStorageSpec
         public IntBytesBound(String value)
         {
             super(value, BYTES, Integer.MAX_VALUE);
+            bytes = Ints.saturatedCast(unit().toBytes(quantity()));
         }
 
         /**
@@ -244,6 +253,7 @@ public abstract class DataStorageSpec
         public IntBytesBound(long quantity, DataStorageUnit unit)
         {
             super(quantity, unit, BYTES, Integer.MAX_VALUE, quantity + unit.symbol);
+            bytes = Ints.saturatedCast(unit().toBytes(quantity()));
         }
 
         /**
@@ -263,7 +273,7 @@ public abstract class DataStorageSpec
          */
         public int toBytes()
         {
-            return Ints.saturatedCast(unit().toBytes(quantity()));
+            return bytes;
         }
     }
 
@@ -274,6 +284,8 @@ public abstract class DataStorageSpec
      */
     public final static class IntKibibytesBound extends DataStorageSpec
     {
+        private final int bytes;
+
         /**
          * Creates a {@code DataStorageSpec.IntKibibytesBound} of the specified amount.
          *
@@ -282,6 +294,7 @@ public abstract class DataStorageSpec
         public IntKibibytesBound(String value)
         {
             super(value, KIBIBYTES, Integer.MAX_VALUE);
+            bytes = Ints.saturatedCast(unit().toBytes(quantity()));
         }
 
         /**
@@ -293,6 +306,7 @@ public abstract class DataStorageSpec
         public IntKibibytesBound(long quantity, DataStorageUnit unit)
         {
             super(quantity, unit, KIBIBYTES, Integer.MAX_VALUE, quantity + unit.symbol);
+            bytes = Ints.saturatedCast(unit().toBytes(quantity()));
         }
 
         /**
@@ -312,7 +326,7 @@ public abstract class DataStorageSpec
          */
         public int toBytes()
         {
-            return Ints.saturatedCast(unit().toBytes(quantity()));
+            return bytes;
         }
 
         /**
@@ -341,6 +355,8 @@ public abstract class DataStorageSpec
      */
     public final static class LongMebibytesBound extends DataStorageSpec
     {
+        private final long bytes;
+
         /**
          * Creates a {@code DataStorageSpec.LongMebibytesBound} of the specified amount.
          *
@@ -349,6 +365,7 @@ public abstract class DataStorageSpec
         public LongMebibytesBound(String value)
         {
             super(value, MEBIBYTES, Long.MAX_VALUE);
+            bytes = unit().toBytes(quantity());
         }
 
         /**
@@ -360,6 +377,7 @@ public abstract class DataStorageSpec
         public LongMebibytesBound(long quantity, DataStorageUnit unit)
         {
             super(quantity, unit, MEBIBYTES, Long.MAX_VALUE, quantity + unit.symbol);
+            bytes = unit().toBytes(quantity());
         }
 
         /**
@@ -377,7 +395,7 @@ public abstract class DataStorageSpec
          */
         public long toBytes()
         {
-            return unit().toBytes(quantity());
+            return bytes;
         }
 
         /**
@@ -404,6 +422,7 @@ public abstract class DataStorageSpec
      */
     public final static class IntMebibytesBound extends DataStorageSpec
     {
+        private final int bytes;
         /**
          * Creates a {@code DataStorageSpec.IntMebibytesBound} of the specified amount.
          *
@@ -412,6 +431,7 @@ public abstract class DataStorageSpec
         public IntMebibytesBound(String value)
         {
             super(value, MEBIBYTES, Integer.MAX_VALUE);
+            bytes = Ints.saturatedCast(unit().toBytes(quantity()));
         }
 
         /**
@@ -423,6 +443,7 @@ public abstract class DataStorageSpec
         public IntMebibytesBound(long quantity, DataStorageUnit unit)
         {
             super(quantity, unit, MEBIBYTES, Integer.MAX_VALUE, quantity + unit.symbol);
+            bytes = Ints.saturatedCast(unit().toBytes(quantity()));
         }
 
         /**
@@ -442,7 +463,7 @@ public abstract class DataStorageSpec
          */
         public int toBytes()
         {
-            return Ints.saturatedCast(unit().toBytes(quantity()));
+            return bytes;
         }
 
         /**
@@ -480,25 +501,21 @@ public abstract class DataStorageSpec
     {
         BYTES("B")
         {
-            public long toBytes(long d)
-            {
-                return d;
-            }
+            public long toBytes(long d) { return d; }
 
-            public long toKibibytes(long d)
-            {
-                return (d / 1024L);
-            }
+            public long toKibibytes(long d) { return (d / 1024L); }
 
-            public long toMebibytes(long d)
-            {
-                return (d / (1024L * 1024));
-            }
+            public long toMebibytes(long d) { return (d / (1024L * 1024)); }
 
-            public long toGibibytes(long d)
-            {
-                return (d / (1024L * 1024 * 1024));
-            }
+            public long toGibibytes(long d)  { return (d / (1024L * 1024 * 1024)); }
+
+            public double toBytesDouble(long d) { return (double) d; }
+
+            public double toKibibytesDouble(long d) { return d / 1024.0; }
+
+            public double toMebibytesDouble(long d) { return d / (1024.0 * 1024); }
+
+            public double toGibibytesDouble(long d) { return d / (1024.0 * 1024 * 1024); }
 
             public long convert(long source, DataStorageUnit sourceUnit)
             {
@@ -527,6 +544,14 @@ public abstract class DataStorageSpec
                 return (d / (1024L * 1024));
             }
 
+            public double toBytesDouble(long d) { return (double) toBytes(d); }
+
+            public double toKibibytesDouble(long d) { return (double) d; }
+
+            public double toMebibytesDouble(long d) { return d / 1024.0; }
+
+            public double toGibibytesDouble(long d) { return d / (1024.0 * 1024); }
+
             public long convert(long source, DataStorageUnit sourceUnit)
             {
                 return sourceUnit.toKibibytes(source);
@@ -544,15 +569,20 @@ public abstract class DataStorageSpec
                 return x(d, 1024L, (MAX / 1024L));
             }
 
-            public long toMebibytes(long d)
-            {
-                return d;
-            }
+            public long toMebibytes(long d) { return d; }
 
             public long toGibibytes(long d)
             {
                 return (d / 1024L);
             }
+
+            public double toBytesDouble(long d) { return (double) toBytes(d); }
+
+            public double toKibibytesDouble(long d) { return (double) toKibibytes(d); }
+
+            public double toMebibytesDouble(long d) { return (double) d; }
+
+            public double toGibibytesDouble(long d) { return d / 1024.0; }
 
             public long convert(long source, DataStorageUnit sourceUnit)
             {
@@ -576,10 +606,15 @@ public abstract class DataStorageSpec
                 return x(d, 1024L, (MAX / 1024L));
             }
 
-            public long toGibibytes(long d)
-            {
-                return d;
-            }
+            public long toGibibytes(long d) { return d; }
+
+            public double toBytesDouble(long d) { return (double) toBytes(d); }
+
+            public double toKibibytesDouble(long d) { return (double) toKibibytes(d); }
+
+            public double toMebibytesDouble(long d) { return (double) toMebibytes(d); }
+
+            public double toGibibytesDouble(long d) { return (double) d; }
 
             public long convert(long source, DataStorageUnit sourceUnit)
             {
@@ -628,7 +663,17 @@ public abstract class DataStorageSpec
             this.symbol = symbol;
         }
 
+        public String getSymbol()
+        {
+            return symbol;
+        }
+
         public long toBytes(long d)
+        {
+            throw new AbstractMethodError();
+        }
+
+        public double toBytesDouble(long d)
         {
             throw new AbstractMethodError();
         }
@@ -638,12 +683,27 @@ public abstract class DataStorageSpec
             throw new AbstractMethodError();
         }
 
+        public double toKibibytesDouble(long d)
+        {
+            throw new AbstractMethodError();
+        }
+
         public long toMebibytes(long d)
         {
             throw new AbstractMethodError();
         }
 
+        public double toMebibytesDouble(long d)
+        {
+            throw new AbstractMethodError();
+        }
+
         public long toGibibytes(long d)
+        {
+            throw new AbstractMethodError();
+        }
+
+        public double toGibibytesDouble(long d)
         {
             throw new AbstractMethodError();
         }

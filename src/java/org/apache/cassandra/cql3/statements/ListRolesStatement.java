@@ -24,20 +24,31 @@ import java.util.Set;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Lists;
 
+import org.apache.commons.lang3.builder.ToStringBuilder;
+import org.apache.commons.lang3.builder.ToStringStyle;
+
 import org.apache.cassandra.audit.AuditLogContext;
 import org.apache.cassandra.audit.AuditLogEntryType;
-import org.apache.cassandra.auth.*;
+import org.apache.cassandra.auth.AuthKeyspace;
+import org.apache.cassandra.auth.INetworkAuthorizer;
+import org.apache.cassandra.auth.IRoleManager;
+import org.apache.cassandra.auth.Permission;
+import org.apache.cassandra.auth.RoleResource;
 import org.apache.cassandra.config.DatabaseDescriptor;
-import org.apache.cassandra.schema.SchemaConstants;
-import org.apache.cassandra.cql3.*;
+import org.apache.cassandra.cql3.ColumnIdentifier;
+import org.apache.cassandra.cql3.ColumnSpecification;
+import org.apache.cassandra.cql3.ResultSet;
+import org.apache.cassandra.cql3.RoleName;
 import org.apache.cassandra.db.marshal.BooleanType;
 import org.apache.cassandra.db.marshal.MapType;
 import org.apache.cassandra.db.marshal.UTF8Type;
-import org.apache.cassandra.exceptions.*;
+import org.apache.cassandra.exceptions.InvalidRequestException;
+import org.apache.cassandra.exceptions.RequestExecutionException;
+import org.apache.cassandra.exceptions.RequestValidationException;
+import org.apache.cassandra.exceptions.UnauthorizedException;
+import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.transport.messages.ResultMessage;
-import org.apache.commons.lang3.builder.ToStringBuilder;
-import org.apache.commons.lang3.builder.ToStringStyle;
 
 public class ListRolesStatement extends AuthorizationStatement
 {
@@ -70,13 +81,13 @@ public class ListRolesStatement extends AuthorizationStatement
     public void validate(ClientState state) throws UnauthorizedException, InvalidRequestException
     {
         state.ensureNotAnonymous();
-
-        if ((grantee != null) && !DatabaseDescriptor.getRoleManager().isExistingRole(grantee))
-            throw new InvalidRequestException(String.format("%s doesn't exist", grantee));
     }
 
     public void authorize(ClientState state) throws InvalidRequestException
     {
+        // Authorization is enforced in execute(): a caller without DESCRIBE on the root roles
+        // resource may only view roles granted to them, and is rejected with UnauthorizedException
+        // before any existence check is reached.
     }
 
     public ResultMessage execute(ClientState state) throws RequestValidationException, RequestExecutionException
@@ -89,8 +100,9 @@ public class ListRolesStatement extends AuthorizationStatement
         {
             if (grantee == null)
                 return resultMessage(DatabaseDescriptor.getRoleManager().getAllRoles());
-            else
-                return resultMessage(DatabaseDescriptor.getRoleManager().getRoles(grantee, recursive));
+            if (!DatabaseDescriptor.getRoleManager().isExistingRole(grantee))
+                throw new InvalidRequestException(String.format("%s doesn't exist", grantee));
+            return resultMessage(DatabaseDescriptor.getRoleManager().getRoles(grantee, recursive));
         }
         else
         {

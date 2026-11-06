@@ -21,6 +21,8 @@ import java.nio.ByteBuffer;
 import java.util.Iterator;
 import java.util.Objects;
 
+import javax.annotation.Nonnull;
+
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Function;
 
@@ -30,6 +32,7 @@ import org.apache.cassandra.db.Digest;
 import org.apache.cassandra.db.LivenessInfo;
 import org.apache.cassandra.db.filter.ColumnFilter;
 import org.apache.cassandra.db.marshal.ByteType;
+import org.apache.cassandra.db.marshal.ListType;
 import org.apache.cassandra.db.marshal.SetType;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.DroppedColumn;
@@ -48,11 +51,11 @@ public class ComplexColumnData extends ColumnData implements Iterable<Cell<?>>
 {
     static final Cell<?>[] NO_CELLS = new Cell<?>[0];
 
-    private static final long EMPTY_SIZE = ObjectSizes.measure(new ComplexColumnData(ColumnMetadata.regularColumn("",
-                                                                                                                  "",
-                                                                                                                  "",
-                                                                                                                  SetType.getInstance(ByteType.instance,
-                                                                                                                                      true)),
+    static final long EMPTY_SIZE = ObjectSizes.measure(new ComplexColumnData(ColumnMetadata.regularColumn("",
+                                                                                                          "",
+                                                                                                          "",
+                                                                                                          SetType.getInstance(ByteType.instance, true),
+                                                                                                          ColumnMetadata.NO_UNIQUE_ID),
                                                                                      NO_CELLS,
                                                                                      DeletionTime.build(0, 0)));
 
@@ -139,16 +142,29 @@ public class ComplexColumnData extends ColumnData implements Iterable<Cell<?>>
         return size;
     }
 
+    @Override
+    public int liveDataSize(long nowInSec)
+    {
+        int size = 0;
+        for (Cell<?> cell : this)
+        {
+            if (!complexDeletion.deletes(cell))
+                size += cell.liveDataSize(nowInSec);
+        }
+        // Exclude complex deletion metadata when no live cells contribute bytes.
+        return size == 0 ? 0 : complexDeletion.dataSize() + size;
+    }
+
+    @Override
     public long unsharedHeapSize()
     {
         long heapSize = EMPTY_SIZE + BTree.sizeOnHeapOf(cells) + complexDeletion.unsharedHeapSize();
         return BTree.<Cell>accumulate(cells, (cell, value) -> value + cell.unsharedHeapSize(), heapSize);
     }
 
-    @Override
     public long unsharedHeapSizeExcludingData()
     {
-        long heapSize = EMPTY_SIZE + BTree.sizeOnHeapOf(cells);
+        long heapSize = EMPTY_SIZE + BTree.sizeOnHeapOf(cells) + complexDeletion.unsharedHeapSize();
         // TODO: this can be turned into a simple multiplication, at least while we have only one Cell implementation
         for (Cell<?> cell : this)
             heapSize += cell.unsharedHeapSizeExcludingData();
@@ -255,7 +271,12 @@ public class ComplexColumnData extends ColumnData implements Iterable<Cell<?>>
     @Override
     public ColumnData clone(Cloner cloner)
     {
-        return transform(c -> cloner.clone(c));
+        return transform(cloner::clone);
+    }
+
+    public int estimateCloneSize(Cloner cloner)
+    {
+        return (int) accumulate((c, v) -> v + cloner.estimateCloneSize(c), 0);
     }
 
     public ComplexColumnData updateAllTimestamp(long newTimestamp)
@@ -264,12 +285,27 @@ public class ComplexColumnData extends ColumnData implements Iterable<Cell<?>>
         return transformAndFilter(newDeletion, (cell) -> (Cell<?>) cell.updateAllTimestamp(newTimestamp));
     }
 
+    @Override
+    public ColumnData updateTimesAndPathsForAccord(@Nonnull Function<Cell, CellPath> cellToMaybeNewListPath, long newTimestamp, long newLocalDeletionTime)
+    {
+        DeletionTime newDeletion = complexDeletion.isLive() ? complexDeletion : DeletionTime.build(newTimestamp - 1, newLocalDeletionTime);
+        Function<Cell, CellPath> maybeNewListPath;
+        if (column.type instanceof ListType && column.type.isMultiCell())
+            maybeNewListPath = cellToMaybeNewListPath;
+        else
+            maybeNewListPath = cell -> cell.path();
+        return transformAndFilter(newDeletion, (cell) -> (Cell<?>) cell.updateAllTimesWithNewCellPathForComplexColumnData(maybeNewListPath.apply(cell), newTimestamp, newLocalDeletionTime));
+    }
+
+    @Override
+    public ColumnData updateAllTimesWithNewCellPathForComplexColumnData(@Nonnull CellPath maybeNewPath, long newTimestamp, long newLocalDeletionTime)
+    {
+        throw new UnsupportedOperationException();
+    }
+
     public long maxTimestamp()
     {
-        long timestamp = complexDeletion.markedForDeleteAt();
-        for (Cell<?> cell : this)
-            timestamp = Math.max(timestamp, cell.timestamp());
-        return timestamp;
+        return BTree.<Cell>accumulate(cells, (cell, ts) -> Math.max(ts, cell.timestamp()), complexDeletion.markedForDeleteAt());
     }
 
     // This is the partner in crime of ArrayBackedRow.setValue. The exact warning apply. The short

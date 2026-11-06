@@ -25,6 +25,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 
 import org.apache.cassandra.concurrent.Shutdownable;
+import org.apache.cassandra.utils.concurrent.UncheckedInterruptedException;
 
 import static java.util.concurrent.TimeUnit.NANOSECONDS;
 import static org.apache.cassandra.utils.Clock.Global.nanoTime;
@@ -79,6 +80,75 @@ public class ExecutorUtils
         }
     }
 
+    public static boolean shutdownSequentiallyAndWait(Iterable<?> executors, long timeout, TimeUnit unit)
+    {
+        long deadline = nanoTime() + unit.toNanos(timeout);
+
+        boolean shutdown = true;
+        for (Object executor : executors)
+        {
+            try
+            {
+                if (executor instanceof ExecutorService)
+                {
+                    ((ExecutorService) executor).shutdown();
+                    if (!((ExecutorService) executor).awaitTermination(Math.max(0, deadline - nanoTime()), NANOSECONDS))
+                        shutdown = false;
+                }
+                else if (executor instanceof Shutdownable)
+                {
+                    ((Shutdownable) executor).shutdown();
+                    if (!((Shutdownable) executor).awaitTermination(Math.max(0, deadline - nanoTime()), NANOSECONDS))
+                        shutdown = false;
+                }
+                else
+                    throw new IllegalArgumentException(executor.toString());
+            }
+            catch (InterruptedException t)
+            {
+                throw new UncheckedInterruptedException(t);
+            }
+        }
+
+        return shutdown;
+    }
+
+    public static boolean shutdownThenWait(Iterable<?> executors, long timeout, TimeUnit unit)
+    {
+        long deadline = nanoTime() + unit.toNanos(timeout);
+
+        for (Object executor : executors)
+        {
+            if (executor instanceof ExecutorService) ((ExecutorService) executor).shutdown();
+            else if (executor instanceof Shutdownable) ((Shutdownable) executor).shutdown();
+            else throw new IllegalArgumentException(executor.toString());
+        }
+
+        for (Object executor : executors)
+        {
+            try
+            {
+                if (executor instanceof ExecutorService)
+                {
+                    if (!((ExecutorService) executor).awaitTermination(Math.max(0, deadline - nanoTime()), NANOSECONDS))
+                        return false;
+                }
+                else if (executor instanceof Shutdownable)
+                {
+                    if (!((Shutdownable) executor).awaitTermination(Math.max(0, deadline - nanoTime()), NANOSECONDS))
+                        return false;
+                }
+                else throw new IllegalArgumentException(executor.toString());
+            }
+            catch (InterruptedException t)
+            {
+                throw new IllegalStateException("Caught interrupt while shutting down " + executor, t);
+            }
+        }
+
+        return true;
+    }
+
     public static void shutdown(ExecutorService ... executors)
     {
         shutdown(Arrays.asList(executors));
@@ -112,7 +182,8 @@ public class ExecutorUtils
             }
             else if (executor instanceof Shutdownable)
             {
-                if (wait <= 0 || !((Shutdownable)executor).awaitTermination(wait, NANOSECONDS))
+                Shutdownable shutdownable = (Shutdownable) executor;
+                if (wait <= 0 ? !shutdownable.isTerminated() : !shutdownable.awaitTermination(wait, NANOSECONDS))
                     throw new TimeoutException(executor + " did not terminate on time");
             }
             else if (executor instanceof Thread)

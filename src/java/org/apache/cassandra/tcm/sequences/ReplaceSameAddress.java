@@ -29,21 +29,24 @@ import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.gms.Gossiper;
 import org.apache.cassandra.locator.EndpointsByReplica;
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.repair.autorepair.AutoRepairUtils;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.tcm.membership.EndpointLookup;
 import org.apache.cassandra.tcm.membership.NodeId;
+import org.apache.cassandra.tcm.ownership.DataPlacements;
 import org.apache.cassandra.tcm.ownership.MovementMap;
 
 public class ReplaceSameAddress
 {
     private static final Logger logger = LoggerFactory.getLogger(ReplaceSameAddress.class);
 
-    public static MovementMap movementMap(NodeId nodeId, ClusterMetadata metadata)
+    public static MovementMap movementMap(NodeId nodeId, DataPlacements placements, EndpointLookup endpointLookup)
     {
         MovementMap.Builder builder = MovementMap.builder();
-        InetAddressAndPort addr = metadata.directory.endpoint(nodeId);
-        metadata.placements.forEach((params, placement) -> {
+        InetAddressAndPort addr = endpointLookup.endpoint(nodeId);
+        placements.forEach((params, placement) -> {
             EndpointsByReplica.Builder sources = new EndpointsByReplica.Builder();
             placement.reads.byEndpoint().get(addr).forEach(destination -> {
                 placement.reads.forRange(destination.range()).forEach(potentialSource -> {
@@ -76,7 +79,7 @@ public class ReplaceSameAddress
                                                                StorageService.INDEFINITE,
                                                                metadata,
                                                                metadata.directory.endpoint(nodeId),
-                                                               movementMap(nodeId, metadata),
+                                                               movementMap(nodeId, metadata.placements(), metadata.directory),
                                                                null);
 
             if (!dataAvailable)
@@ -93,7 +96,11 @@ public class ReplaceSameAddress
             StreamSupport.stream(ColumnFamilyStore.all().spliterator(), false)
                          .filter(cfs -> Schema.instance.getUserKeyspaces().names().contains(cfs.keyspace.getName()))
                          .forEach(cfs -> cfs.indexManager.executePreJoinTasksBlocking(true));
+            BootstrapAndReplace.gossipStateToNormal(metadata, metadata.myNodeId());
             Gossiper.instance.mergeNodeToGossip(metadata.myNodeId(), metadata);
+
+            // this node might have just bootstrapped; check if we should run repair immediately
+            AutoRepairUtils.runRepairOnNewlyBootstrappedNodeIfEnabled();
         }
     }
 }

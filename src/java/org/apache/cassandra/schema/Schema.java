@@ -26,11 +26,12 @@ import java.util.function.Supplier;
 
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableSet;
-import org.apache.commons.lang3.ObjectUtils;
+
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.db.virtual.VirtualKeyspaceRegistry;
@@ -41,6 +42,7 @@ import org.apache.cassandra.exceptions.SyntaxException;
 import org.apache.cassandra.exceptions.UnauthorizedException;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.locator.LocalStrategy;
+import org.apache.cassandra.service.accord.AccordKeyspace;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.tcm.transformations.AlterSchema;
@@ -73,10 +75,14 @@ public final class Schema implements SchemaProvider
 
     private static Schema initialize()
     {
-        Keyspaces initialLocal = ((FORCE_LOAD_LOCAL_KEYSPACES || isDaemonInitialized() || isToolInitialized()))
-                                 ? Keyspaces.of(SchemaKeyspace.metadata(),
-                                                SystemKeyspace.metadata())
-                                 : Keyspaces.NONE;
+        Keyspaces initialLocal = Keyspaces.NONE;
+
+        if (FORCE_LOAD_LOCAL_KEYSPACES || isDaemonInitialized() || isToolInitialized())
+        {
+            initialLocal = Keyspaces.of(SchemaKeyspace.metadata(), SystemKeyspace.metadata());
+            initialLocal = DatabaseDescriptor.getAccordTransactionsEnabled() ? initialLocal.with(AccordKeyspace.metadata()) : initialLocal;
+        }
+
         Schema schema = new Schema(initialLocal);
         for (KeyspaceMetadata ks : schema.localKeyspaces)
             schema.localKeyspaceInstances.put(ks.name, new LazyVariable<>(() -> Keyspace.forSchema(ks.name, schema)));
@@ -135,7 +141,10 @@ public final class Schema implements SchemaProvider
         if (SchemaConstants.isVirtualSystemKeyspace(keyspaceName))
             return null;
         else if (SchemaConstants.isLocalSystemKeyspace(keyspaceName))
-            return localKeyspaceInstances.get(keyspaceName).get();
+        {
+            Supplier<Keyspace> supplier = localKeyspaceInstances.get(keyspaceName);
+            return supplier == null ? null : supplier.get();
+        }
         else
             return ClusterMetadata.current().schema.getKeyspace(keyspaceName);
     }
@@ -233,8 +242,9 @@ public final class Schema implements SchemaProvider
     public Iterable<TableMetadata> getTablesAndViews(String keyspaceName)
     {
         Preconditions.checkNotNull(keyspaceName);
-        KeyspaceMetadata ksm = ObjectUtils.getFirstNonNull(() -> distributedKeyspaces().getNullable(keyspaceName),
-                                                           () -> localKeyspaces.getNullable(keyspaceName));
+        KeyspaceMetadata ksm = distributedKeyspaces().getNullable(keyspaceName);
+        if (ksm == null)
+            ksm = localKeyspaces.getNullable(keyspaceName);
         Preconditions.checkNotNull(ksm, "Keyspace %s not found", keyspaceName);
         return ksm.tablesAndViews();
     }
@@ -270,10 +280,15 @@ public final class Schema implements SchemaProvider
     @Override
     public TableMetadata getTableMetadata(TableId id)
     {
-        return ObjectUtils.getFirstNonNull(() -> localKeyspaces.getTableOrViewNullable(id),
-                                           () -> distributedKeyspaces().getTableOrViewNullable(id),
-                                           () -> VirtualKeyspaceRegistry.instance.getTableMetadataNullable(id));
+        TableMetadata metadata = localKeyspaces.getTableOrViewNullable(id);
+        if (metadata != null)
+            return metadata;
 
+        metadata = distributedKeyspaces().getTableOrViewNullable(id);
+        if (metadata != null)
+            return metadata;
+
+        return VirtualKeyspaceRegistry.instance.getTableMetadataNullable(id);
     }
 
     public TableMetadata getTableMetadata(Descriptor descriptor)
@@ -289,7 +304,7 @@ public final class Schema implements SchemaProvider
         // result of this execution can be either a complete failure/timeout, or a success, but together with a log of
         // operations that have to be applied before we can do anything
         return ClusterMetadataService.instance()
-                                     .commit(new AlterSchema(transformation, this),
+                                     .commit(new AlterSchema(transformation),
                                              (metadata) -> metadata,
                                              (code, reason) -> {
                                                  switch (code)

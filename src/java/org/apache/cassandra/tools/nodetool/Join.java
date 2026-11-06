@@ -17,16 +17,17 @@
  */
 package org.apache.cassandra.tools.nodetool;
 
-import static com.google.common.base.Preconditions.checkState;
-import io.airlift.airline.Command;
-
 import java.io.IOException;
 
 import org.apache.cassandra.tools.NodeProbe;
-import org.apache.cassandra.tools.NodeTool.NodeToolCmd;
+
+import picocli.CommandLine.Command;
+
+import static com.google.common.base.Preconditions.checkState;
+
 
 @Command(name = "join", description = "Join the ring")
-public class Join extends NodeToolCmd
+public class Join extends AbstractCommand
 {
     @Override
     public void execute(NodeProbe probe)

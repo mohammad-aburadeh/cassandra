@@ -29,11 +29,17 @@ import javax.net.ssl.SSLSession;
 
 import com.google.common.collect.ImmutableMap;
 
-import org.apache.cassandra.transport.TlsTestUtils;
-import org.apache.cassandra.utils.concurrent.Condition;
 import org.junit.Assert;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+
+import org.apache.cassandra.config.EncryptionOptions;
+import org.apache.cassandra.distributed.Cluster;
+import org.apache.cassandra.exceptions.ConfigurationException;
+import org.apache.cassandra.security.ISslContextFactory;
+import org.apache.cassandra.security.SSLFactory;
+import org.apache.cassandra.transport.TlsTestUtils;
+import org.apache.cassandra.utils.concurrent.Condition;
 
 import io.netty.bootstrap.Bootstrap;
 import io.netty.buffer.ByteBuf;
@@ -49,14 +55,9 @@ import io.netty.handler.codec.ByteToMessageDecoder;
 import io.netty.handler.ssl.SslContext;
 import io.netty.handler.ssl.SslHandler;
 import io.netty.util.concurrent.FutureListener;
-import org.apache.cassandra.config.EncryptionOptions;
-import org.apache.cassandra.distributed.Cluster;
-import org.apache.cassandra.exceptions.ConfigurationException;
-import org.apache.cassandra.security.ISslContextFactory;
-import org.apache.cassandra.security.SSLFactory;
 
 import static java.util.concurrent.TimeUnit.SECONDS;
-import static org.apache.cassandra.config.EncryptionOptions.ClientAuth.REQUIRED;
+import static org.apache.cassandra.config.EncryptionOptions.ClientEncryptionOptions.ClientAuth.REQUIRED;
 import static org.apache.cassandra.distributed.test.AbstractEncryptionOptionsImpl.ConnectResult.CONNECTING;
 import static org.apache.cassandra.distributed.test.AbstractEncryptionOptionsImpl.ConnectResult.UNINITIALIZED;
 import static org.apache.cassandra.utils.concurrent.Condition.newOneTimeCondition;
@@ -70,19 +71,19 @@ public class AbstractEncryptionOptionsImpl extends TestBaseImpl
     final static String validTrustStorePassword = TlsTestUtils.SERVER_TRUSTSTORE_PASSWORD;
 
     // Base configuration map for a valid keystore that can be opened
-    final static Map<String,Object> validKeystore = ImmutableMap.of("keystore", validKeyStorePath,
-                                                                    "keystore_password", validKeyStorePassword,
-                                                                    "truststore", validTrustStorePath,
-                                                                    "truststore_password", validTrustStorePassword);
+    protected final static Map<String,Object> validFileBasedKeystores = ImmutableMap.of("keystore", validKeyStorePath,
+                                                                                        "keystore_password", validKeyStorePassword,
+                                                                                        "truststore", validTrustStorePath,
+                                                                                        "truststore_password", validTrustStorePassword);
 
     // Configuration with a valid keystore, but an unknown protocol
     final static Map<String,Object> nonExistantProtocol = ImmutableMap.<String,Object>builder()
-                                                                           .putAll(validKeystore)
+                                                                           .putAll(validFileBasedKeystores)
                                                                            .put("accepted_protocols", Collections.singletonList("NoProtocolIKnow"))
                                                                            .build();
     // Configuration with a valid keystore, but an unknown cipher suite
     final static Map<String,Object> nonExistantCipher = ImmutableMap.<String,Object>builder()
-                                                                           .putAll(validKeystore)
+                                                                           .putAll(validFileBasedKeystores)
                                                                            .put("cipher_suites", Collections.singletonList("NoCipherIKnow"))
                                                                            .build();
 
@@ -118,10 +119,13 @@ public class AbstractEncryptionOptionsImpl extends TestBaseImpl
         final int port;
         final List<String> acceptedProtocols;
         final List<String> cipherSuites;
-        final EncryptionOptions encryptionOptions = new EncryptionOptions()
-                                                    .withEnabled(true)
-                                                    .withKeyStore(validKeyStorePath).withKeyStorePassword(validKeyStorePassword)
-                                                    .withTrustStore(validTrustStorePath).withTrustStorePassword(validTrustStorePassword);
+        final EncryptionOptions.ClientEncryptionOptions encryptionOptions = new EncryptionOptions.ClientEncryptionOptions.Builder()
+                                                                            .withEnabled(true)
+                                                                            .withKeyStore(validKeyStorePath)
+                                                                            .withKeyStorePassword(validKeyStorePassword)
+                                                                            .withTrustStore(validTrustStorePath)
+                                                                            .withTrustStorePassword(validTrustStorePassword)
+                                                                            .build();
         private Throwable lastThrowable;
         private String lastProtocol;
         private String lastCipher;
@@ -202,7 +206,7 @@ public class AbstractEncryptionOptionsImpl extends TestBaseImpl
             setProtocolAndCipher(null, null);
 
             SslContext sslContext = SSLFactory.getOrCreateSslContext(
-            encryptionOptions.withAcceptedProtocols(acceptedProtocols).withCipherSuites(cipherSuites),
+            new EncryptionOptions.ClientEncryptionOptions.Builder(encryptionOptions).withAcceptedProtocols(acceptedProtocols).withCipherSuites(cipherSuites).build(),
             REQUIRED, ISslContextFactory.SocketType.CLIENT, "test");
 
             EventLoopGroup workerGroup = new NioEventLoopGroup();
@@ -340,7 +344,7 @@ public class AbstractEncryptionOptionsImpl extends TestBaseImpl
     }
 
     /* Provde the cluster cannot start with the configured options */
-    void assertCannotStartDueToConfigurationException(Cluster cluster)
+    protected void assertCannotStartDueToConfigurationException(Cluster cluster)
     {
         Throwable tr = null;
         try

@@ -22,13 +22,15 @@ import java.util.List;
 
 import org.apache.cassandra.cql3.AssignmentTestable;
 import org.apache.cassandra.cql3.ColumnSpecification;
-import org.apache.cassandra.cql3.QueryOptions;
+import org.apache.cassandra.cql3.FunctionContext;
 import org.apache.cassandra.cql3.VariableSpecifications;
 import org.apache.cassandra.cql3.functions.Function;
 import org.apache.cassandra.db.marshal.AbstractType;
+import org.apache.cassandra.db.marshal.ByteArrayAccessor;
 import org.apache.cassandra.db.marshal.MultiElementType;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.serializers.MarshalException;
+import org.apache.cassandra.utils.ByteArrayUtil;
 import org.apache.cassandra.utils.ByteBufferUtil;
 
 /**
@@ -40,7 +42,7 @@ public final class Marker extends Term.NonTerminal
     /**
      * The index of the bind variable within the query options.
      * <p>When a query is executed the value of this placeholder is retrieved from the query options values using
-     * the bindIndex. (see {@link Marker#bind(QueryOptions)}</p>
+     * the bindIndex. (see {@link Term#bind(FunctionContext)}</p>
      */
     private final int bindIndex;
 
@@ -53,9 +55,9 @@ public final class Marker extends Term.NonTerminal
     }
 
     @Override
-    public void collectMarkerSpecification(VariableSpecifications boundNames)
+    public void collectMarkerSpecification(VariableSpecifications boundNames, Object owner)
     {
-        boundNames.add(bindIndex, receiver);
+        boundNames.add(bindIndex, receiver, owner);
     }
 
     @Override
@@ -70,11 +72,11 @@ public final class Marker extends Term.NonTerminal
     }
 
     @Override
-    public Term.Terminal bind(QueryOptions options) throws InvalidRequestException
+    public Term.Terminal bind(FunctionContext context) throws InvalidRequestException
     {
         try
         {
-            ByteBuffer bytes = options.getValues().get(bindIndex);
+            ByteBuffer bytes = context.options().getValues().get(bindIndex);
             if (bytes == null)
                 return null;
 
@@ -90,6 +92,67 @@ public final class Marker extends Term.NonTerminal
         catch (MarshalException e)
         {
             throw new InvalidRequestException(e.getMessage(), e);
+        }
+    }
+
+    // an optimized version without allocating interim Terminal objects
+    @Override
+    public ByteBuffer bindAndGet(FunctionContext context)
+    {
+        try
+        {
+            ByteBuffer bytes = context.options().getValue(bindIndex);
+            if (bytes == null)
+                return null;
+
+            if (bytes == ByteBufferUtil.UNSET_BYTE_BUFFER)
+                return ByteBufferUtil.UNSET_BYTE_BUFFER;
+
+            if (receiver.type instanceof MultiElementType<?>)
+            {
+                return MultiElements.Value.fromSerialized(bytes, (MultiElementType<?>) receiver.type).get();
+            }
+
+            receiver.type.validate(bytes);
+            return bytes;
+        }
+        catch (MarshalException e)
+        {
+            throw new InvalidRequestException(e.getMessage(), e);
+        }
+    }
+
+    public boolean isByteArrayGetSupported(FunctionContext context)
+    {
+        return context.options().isByteArrayValuesGetSupported();
+    }
+
+    /*
+       Same logic as bind() but it returns byte[] instead of ByteBuffer and there is no Value wrapper usage
+     */
+    @Override
+    public byte[] bindAndGetByteArray(FunctionContext context) throws InvalidRequestException
+    {
+        try
+        {
+            byte[] bytes = context.options().getByteArrayValues()[bindIndex];
+            if (bytes == null)
+                return null;
+
+            if (bytes == ByteArrayUtil.UNSET_BYTE_ARRAY)
+                return ByteArrayUtil.UNSET_BYTE_ARRAY;
+
+            if (receiver.type instanceof MultiElementType<?>)
+            {
+                MultiElementType<?> type = (MultiElementType<?>) receiver.type;
+                return type.pack(type.filterSortAndValidateElementsFromArrays(type.unpack(bytes)), ByteArrayAccessor.instance);
+            }
+            receiver.type.validate(bytes, ByteArrayAccessor.instance);
+            return bytes;
+        }
+        catch (MarshalException e)
+        {
+            throw new InvalidRequestException(e.getMessage());
         }
     }
 

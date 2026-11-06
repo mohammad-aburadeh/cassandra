@@ -17,39 +17,57 @@
  */
 package org.apache.cassandra.tools.nodetool;
 
-import java.util.List;
-
-import io.airlift.airline.Arguments;
-import io.airlift.airline.Command;
-
 import org.apache.cassandra.tools.NodeProbe;
-import org.apache.cassandra.tools.NodeTool.NodeToolCmd;
 
-@Command(name = "removenode", description = "Show status of current node removal, abort removal or remove provided ID")
-public class RemoveNode extends NodeToolCmd
+import picocli.CommandLine.Command;
+import picocli.CommandLine.Mixin;
+import picocli.CommandLine.Option;
+import picocli.CommandLine.Parameters;
+
+import static com.google.common.base.Preconditions.checkArgument;
+
+@Command(name = "removenode",
+         description = "Show status of current node removal, abort removal or remove provided ID",
+         subcommands = { RemoveNode.Status.class })
+public class RemoveNode extends AbstractCommand
 {
-    @Arguments(title = "remove_operation", usage = "<status>|<abort> <ID>|<ID>|<ID> --force", description = "Show status of current node removal, abort removal, or remove provided ID", required = true)
-    private List<String> removeOperation = null;
+    @Parameters(paramLabel = "nodeId", description = "The ID of the node to remove", arity = "0..1")
+    private String nodeId;
+
+    @Option(names = { "--force" }, description = "Force node removal")
+    private boolean force = false;
 
     @Override
     public void execute(NodeProbe probe)
     {
-        switch (removeOperation.get(0))
+        // In order the picocli to parse the subcommand correctly, we need to check the nodeId here, or use @ArgGroup
+        checkArgument(nodeId != null, "nodeId is required");
+        probe.removeNode(nodeId, force);
+    }
+
+    @Command(name = "abortremovenode", description = "Abort a removenode command")
+    public static class Abort extends AbstractCommand
+    {
+        @Option(paramLabel = "nodeId", names = { "--node" }, description = "The node being removed")
+        private String nodeId;
+
+        public void execute(NodeProbe probe)
         {
-            case "status":
-                probe.output().out.println("RemovalStatus: " + probe.getRemovalStatus(printPort));
-                break;
-            case "force":
-                throw new IllegalArgumentException("Can't force a nodetool removenode. Instead abort the ongoing removenode and retry.");
-            case "abort":
-                if (removeOperation.size() < 2)
-                    probe.output().err.print("Abort requires the node id to abort the removal for.");
-                probe.getCMSOperationsProxy().cancelInProgressSequences(removeOperation.get(1), "REMOVE");
-                break;
-            default:
-                boolean force = removeOperation.size() > 1 && removeOperation.get(1).equals("--force");
-                probe.removeNode(removeOperation.get(0), force);
-                break;
+            checkArgument(nodeId != null, "nodeId is required");
+            probe.abortRemoveNode(nodeId);
+        }
+    }
+
+    @Command(name = "status", description = "Show status of the current node removal operation")
+    public static class Status extends AbstractCommand
+    {
+        @Mixin
+        private PrintPortMixin printPortMixin = new PrintPortMixin();
+
+        @Override
+        public void execute(NodeProbe probe)
+        {
+            probe.output().out.println("RemovalStatus: " + probe.getRemovalStatus(printPortMixin.printPort));
         }
     }
 }

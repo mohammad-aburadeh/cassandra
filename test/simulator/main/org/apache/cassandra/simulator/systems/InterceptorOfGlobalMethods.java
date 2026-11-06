@@ -26,6 +26,10 @@ import java.util.function.LongConsumer;
 import java.util.function.ToIntFunction;
 
 import net.openhft.chronicle.core.util.WeakIdentityHashMap;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
 import org.apache.cassandra.simulator.systems.InterceptedWait.CaptureSites;
 import org.apache.cassandra.utils.Clock;
 import org.apache.cassandra.utils.Closeable;
@@ -40,7 +44,7 @@ import static org.apache.cassandra.utils.Shared.Recursive.INTERFACES;
 import static org.apache.cassandra.utils.Shared.Scope.SIMULATION;
 
 @SuppressWarnings("unused")
-@Shared(scope = SIMULATION, inner = INTERFACES)
+@Shared(scope = SIMULATION, ancestors = INTERFACES)
 public interface InterceptorOfGlobalMethods extends InterceptorOfSystemMethods, Closeable
 {
     Semaphore newSemaphore(int count);
@@ -377,6 +381,16 @@ public interface InterceptorOfGlobalMethods extends InterceptorOfSystemMethods, 
     @SuppressWarnings("unused")
     public static class Global
     {
+        private static class LoggerHandle
+        {
+            private static final Logger logger = LoggerFactory.getLogger(Global.class);
+        }
+
+        private static Logger logger()
+        {
+            return LoggerHandle.logger;
+        }
+
         private static InterceptorOfGlobalMethods methods;
 
         public static WaitQueue newWaitQueue()
@@ -426,8 +440,7 @@ public interface InterceptorOfGlobalMethods extends InterceptorOfSystemMethods, 
 
         public static void uncaughtException(Thread thread, Throwable throwable)
         {
-            System.err.println(thread);
-            throwable.printStackTrace(System.err);
+            logger().error("Exception in thread {}", thread, throwable);
             methods.uncaughtException(thread, throwable);
         }
 
@@ -480,6 +493,11 @@ public interface InterceptorOfGlobalMethods extends InterceptorOfSystemMethods, 
             this.nextId = nextId;
         }
 
+        /**
+         * As {@link #saved} is not thread safe, we want to preserve weak reference semantics. If we want to gracefully
+         * support virtual threads at some point, we need to use a locking mechanism other than synchronized, since that 
+         * may introduce the risk of deadlock when virtual threads block on held monitors and won't release.
+         */
         public synchronized int applyAsInt(Object value)
         {
             Integer id = saved.get(value);
@@ -491,5 +509,4 @@ public interface InterceptorOfGlobalMethods extends InterceptorOfSystemMethods, 
             return id;
         }
     }
-
 }

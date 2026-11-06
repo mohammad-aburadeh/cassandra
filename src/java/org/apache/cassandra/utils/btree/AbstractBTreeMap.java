@@ -18,23 +18,28 @@
 
 package org.apache.cassandra.utils.btree;
 
+import java.util.AbstractCollection;
 import java.util.AbstractMap;
+import java.util.Collection;
 import java.util.Comparator;
 import java.util.Iterator;
 import java.util.Map;
+import java.util.NavigableSet;
 import java.util.Set;
 
-import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.Iterators;
 
 public abstract class AbstractBTreeMap<K, V> extends AbstractMap<K, V>
 {
     protected final Object[] tree;
     protected final KeyComparator<K, V> comparator;
+    protected final AsymmetricKeyComparator<K> asymmetricComparator;
 
-    protected AbstractBTreeMap(Object[] tree, KeyComparator<K, V> comparator)
+    protected AbstractBTreeMap(Object[] tree, KeyComparator<K, V> comparator, AsymmetricKeyComparator<K> asymmetricComparator)
     {
         this.tree = tree;
         this.comparator = comparator;
+        this.asymmetricComparator = asymmetricComparator;
     }
 
     /**
@@ -90,28 +95,42 @@ public abstract class AbstractBTreeMap<K, V> extends AbstractMap<K, V>
     {
         if (key == null)
             throw new NullPointerException();
-        Entry<K, V> entry = BTree.find(tree, comparator, new Entry<>((K)key, null));
+        Entry<K, V> entry = (Entry<K, V>) BTree.find(tree, asymmetricComparator, key);
         if (entry != null)
             return entry.getValue();
         return null;
     }
 
-    private Set<K> keySet = null;
+    private NavigableSet<K> keySet = null;
     @Override
-    public Set<K> keySet()
+    public NavigableSet<K> keySet()
     {
         if (keySet == null)
             keySet = BTreeSet.wrap(BTree.transformAndFilter(tree, (entry) -> ((Map.Entry<K, V>)entry).getKey()), comparator.keyComparator);
         return keySet;
     }
 
+    /**
+     * This method, according to the contract of {@link Map#values()}, returns a collection backed by the map. It also
+     * closely mirrors {@link AbstractMap#values()}, which returns an {@link AbstractCollection}.
+     */
     @Override
-    public Set<V> values()
+    public Collection<V> values()
     {
-        ImmutableSet.Builder<V> b = ImmutableSet.builder();
-        for (Map.Entry<K, V> e : entrySet())
-            b.add(e.getValue());
-        return b.build();
+        return new AbstractCollection<>()
+        {
+            @Override
+            public Iterator<V> iterator()
+            {
+                return Iterators.transform(BTree.<Entry<K, V>>iterator(tree), Entry::getValue);
+            }
+
+            @Override
+            public int size()
+            {
+                return AbstractBTreeMap.this.size();
+            }
+        };
     }
 
     @Override
@@ -127,7 +146,6 @@ public abstract class AbstractBTreeMap<K, V> extends AbstractMap<K, V>
     public void clear() { throw new UnsupportedOperationException(); }
     public Map.Entry<K, V> pollFirstEntry() { throw new UnsupportedOperationException(); }
     public Map.Entry<K, V> pollLastEntry() { throw new UnsupportedOperationException(); }
-
     protected static class KeyComparator<K, V> implements Comparator<Map.Entry<K, V>>
     {
         protected final Comparator<K> keyComparator;
@@ -141,6 +159,22 @@ public abstract class AbstractBTreeMap<K, V> extends AbstractMap<K, V>
         public int compare(Map.Entry<K, V> o1, Map.Entry<K, V> o2)
         {
             return keyComparator.compare(o1.getKey(), o2.getKey());
+        }
+    }
+
+    protected static class AsymmetricKeyComparator<K> implements Comparator<Object>
+    {
+        protected final Comparator<K> keyComparator;
+
+        protected AsymmetricKeyComparator(Comparator<K> keyComparator)
+        {
+            this.keyComparator = keyComparator;
+        }
+
+        @Override
+        public int compare(Object o1, Object o2)
+        {
+            return keyComparator.compare(((Map.Entry<K, ?>)o1).getKey(), (K)o2);
         }
     }
 

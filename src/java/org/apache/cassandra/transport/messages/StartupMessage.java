@@ -20,14 +20,21 @@ package org.apache.cassandra.transport.messages;
 import java.util.HashMap;
 import java.util.Map;
 
-import io.netty.buffer.ByteBuf;
-
 import org.apache.cassandra.auth.IAuthenticator;
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.db.guardrails.Guardrails;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.service.QueryState;
-import org.apache.cassandra.transport.*;
+import org.apache.cassandra.transport.CBUtil;
+import org.apache.cassandra.transport.Compressor;
+import org.apache.cassandra.transport.Dispatcher;
+import org.apache.cassandra.transport.Message;
+import org.apache.cassandra.transport.ProtocolException;
+import org.apache.cassandra.transport.ProtocolVersion;
+import org.apache.cassandra.transport.ServerConnection;
 import org.apache.cassandra.utils.CassandraVersion;
+
+import io.netty.buffer.ByteBuf;
 
 import static org.apache.cassandra.utils.LocalizeString.toLowerCaseLocalized;
 import static org.apache.cassandra.utils.LocalizeString.toUpperCaseLocalized;
@@ -44,6 +51,7 @@ public class StartupMessage extends Message.Request
     public static final String DRIVER_NAME = "DRIVER_NAME";
     public static final String DRIVER_VERSION = "DRIVER_VERSION";
     public static final String THROW_ON_OVERLOAD = "THROW_ON_OVERLOAD";
+    public static final String PAGE_UNIT = "PAGE_UNIT";
 
     public static final Message.Codec<StartupMessage> codec = new Message.Codec<StartupMessage>()
     {
@@ -118,11 +126,14 @@ public class StartupMessage extends Message.Request
         ClientState clientState = state.getClientState();
         clientState.setClientOptions(options);
         String driverName = options.get(DRIVER_NAME);
+        String driverVersion = options.get(DRIVER_VERSION);
         if (null != driverName)
         {
             clientState.setDriverName(driverName);
-            clientState.setDriverVersion(options.get(DRIVER_VERSION));
+            clientState.setDriverVersion(driverVersion);
         }
+
+        Guardrails.minimumClientDriverVersion.guard(driverName, driverVersion, clientState);
 
         IAuthenticator authenticator = DatabaseDescriptor.getAuthenticator();
         if (authenticator.requireAuthentication())

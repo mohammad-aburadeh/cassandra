@@ -28,16 +28,21 @@ import java.util.Map;
 import java.util.TreeMap;
 import java.util.UUID;
 import java.util.function.Function;
-import java.util.stream.Collectors;
 
 import com.vdurmont.semver4j.Semver;
+
+import org.apache.cassandra.config.AccordConfig;
 import org.apache.cassandra.config.CassandraRelevantProperties;
+import org.apache.cassandra.config.OptionaldPositiveInt;
 import org.apache.cassandra.distributed.api.Feature;
 import org.apache.cassandra.distributed.api.IInstanceConfig;
 import org.apache.cassandra.distributed.shared.NetworkTopology;
 import org.apache.cassandra.distributed.upgrade.UpgradeTestBase;
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.locator.NetworkTopologyProximity;
 import org.apache.cassandra.locator.SimpleSeedProvider;
+
+import static org.apache.cassandra.config.CassandraRelevantProperties.DTEST_ACCORD_ENABLED;
 
 public class InstanceConfig implements IInstanceConfig
 {
@@ -72,6 +77,7 @@ public class InstanceConfig implements IInstanceConfig
                            String commitlog_directory,
                            String hints_directory,
                            String cdc_raw_directory,
+                           AccordConfig accord,
                            Collection<String> initial_token,
                            int storage_port,
                            int native_transport_port,
@@ -82,7 +88,7 @@ public class InstanceConfig implements IInstanceConfig
         this.hostId = new UUID(0x4000L, (1L << 63) | num); // deterministic hostId for simulator
         //TODO move away from magic strings in favor of constants
         this    .set("num_tokens", initial_token.size())
-                .set("initial_token", initial_token.stream().collect(Collectors.joining(",")))
+                .set("initial_token", String.join(",", initial_token))
                 .set("broadcast_address", broadcast_address)
                 .set("listen_address", listen_address)
                 .set("broadcast_rpc_address", broadcast_rpc_address)
@@ -92,6 +98,12 @@ public class InstanceConfig implements IInstanceConfig
                 .set("commitlog_directory", commitlog_directory)
                 .set("hints_directory", hints_directory)
                 .set("cdc_raw_directory", cdc_raw_directory)
+                .set("accord.enabled", accord.enabled)
+                .set("accord.journal_directory", accord.journal_directory)
+                .set("accord.queue_shard_count", accord.queue_shard_count.toString())
+                .set("accord.command_store_shard_count", accord.command_store_shard_count.toString())
+                .set("accord.expire_txn", accord.expire_txn)
+                .set("accord.enable_virtual_debug_only_keyspace", "true")
                 .set("partitioner", "org.apache.cassandra.dht.Murmur3Partitioner")
                 .set("start_native_transport", true)
                 .set("concurrent_writes", 2)
@@ -105,10 +117,13 @@ public class InstanceConfig implements IInstanceConfig
                 .set("commitlog_sync_period_in_ms", 10000)
                 .set("storage_port", storage_port)
                 .set("native_transport_port", native_transport_port)
-                .set("endpoint_snitch", DistributedTestSnitch.class.getName())
+                .set("initial_location_provider", DistributedTestInitialLocationProvider.class.getName())
+                .set("node_proximity", NetworkTopologyProximity.class.getName())
                 .set("seed_provider", new ParameterizedClass(SimpleSeedProvider.class.getName(),
                         Collections.singletonMap("seeds", seedIp + ':' + seedPort)))
                 .set("discovery_timeout", "3s")
+                // commit can race with TCM log shutdown; small timeout prevents timeout of enclosing shutdown action
+                .set("cms_commit_retry_max_delay", "2s")
                 // required settings for dtest functionality
                 .set("diagnostic_events_enabled", true)
                 .set("auto_bootstrap", false)
@@ -137,6 +152,10 @@ public class InstanceConfig implements IInstanceConfig
                 .set("memtable_allocation_type", "offheap_objects")
 
                 .set("commitlog_disk_access_mode", "auto")
+
+                .set("cursor_compaction_enabled", "true")
+
+                .set("background_write_disk_access_mode", "direct")
 
                 .set("trickle_fsync", "true")
 
@@ -184,7 +203,7 @@ public class InstanceConfig implements IInstanceConfig
     @Override
     public InetSocketAddress broadcastAddress()
     {
-        return DistributedTestSnitch.fromCassandraInetAddressAndPort(getBroadcastAddressAndPort());
+        return TestEndpointCache.fromCassandraInetAddressAndPort(getBroadcastAddressAndPort());
     }
 
     public void unsetBroadcastAddressAndPort()
@@ -314,6 +333,11 @@ public class InstanceConfig implements IInstanceConfig
                                           int datadirCount)
     {
         int seedNode = provisionStrategy.seedNodeNum();
+        AccordConfig accordConfig = new AccordConfig();
+        accordConfig.enabled = DTEST_ACCORD_ENABLED.getBoolean();
+        accordConfig.journal_directory = String.format("%s/node%d/accord_journal", root, nodeNum);
+        accordConfig.queue_shard_count = new OptionaldPositiveInt(2);
+        accordConfig.command_store_shard_count = new OptionaldPositiveInt(4);
         return new InstanceConfig(nodeNum,
                                   networkTopology,
                                   provisionStrategy.ipAddress(nodeNum),
@@ -327,6 +351,7 @@ public class InstanceConfig implements IInstanceConfig
                                   String.format("%s/node%d/commitlog", root, nodeNum),
                                   String.format("%s/node%d/hints", root, nodeNum),
                                   String.format("%s/node%d/cdc", root, nodeNum),
+                                  accordConfig,
                                   tokens,
                                   provisionStrategy.storagePort(nodeNum),
                                   provisionStrategy.nativeTransportPort(nodeNum),
@@ -345,12 +370,16 @@ public class InstanceConfig implements IInstanceConfig
     public InstanceConfig forVersion(Semver version)
     {
         // Versions before 4.0 need to set 'seed_provider' without specifying the port
-        if (UpgradeTestBase.v40.compareTo(version) < 0)
+        // Versions before 5.0 need to set 'endpoint_snitch', not initial_location_provider + node_proximity
+        if (version.compareTo(UpgradeTestBase.v60) >= 0)
             return this;
-        else
-            return new InstanceConfig(this)
-                            .set("seed_provider", new ParameterizedClass(SimpleSeedProvider.class.getName(),
-                                                                         Collections.singletonMap("seeds", "127.0.0.1")));
+
+        InstanceConfig config = new InstanceConfig(this);
+        config.remove("initial_location_provider");
+        config.remove("node_proximity");
+        config.set("endpoint_snitch", "org.apache.cassandra.distributed.impl.DistributedTestSnitch");
+
+        return config;
     }
 
     public String toString()

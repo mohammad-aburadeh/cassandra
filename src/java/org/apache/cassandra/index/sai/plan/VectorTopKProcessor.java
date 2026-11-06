@@ -23,9 +23,11 @@ import java.util.Comparator;
 import java.util.PriorityQueue;
 import java.util.TreeMap;
 import java.util.TreeSet;
+
 import javax.annotation.Nullable;
 
 import com.google.common.base.Preconditions;
+
 import org.apache.commons.lang3.tuple.Triple;
 
 import org.apache.cassandra.cql3.Operator;
@@ -33,6 +35,7 @@ import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.ReadCommand;
+import org.apache.cassandra.db.filter.IndexHints;
 import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.partitions.BasePartitionIterator;
 import org.apache.cassandra.db.partitions.PartitionIterator;
@@ -85,7 +88,7 @@ public class VectorTopKProcessor
      * Filter given partitions and keep the rows with the highest scores. In case of {@link UnfilteredPartitionIterator},
      * all tombstones will be kept.
      */
-    public <U extends Unfiltered, R extends BaseRowIterator<U>, P extends BasePartitionIterator<R>> BasePartitionIterator<?> filter(P partitions)
+    public <U extends Unfiltered, R extends BaseRowIterator<U>, P extends BasePartitionIterator<R>> BasePartitionIterator<?> consumeSortByScoreAndTakeTopK(P partitions)
     {
         // priority queue ordered by score in ascending order
         PriorityQueue<Triple<PartitionInfo, Row, Float>> topK = new PriorityQueue<>(limit + 1, Comparator.comparing(Triple::getRight));
@@ -161,6 +164,53 @@ public class VectorTopKProcessor
         return 0;
     }
 
+    /**
+     * Filter given partitions and keep the rows with the highest scores. In case of {@link UnfilteredPartitionIterator},
+     * all tombstones will be kept.
+     */
+    public <U extends Unfiltered, R extends BaseRowIterator<U>, P extends BasePartitionIterator<R>> BasePartitionIterator<?> takeTopKThenSortByPrimaryKey(P partitions)
+    {
+        try (partitions)
+        {
+            TreeMap<PartitionInfo, TreeSet<Unfiltered>> unfilteredByPartition = new TreeMap<>(Comparator.comparing(pi -> pi.key));
+
+            int rowsMatched = 0;
+            while (rowsMatched < limit && partitions.hasNext())
+            {
+                try (BaseRowIterator<?> partitionRowIterator = partitions.next())
+                {
+                    rowsMatched += processSingleRowPartition(unfilteredByPartition, partitionRowIterator, limit - rowsMatched);
+                }
+            }
+
+            return new InMemoryUnfilteredPartitionIterator(command, unfilteredByPartition);
+        }
+    }
+
+    /**
+     * Processes a single partition, without scoring it.
+     */
+    private int processSingleRowPartition(TreeMap<PartitionInfo, TreeSet<Unfiltered>> unfilteredByPartition,
+                                          BaseRowIterator<?> partitionRowIterator,
+                                          int reamining)
+    {
+        if (!partitionRowIterator.hasNext())
+            return 0;
+
+        // Always include tombstones for coordinator. It relies on ReadCommand#withMetricsRecording to throw
+        // TombstoneOverwhelmingException to prevent OOM.
+        PartitionInfo partitionInfo = PartitionInfo.create(partitionRowIterator);
+        TreeSet<Unfiltered> map = unfilteredByPartition.computeIfAbsent(partitionInfo, k -> new TreeSet<>(command.metadata().comparator));
+        int added = 0;
+        while (partitionRowIterator.hasNext() && added < reamining)
+        {
+            Unfiltered unfiltered = partitionRowIterator.next();
+            map.add(unfiltered);
+            if (unfiltered.isRow())
+                added++;
+        }
+        return added;
+    }
 
     private Pair<StorageAttachedIndex, float[]> findTopKIndex()
     {
@@ -185,6 +235,7 @@ public class VectorTopKProcessor
         if (e.operator() != Operator.ANN)
             return null;
 
-        return sim.getBestIndexFor(e, StorageAttachedIndex.class).orElse(null);
+        IndexHints hints = command.rowFilter().indexHints;
+        return sim.getBestIndexFor(e, StorageAttachedIndex.class, hints).orElse(null);
     }
 }

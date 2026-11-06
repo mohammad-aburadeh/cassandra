@@ -19,8 +19,12 @@
 package org.apache.cassandra.db.memtable;
 
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiConsumer;
+import java.util.function.Supplier;
+
 import javax.annotation.concurrent.NotThreadSafe;
 
+import org.apache.cassandra.db.CellSourceIdentifier;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.RegularAndStaticColumns;
@@ -30,6 +34,7 @@ import org.apache.cassandra.db.partitions.Partition;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.db.rows.EncodingStats;
 import org.apache.cassandra.db.rows.UnfilteredSource;
+import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.index.transactions.UpdateTransaction;
 import org.apache.cassandra.io.sstable.format.SSTableWriter;
 import org.apache.cassandra.schema.TableMetadata;
@@ -52,7 +57,7 @@ import org.apache.cassandra.utils.concurrent.OpOrder;
  *
  * See Memtable_API.md for details on implementing and using alternative memtable implementations.
  */
-public interface Memtable extends Comparable<Memtable>, UnfilteredSource
+public interface Memtable extends Comparable<Memtable>, UnfilteredSource, CellSourceIdentifier
 {
     public static final long NO_MIN_TIMESTAMP = -1;
 
@@ -178,19 +183,67 @@ public interface Memtable extends Comparable<Memtable>, UnfilteredSource
 
     // Main write and read operations
 
+    default long put(PartitionUpdate update, UpdateTransaction indexer, OpOrder.Group opGroup)
+    {
+        return put(update, indexer, opGroup, false);
+    }
+
     /**
-     * Put new data in the memtable. This operation may block until enough memory is available in the memory pool.
+     * Put new data in the memtable. This does not wait for room in the memory pool; the memory limit is enforced
+     * once per write, in {@link #checkSpaceAndPut}, which is what a write starting a mutation calls
+     * (CASSANDRA-21019). Call this directly only for a nested write, see {@link #checkSpaceAndPut}.
      *
      * @param update the partition update, may be a new partition or an update to an existing one
      * @param indexer receives information about the update's effect
      * @param opGroup write operation group, used to permit the operation to complete if it is needed to complete a
      *                flush to free space.
+     * @param assumeMissing if true, the implementation MAY clone the key and attempt putIfAbsent without first
+     *                      looking for the keys' presence
      *
      * @return the smallest timestamp delta between corresponding rows from existing and update. A
      * timestamp delta being computed as the difference between the cells and DeletionTimes from any existing partition
      * and those in {@code update}. See CASSANDRA-7979.
      */
-    long put(PartitionUpdate update, UpdateTransaction indexer, OpOrder.Group opGroup);
+    long put(PartitionUpdate update, UpdateTransaction indexer, OpOrder.Group opGroup, boolean assumeMissing);
+
+    /**
+     * Whether this memtable guarantees that no more than {@code maxWriters} threads are inside {@link #put} at once,
+     * and therefore that no more than that many threads concurrently apply the update's effect to the {@code indexer}.
+     * Memtables that serialize writes per shard can return true when they have at most {@code maxWriters} shards.
+     * Indexes whose implementation has a limit on concurrent writers can skip their own bounding when this is true.
+     */
+    default boolean limitsConcurrentWritesTo(int maxWriters)
+    {
+        return false;
+    }
+
+    /**
+     * Enforce the memtable memory limit, then put the update in the memtable. This operation may block until
+     * enough memory is available in the memory pool. Use this for a write that starts a mutation on this
+     * memtable; an implementation that waits for pool room does so here and not in {@link #put}.
+     * <p>
+     * A nested write, that is a write made from within an already-started mutation on the same write context,
+     * calls {@link #put} instead and is not gated. An indexer runs under the base table's memtable-internal
+     * locks and must not wait there: parking holds those locks, and a writer queued behind them cannot be
+     * released by markBlocking(), so the write barrier of any concurrent flush in the process never completes
+     * (CASSANDRA-21019; Keyspace.writeOrder is one OpOrder shared by every table, so the flush need not be of
+     * this memtable). The limit was enforced when the enclosing mutation started, so nested writes may
+     * overshoot it. Nesting is identified by enterMemtableWrite() on {@link org.apache.cassandra.db.CassandraWriteContext}.
+     * <p>
+     * That covers the indexes that write to a table of their own, legacy 2i from
+     * {@code indexer.onInserted()}. An index that keeps its own structures instead, SAI, SASI and the Accord
+     * route index, reaches the pool through {@link #markExtraOnHeapUsed} rather than through a put, and that
+     * call never waits.
+     */
+    default long checkSpaceAndPut(PartitionUpdate update, UpdateTransaction indexer, OpOrder.Group opGroup, boolean assumeMissing)
+    {
+        return put(update, indexer, opGroup, assumeMissing);
+    }
+
+    default long checkSpaceAndPut(PartitionUpdate update, UpdateTransaction indexer, OpOrder.Group opGroup)
+    {
+        return checkSpaceAndPut(update, indexer, opGroup, false);
+    }
 
     // Read operations are provided by the UnfilteredSource interface.
 
@@ -272,23 +325,27 @@ public interface Memtable extends Comparable<Memtable>, UnfilteredSource
 
     /**
      * Adjust the used on-heap space by the given size (e.g. to reflect memory used by a non-table-based index).
-     * This operation may block until enough memory is available in the memory pool.
+     * This records the usage and returns; it does not wait for room, and so is safe to call from an indexer
+     * running under a memtable-internal lock, which is how SAI, SASI and the Accord route index all reach it.
+     * The recorded total drives cleaning; the memory limit is only enforced once per write, in
+     * {@link #checkSpaceAndPut} (CASSANDRA-21019). It takes no OpOrder.Group for that reason: an
+     * implementation has nothing to wait on, so it cannot park where markBlocking() could not release it.
      *
      * @param additionalSpace the number of allocated bytes
-     * @param opGroup write operation group, used to permit the operation to complete if it is needed to complete a
-     *                flush to free space.
      */
-    void markExtraOnHeapUsed(long additionalSpace, OpOrder.Group opGroup);
+    void markExtraOnHeapUsed(long additionalSpace);
 
     /**
      * Adjust the used off-heap space by the given size (e.g. to reflect memory used by a non-table-based index).
-     * This operation may block until enough memory is available in the memory pool.
+     * This records the usage and returns; it does not wait for room, and so is safe to call from an indexer
+     * running under a memtable-internal lock, which is how SAI, SASI and the Accord route index all reach it.
+     * The recorded total drives cleaning; the memory limit is only enforced once per write, in
+     * {@link #checkSpaceAndPut} (CASSANDRA-21019). It takes no OpOrder.Group for that reason: an
+     * implementation has nothing to wait on, so it cannot park where markBlocking() could not release it.
      *
      * @param additionalSpace the number of allocated bytes
-     * @param opGroup write operation group, used to permit the operation to complete if it is needed to complete a
-     *                flush to free space.
      */
-    void markExtraOffHeapUsed(long additionalSpace, OpOrder.Group opGroup);
+    void markExtraOffHeapUsed(long additionalSpace);
 
 
     // Flushing
@@ -362,6 +419,8 @@ public interface Memtable extends Comparable<Memtable>, UnfilteredSource
      */
     boolean accepts(OpOrder.Group opGroup, CommitLogPosition commitLogPosition);
 
+    long getMemtableId();
+
     /** Approximate commit log lower bound, <= getCommitLogLowerBound, used as a time stamp for ordering */
     CommitLogPosition getApproximateCommitLogLowerBound();
 
@@ -410,6 +469,12 @@ public interface Memtable extends Comparable<Memtable>, UnfilteredSource
         return shouldSwitch(reason, metadata());
     }
 
+    // returns null if already flushed
+    <T extends BiConsumer<Long, TableMetadata>> T ensureFlushListener(Object key, Supplier<T> factory);
+    boolean hasFlushListener();
+    void notifyFlushed();
+    long createdAtNanos();
+
     /**
      * Called when the table's metadata is updated. The memtable's metadata reference now points to the new version.
      * This will not be called if {@link #shouldSwitch } (SCHEMA_CHANGE) returns true, as the memtable will be swapped out
@@ -441,4 +506,9 @@ public interface Memtable extends Comparable<Memtable>, UnfilteredSource
             super(copy.segmentId, copy.position);
         }
     }
+
+   default Token lastToken()
+   {
+       throw new UnsupportedOperationException("lastToken is not supported");
+   }
 }

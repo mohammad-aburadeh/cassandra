@@ -22,6 +22,7 @@ import com.codahale.metrics.Counter;
 import com.codahale.metrics.Counting;
 import com.codahale.metrics.Histogram;
 import com.codahale.metrics.Snapshot;
+
 import org.assertj.core.api.AbstractObjectAssert;
 
 public class ExtendedAssertions
@@ -77,7 +78,7 @@ public class ExtendedAssertions
             isNotNull();
             Snapshot snapshot = actual.getSnapshot();
             if (snapshot.getMax() != expected)
-                throw failure("Expected max %d but given %d", expected, actual.getCount());
+                throw failure("Expected max %d but given %d", expected, snapshot.getMax());
             return this;
         }
     }

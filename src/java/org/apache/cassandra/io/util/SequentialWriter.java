@@ -20,13 +20,18 @@ package org.apache.cassandra.io.util;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
+import java.nio.file.OpenOption;
 import java.nio.file.StandardOpenOption;
+import java.util.Arrays;
+import java.util.LinkedHashSet;
+import java.util.Set;
 import java.util.function.LongConsumer;
 
 import org.apache.cassandra.io.FSReadError;
 import org.apache.cassandra.io.FSWriteError;
 import org.apache.cassandra.utils.SyncUtil;
 import org.apache.cassandra.utils.concurrent.Transactional;
+import org.apache.cassandra.utils.memory.MemoryUtil;
 
 import static org.apache.cassandra.utils.Throwables.merge;
 
@@ -56,8 +61,8 @@ public class SequentialWriter extends BufferedDataOutputStreamPlus implements Tr
 
     // whether to do trickling fsync() to avoid sudden bursts of dirty buffer flushing by kernel causing read
     // latency spikes
-    private final SequentialWriterOption option;
-    private int bytesSinceTrickleFsync = 0;
+    protected final SequentialWriterOption option;
+    private long bytesSinceTrickleFsync = 0;
 
     protected long lastFlushOffset;
 
@@ -77,7 +82,10 @@ public class SequentialWriter extends BufferedDataOutputStreamPlus implements Tr
 
             if (buffer != null)
             {
-                try { FileUtils.clean(buffer); }
+                try
+                {
+                    MemoryUtil.clean(buffer);
+                }
                 catch (Throwable t) { accumulate = merge(accumulate, t); }
                 buffer = null;
             }
@@ -105,25 +113,36 @@ public class SequentialWriter extends BufferedDataOutputStreamPlus implements Tr
     }
 
     // TODO: we should specify as a parameter if we permit an existing file or not
-    private static FileChannel openChannel(File file)
+    private static FileChannel openChannel(File file, OpenOption... extraOptions)
     {
         try
         {
+            Set<OpenOption> options = new LinkedHashSet<>(Arrays.asList(StandardOpenOption.READ, StandardOpenOption.WRITE));
+            options.addAll(Arrays.asList(extraOptions));
+
             if (file.exists())
             {
-                return FileChannel.open(file.toPath(), StandardOpenOption.READ, StandardOpenOption.WRITE);
+                return FileChannel.open(file.toPath(), options.toArray(OpenOption[]::new));
             }
             else
             {
-                FileChannel channel = FileChannel.open(file.toPath(), StandardOpenOption.READ, StandardOpenOption.WRITE, StandardOpenOption.CREATE_NEW);
+                options.add(StandardOpenOption.CREATE_NEW);
+                FileChannel channel = FileChannel.open(file.toPath(), options.toArray(OpenOption[]::new));
                 try
                 {
                     SyncUtil.trySyncDir(file.parent());
                 }
                 catch (Throwable t)
                 {
-                    try { channel.close(); }
-                    catch (Throwable t2) { t.addSuppressed(t2); }
+                    try
+                    {
+                        channel.close();
+                    }
+                    catch (Throwable t2)
+                    {
+                        t.addSuppressed(t2);
+                    }
+                    throw t;
                 }
                 return channel;
             }
@@ -163,13 +182,17 @@ public class SequentialWriter extends BufferedDataOutputStreamPlus implements Tr
      */
     public SequentialWriter(File file, SequentialWriterOption option, boolean strictFlushing)
     {
-        super(openChannel(file), option.allocateBuffer());
-        this.strictFlushing = strictFlushing;
-        this.fchannel = (FileChannel)channel;
+        this(file, option.allocateBuffer(), option, strictFlushing);
+    }
 
+    protected SequentialWriter(File file, ByteBuffer buffer, SequentialWriterOption option, boolean strictFlushing,
+                               OpenOption... extraOpenOptions)
+    {
+        super(openChannel(file, extraOpenOptions), buffer);
+        this.strictFlushing = strictFlushing;
+        this.fchannel = (FileChannel) this.channel;
         this.file = file;
         this.filePath = file.absolutePath();
-
         this.option = option;
     }
 

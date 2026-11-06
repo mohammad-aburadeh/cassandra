@@ -54,7 +54,7 @@ public class AlterTest extends CQLTester
         {
             createTable("CREATE TABLE %s (a int, b " + type + ", PRIMARY KEY (a));");
             alterTable("ALTER TABLE %s DROP b;");
-            assertInvalidMessage("Cannot re-add previously dropped column 'b' of type blob, incompatible with previous type " + type,
+            assertInvalidMessage("Cannot add a column 'b' of type blob, incompatible with previously dropped column 'b' of type " + type,
                                  "ALTER TABLE %s ADD b blob;");
         }
 
@@ -62,13 +62,13 @@ public class AlterTest extends CQLTester
         {
             createTable("CREATE TABLE %s (a int, b blob, PRIMARY KEY (a));");
             alterTable("ALTER TABLE %s DROP b;");
-            assertInvalidMessage("Cannot re-add previously dropped column 'b' of type " + type + ", incompatible with previous type blob",
+            assertInvalidMessage("Cannot add a column 'b' of type " + type + ", incompatible with previously dropped column 'b' of type blob",
                                  "ALTER TABLE %s ADD b " + type + ';');
         }
     }
 
     @Test
-    public void testFrozenCollectionsAreCompatibleWithBlob()
+    public void testFrozenCollectionsAreNotCompatibleWithBlob() throws Throwable
     {
         String[] collectionTypes = new String[] {"frozen<map<int, int>>", "frozen<set<int>>", "frozen<list<int>>"};
 
@@ -76,7 +76,8 @@ public class AlterTest extends CQLTester
         {
             createTable("CREATE TABLE %s (a int, b " + type + ", PRIMARY KEY (a));");
             alterTable("ALTER TABLE %s DROP b;");
-            alterTable("ALTER TABLE %s ADD b blob;");
+            assertInvalidMessage("Cannot add a column 'b' of type blob, incompatible with previously dropped column 'b' of type " + type,
+                                 "ALTER TABLE %s ADD b blob;");
         }
     }
 
@@ -575,8 +576,8 @@ public class AlterTest extends CQLTester
         {
             createTable("create table %s (k int, c int, v " + typePair[0] + ", PRIMARY KEY (k, c))");
             execute("alter table %s drop v");
-            assertInvalidMessage("Cannot re-add previously dropped column 'v' of type "
-                                 + typePair[1] + ", incompatible with previous type " + typePair[0],
+            assertInvalidMessage("Cannot add a column 'v' of type "
+                                 + typePair[1] + ", incompatible with previously dropped column 'v' of type " + typePair[0],
                                  "alter table %s add v " + typePair[1]);
         }
     }
@@ -735,6 +736,25 @@ public class AlterTest extends CQLTester
         assertAlterTableThrowsException(ConfigurationException.class,
                                         "min_compress_ratio can either be 0 or greater than or equal to 1",
                                         "ALTER TABLE %s WITH compression = { 'class' : 'SnappyCompressor', 'min_compress_ratio' : 0.5 };");
+    }
+
+    @Test
+    public void testAlterTableWithUnifiedCompactionOptions() throws Throwable
+    {
+        createTable("CREATE TABLE %s (a text, b int, c int, primary key (a, b))"
+                    + " WITH compaction = { 'class' : 'UnifiedCompactionStrategy' };");
+
+        assertAlterTableThrowsException(ConfigurationException.class,
+                                        "max_sstables_per_shard_factor 0.9 must be 0 to disable or a number greater than or equal to 1",
+                                        "ALTER TABLE %s WITH compaction = { 'class' : 'UnifiedCompactionStrategy', 'max_sstables_per_shard_factor' : 0.9 };");
+
+        assertAlterTableThrowsException(ConfigurationException.class,
+                                        "abc is not a parsable number for max_sstables_per_shard_factor",
+                                        "ALTER TABLE %s WITH compaction = { 'class' : 'UnifiedCompactionStrategy', 'max_sstables_per_shard_factor' : 'abc' };");
+
+        alterTable("ALTER TABLE %s WITH compaction = { 'class' : 'UnifiedCompactionStrategy', 'max_sstables_per_shard_factor' : 12 };");
+        assertSchemaOption("compaction", map("class", "org.apache.cassandra.db.compaction.UnifiedCompactionStrategy",
+                                             "max_sstables_per_shard_factor", "12"));
     }
 
     private void assertAlterKeyspaceThrowsException(Class<? extends Throwable> clazz, String msg, String stmt)

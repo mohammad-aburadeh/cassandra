@@ -21,6 +21,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
+
 import javax.annotation.Nullable;
 
 import com.google.common.collect.ImmutableSet;
@@ -70,7 +71,7 @@ public class StorageAttachedIndexQueryPlan implements Index.QueryPlan
     {
         ImmutableSet.Builder<Index> selectedIndexesBuilder = ImmutableSet.builder();
 
-        RowFilter preIndexFilter = filter;
+        RowFilter indexFilter = filter;
         RowFilter postIndexFilter = filter;
 
         for (RowFilter.Expression expression : filter)
@@ -88,8 +89,8 @@ public class StorageAttachedIndexQueryPlan implements Index.QueryPlan
                 if (!filter.isStrict())
                     throw new InvalidRequestException(String.format(UNSUPPORTED_NON_STRICT_OPERATOR, expression.operator()));
 
-                if (preIndexFilter.getExpressions().contains(expression))
-                    preIndexFilter = preIndexFilter.without(expression);
+                if (indexFilter.getExpressions().contains(expression))
+                    indexFilter = indexFilter.without(expression);
                 continue;
             }
 
@@ -98,7 +99,7 @@ public class StorageAttachedIndexQueryPlan implements Index.QueryPlan
 
             for (StorageAttachedIndex index : indexes)
             {
-                if (index.supportsExpression(expression.column(), expression.operator()))
+                if (index.supportsExpression(expression) && !filter.indexHints.excludes(index))
                 {
                     selectedIndexesBuilder.add(index);
                 }
@@ -109,7 +110,7 @@ public class StorageAttachedIndexQueryPlan implements Index.QueryPlan
         if (selectedIndexes.isEmpty())
             return null;
 
-        return new StorageAttachedIndexQueryPlan(cfs, queryMetrics, postIndexFilter, preIndexFilter, selectedIndexes);
+        return new StorageAttachedIndexQueryPlan(cfs, queryMetrics, postIndexFilter, indexFilter, selectedIndexes);
     }
 
     @Override
@@ -121,10 +122,7 @@ public class StorageAttachedIndexQueryPlan implements Index.QueryPlan
     @Override
     public long getEstimatedResultRows()
     {
-        // this is temporary (until proper QueryPlan is integrated into Cassandra)
-        // and allows us to priority storage-attached indexes if any in the query since they
-        // are going to be more efficient, to query and intersect, than built-in indexes.
-        return Long.MIN_VALUE;
+        return DatabaseDescriptor.getPrioritizeSAIOverLegacyIndex() ? Long.MIN_VALUE : Long.MAX_VALUE;
     }
 
     @Override
@@ -153,7 +151,7 @@ public class StorageAttachedIndexQueryPlan implements Index.QueryPlan
             return partitions -> partitions;
 
         // in case of top-k query, filter out rows that are not actually global top-K
-        return partitions -> (PartitionIterator) new VectorTopKProcessor(command).filter(partitions);
+        return partitions -> (PartitionIterator) new VectorTopKProcessor(command).consumeSortByScoreAndTakeTopK(partitions);
     }
 
     /**

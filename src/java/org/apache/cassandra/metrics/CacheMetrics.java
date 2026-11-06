@@ -18,6 +18,7 @@
 package org.apache.cassandra.metrics;
 
 import com.codahale.metrics.Gauge;
+
 import org.apache.cassandra.cache.CacheSize;
 
 import static org.apache.cassandra.metrics.CassandraMetricsRegistry.Metrics;
@@ -38,7 +39,7 @@ public class CacheMetrics extends AbstractCacheMetrics
     public final Gauge<Integer> entries;
 
     /**
-     * Create metrics for given cache.
+     * Create metrics for the given cache supporting entity.
      *
      * @param type Type of Cache to identify metrics
      * @param cache Weighted Cache to measure metrics

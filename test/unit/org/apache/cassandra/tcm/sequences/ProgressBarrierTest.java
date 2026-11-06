@@ -37,19 +37,20 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.IIsolatedExecutor;
 import org.apache.cassandra.distributed.test.log.CMSTestBase;
-import org.apache.cassandra.exceptions.RequestFailureReason;
+import org.apache.cassandra.exceptions.RequestFailure;
 import org.apache.cassandra.harry.gen.EntropySource;
 import org.apache.cassandra.harry.gen.Surjections;
 import org.apache.cassandra.harry.gen.rng.PCGFastPure;
 import org.apache.cassandra.harry.gen.rng.PcgRSUFast;
 import org.apache.cassandra.harry.gen.rng.RngUtils;
-import org.apache.cassandra.harry.sut.TokenPlacementModel;
+import org.apache.cassandra.harry.model.TokenPlacementModel;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.metrics.TCMMetrics;
 import org.apache.cassandra.net.ConnectionType;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.MessageDelivery;
 import org.apache.cassandra.net.RequestCallback;
+import org.apache.cassandra.schema.ReplicationParams;
 import org.apache.cassandra.tcm.AtomicLongBackedProcessor;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.ClusterMetadataService;
@@ -57,11 +58,15 @@ import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.tcm.MultiStepOperation;
 import org.apache.cassandra.tcm.membership.Location;
 import org.apache.cassandra.tcm.membership.NodeAddresses;
+import org.apache.cassandra.tcm.membership.NodeId;
 import org.apache.cassandra.tcm.membership.NodeVersion;
 import org.apache.cassandra.tcm.transformations.PrepareJoin;
+import org.apache.cassandra.tcm.transformations.PrepareLeave;
 import org.apache.cassandra.tcm.transformations.Register;
 import org.apache.cassandra.tcm.transformations.UnsafeJoin;
 import org.apache.cassandra.utils.concurrent.Future;
+
+import static org.junit.Assert.assertEquals;
 
 public class ProgressBarrierTest extends CMSTestBase
 {
@@ -70,6 +75,48 @@ public class ProgressBarrierTest extends CMSTestBase
         DatabaseDescriptor.setRpcTimeout(10);
         DatabaseDescriptor.setProgressBarrierTimeout(1000);
         DatabaseDescriptor.setProgressBarrierBackoff(5);
+    }
+
+    @Test
+    public void testProgressBarrierWithMergingRanges()
+    {
+        TokenPlacementModel.ReplicationFactor rf = new TokenPlacementModel.SimpleReplicationFactor(1);
+        try (CMSTestBase.CMSSut sut = new CMSTestBase.CMSSut(AtomicLongBackedProcessor::new, false, rf))
+        {
+            TokenPlacementModel.NodeFactory nodeFactory = TokenPlacementModel.nodeFactory();
+            List<TokenPlacementModel.Node> nodes = new ArrayList<>();
+            for (int i = 1; i < 6; i++)
+            {
+                TokenPlacementModel.Node node = nodeFactory.make(i, 1, 1).overrideToken(i*100);
+                nodes.add(node);
+                sut.service.commit(new Register(new NodeAddresses(node.addr()),
+                                                new Location(node.dc(), node.rack()),
+                                                NodeVersion.CURRENT));
+                sut.service.commit(new UnsafeJoin(node.nodeId(),
+                                                  Collections.singleton(node.longToken()),
+                                                  ClusterMetadataService.instance().placementProvider()));
+            }
+
+            // 6 node cluster, with a single RF1 keyspace
+            // node2 owns range (100,200] & node3 (200,300]
+            // if node2 leaves node3 will acquire its ranges and will then own (100, 300]
+            // no other peers are involved in this trivial operation
+            // the progress barrier should be looking for consensus from (nodes2, node3)
+            TokenPlacementModel.Node node2 = nodes.get(1);
+            TokenPlacementModel.Node node3 = nodes.get(2);
+            sut.service.commit(new PrepareLeave(node2.nodeId(),
+                                                true,
+                                                ClusterMetadataService.instance().placementProvider(),
+                                                LeaveStreams.Kind.UNBOOTSTRAP));
+            UnbootstrapAndLeave leave = (UnbootstrapAndLeave) sut.service.metadata().inProgressSequences.get(node2.nodeId());
+
+            // Internally affectedRanges::toPeers uses the same logic as
+            // the progress barrier does to identify the consensus group
+            Set<NodeId> consensusGroup = leave.barrier().affectedRanges.toPeers(ReplicationParams.simple(1),
+                                                                                sut.service.metadata().placements(),
+                                                                                sut.service.metadata().directory);
+            assertEquals(Set.of(node2.nodeId(), node3.nodeId()), consensusGroup);
+        }
     }
 
     @Test
@@ -143,17 +190,18 @@ public class ProgressBarrierTest extends CMSTestBase
                             if (respond.get())
                             {
                                 responded.add(to);
-                                cb.onResponse((Message<RSP>) message.responseWith(message.epoch()));
+                                cb.onResponse((Message<RSP>) message.responseWith(message.epoch()).withFrom(to));
                             }
                             else
                             {
-                                cb.onFailure(message.from(), RequestFailureReason.TIMEOUT);
+                                cb.onFailure(message.from(), RequestFailure.TIMEOUT);
                             }
                         }
 
                         public <REQ> void send(Message<REQ> message, InetAddressAndPort to) {}
                         public <REQ, RSP> void sendWithCallback(Message<REQ> message, InetAddressAndPort to, RequestCallback<RSP> cb, ConnectionType specifyConnection) {}
                         public <REQ, RSP> Future<Message<RSP>> sendWithResult(Message<REQ> message, InetAddressAndPort to) { return null; }
+                        @Override
                         public <V> void respond(V response, Message<?> message) {}
                     };
                     ProgressBarrier progressBarrier = ((MultiStepOperation<Epoch>)metadata.inProgressSequences.get(node.nodeId()))
@@ -169,7 +217,7 @@ public class ProgressBarrierTest extends CMSTestBase
                         case ALL:
                         {
                             Set<InetAddressAndPort> replicas = metadata.lockedRanges.locked.get(LockedRanges.keyFor(metadata.epoch))
-                                                                                           .toPeers(rf.asKeyspaceParams().replication, metadata.placements, metadata.directory)
+                                                                                           .toPeers(rf.asKeyspaceParams().replication, metadata.placements(), metadata.directory)
                                                                                            .stream()
                                                                                            .map(n -> metadata.directory.getNodeAddresses(n).broadcastAddress)
                                                                                            .collect(Collectors.toSet());
@@ -187,7 +235,7 @@ public class ProgressBarrierTest extends CMSTestBase
                         case QUORUM:
                         {
                             Set<InetAddressAndPort> replicas = metadata.lockedRanges.locked.get(LockedRanges.keyFor(metadata.epoch))
-                                                                                           .toPeers(rf.asKeyspaceParams().replication, metadata.placements, metadata.directory)
+                                                                                           .toPeers(rf.asKeyspaceParams().replication, metadata.placements(), metadata.directory)
                                                                                            .stream()
                                                                                            .map(n -> metadata.directory.getNodeAddresses(n).broadcastAddress)
                                                                                            .collect(Collectors.toSet());
@@ -205,7 +253,7 @@ public class ProgressBarrierTest extends CMSTestBase
                         case LOCAL_QUORUM:
                         {
                             List<InetAddressAndPort> replicas = new ArrayList<>(metadata.lockedRanges.locked.get(LockedRanges.keyFor(metadata.epoch))
-                                                                                                            .toPeers(rf.asKeyspaceParams().replication, metadata.placements, metadata.directory)
+                                                                                                            .toPeers(rf.asKeyspaceParams().replication, metadata.placements(), metadata.directory)
                                                                                                             .stream()
                                                                                                             .filter((n) -> metadata.directory.location(n).datacenter.equals(dc))
                                                                                                             .map(n -> metadata.directory.getNodeAddresses(n).broadcastAddress)
@@ -229,7 +277,7 @@ public class ProgressBarrierTest extends CMSTestBase
                         {
                             Map<String, Integer> byDc = new HashMap<>();
                             metadata.lockedRanges.locked.get(LockedRanges.keyFor(metadata.epoch))
-                                                        .toPeers(rf.asKeyspaceParams().replication, metadata.placements, metadata.directory)
+                                                        .toPeers(rf.asKeyspaceParams().replication, metadata.placements(), metadata.directory)
                                                         .forEach(n -> byDc.compute(metadata.directory.location(n).datacenter,
                                                                                    (k, v) -> v == null ? 1 : v + 1));
 
@@ -258,7 +306,7 @@ public class ProgressBarrierTest extends CMSTestBase
                         }
                         case ONE:
                             Set<InetAddressAndPort> replicas = metadata.lockedRanges.locked.get(LockedRanges.keyFor(metadata.epoch))
-                                                                                           .toPeers(rf.asKeyspaceParams().replication, metadata.placements, metadata.directory)
+                                                                                           .toPeers(rf.asKeyspaceParams().replication, metadata.placements(), metadata.directory)
                                                                                            .stream()
                                                                                            .map(n -> metadata.directory.getNodeAddresses(n).broadcastAddress)
                                                                                            .collect(Collectors.toSet());

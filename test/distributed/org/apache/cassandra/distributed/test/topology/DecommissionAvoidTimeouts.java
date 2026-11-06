@@ -31,12 +31,13 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
-import org.junit.Test;
-
 import net.bytebuddy.ByteBuddy;
 import net.bytebuddy.dynamic.loading.ClassLoadingStrategy;
 import net.bytebuddy.implementation.MethodDelegation;
 import net.bytebuddy.implementation.bind.annotation.SuperCall;
+
+import org.junit.Test;
+
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.distributed.Cluster;
@@ -74,9 +75,10 @@ public abstract class DecommissionAvoidTimeouts extends TestBaseImpl
     @Test
     public void test() throws Exception
     {
+        IInvokableInstance paused = null;
         try (Cluster cluster = Cluster.build(8)
                                       .withRacks(2, 4)
-                                      .withInstanceInitializer(new BB())
+                                      .addInstanceInitializer(new BB())
                                       .withConfig(c -> c.with(Feature.GOSSIP, Feature.NETWORK)
                                                         .set("transfer_hints_on_decommission", false)
                                                         .set("severity_during_decommission", 10000D)
@@ -103,13 +105,15 @@ public abstract class DecommissionAvoidTimeouts extends TestBaseImpl
                 toDecom.coordinator().execute("INSERT INTO " + table + "(pk) VALUES (?)", ConsistencyLevel.EACH_QUORUM, key);
             }
 
-            Callable<?> pending = pauseBeforeCommit(cluster.get(1), (e) -> e instanceof PrepareLeave.StartLeave);
+            paused = cluster.get(1);
+            Callable<?> pending = pauseBeforeCommit(paused, (e) -> e instanceof PrepareLeave.StartLeave);
             CompletableFuture<Void> nodetool = CompletableFuture.runAsync(() -> toDecom.nodetoolResult("decommission").asserts().success());
             ClusterUtils.awaitGossipStateMatch(cluster, cluster.get(DECOM_NODE), ApplicationState.SEVERITY);
             pending.call();
-            unpauseCommits(cluster.get(1));
+            unpauseCommits(paused);
+            paused = null;
 
-            cluster.forEach(i -> i.runOnInstance(() -> ((DynamicEndpointSnitch) DatabaseDescriptor.getEndpointSnitch()).updateScores()));
+            cluster.forEach(i -> i.runOnInstance(() -> ((DynamicEndpointSnitch) DatabaseDescriptor.getNodeProximity()).updateScores()));
             cluster.filters().verbs(Verb.GOSSIP_DIGEST_SYN.id).drop();
 
             nodetool.join();
@@ -168,6 +172,12 @@ public abstract class DecommissionAvoidTimeouts extends TestBaseImpl
             {
                 // ignore
             }
+        }
+        finally
+        {
+            if (paused != null)
+                unpauseCommits(paused);
+
         }
     }
 

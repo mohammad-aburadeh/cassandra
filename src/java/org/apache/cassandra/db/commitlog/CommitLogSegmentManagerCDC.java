@@ -22,7 +22,10 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.util.Arrays;
 import java.util.List;
-import java.util.concurrent.*;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Collectors;
 
@@ -31,7 +34,6 @@ import com.google.common.base.Preconditions;
 import com.google.common.util.concurrent.RateLimiter;
 import com.google.common.util.concurrent.Uninterruptibles;
 
-import org.apache.cassandra.io.util.File;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -39,6 +41,7 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.db.commitlog.CommitLogSegment.CDCState;
 import org.apache.cassandra.exceptions.CDCWriteException;
+import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.utils.DirectorySizeCalculator;
 import org.apache.cassandra.utils.NoSpamLogger;
@@ -132,17 +135,19 @@ public class CommitLogSegmentManagerCDC extends AbstractCommitLogSegmentManager
 
     private long deleteCDCFiles(File cdcLink, File cdcIndexFile)
     {
+        // Files may be deleted concurrently (CDC consumer, allocator pruning, discard());
+        // note: length() returns 0 if missing
         long total = 0;
-        if (cdcLink != null && cdcLink.exists())
+        if (cdcLink != null)
         {
             total += cdcLink.length();
-            cdcLink.delete();
+            cdcLink.deleteIfExists();
         }
 
-        if (cdcIndexFile != null && cdcIndexFile.exists())
+        if (cdcIndexFile != null)
         {
             total += cdcIndexFile.length();
-            cdcIndexFile.delete();
+            cdcIndexFile.deleteIfExists();
         }
         return total;
     }

@@ -19,7 +19,6 @@
 package org.apache.cassandra.distributed.test;
 
 import java.io.IOException;
-
 import java.net.UnknownHostException;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -29,14 +28,16 @@ import java.util.Map;
 import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.Callable;
-
 import java.util.concurrent.TimeoutException;
-import org.junit.Test;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import net.bytebuddy.ByteBuddy;
 import net.bytebuddy.dynamic.loading.ClassLoadingStrategy;
 import net.bytebuddy.implementation.MethodDelegation;
 import net.bytebuddy.implementation.bind.annotation.SuperCall;
+
+import org.junit.Test;
+
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.distributed.Cluster;
@@ -59,6 +60,8 @@ import static org.junit.Assert.assertTrue;
 
 public class OptimiseStreamsRepairTest extends TestBaseImpl
 {
+    static final AtomicInteger createOptimizedSyncCount = new AtomicInteger();
+
     @Test
     public void testBasic() throws Exception
     {
@@ -97,6 +100,7 @@ public class OptimiseStreamsRepairTest extends TestBaseImpl
             res = cluster.get(1).nodetoolResult("repair", KEYSPACE, "--preview", "--full");
             res.asserts().success();
             res.asserts().notificationContains("Previewed data was in sync");
+            assertTrue(cluster.get(1).callOnInstance(() -> createOptimizedSyncCount.get()) > 0);
         }
     }
 
@@ -114,6 +118,7 @@ public class OptimiseStreamsRepairTest extends TestBaseImpl
         public static List<SyncTask> createOptimisedSyncingSyncTasks(List<TreeResponse> trees,
                                                                      @SuperCall Callable<List<SyncTask>> zuperCall)
         {
+            createOptimizedSyncCount.incrementAndGet();
             List<SyncTask> tasks = null;
             try
             {

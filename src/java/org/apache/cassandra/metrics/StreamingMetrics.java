@@ -19,12 +19,12 @@ package org.apache.cassandra.metrics;
 
 import java.util.concurrent.ConcurrentMap;
 
-
 import com.codahale.metrics.Counter;
 import com.codahale.metrics.Timer;
-import org.apache.cassandra.locator.InetAddressAndPort;
 
 import org.cliffc.high_scale_lib.NonBlockingHashMap;
+
+import org.apache.cassandra.locator.InetAddressAndPort;
 
 import static org.apache.cassandra.metrics.CassandraMetricsRegistry.Metrics;
 
@@ -50,6 +50,7 @@ public class StreamingMetrics
     public final Timer incomingProcessTime;
     private final Counter entireSSTablesStreamedIn;
     private final Counter partialSSTablesStreamedIn;
+    private final Counter entireSSTableDigestMismatches;
 
     public static StreamingMetrics get(InetAddressAndPort ip)
     {
@@ -85,10 +86,17 @@ public class StreamingMetrics
 
         entireSSTablesStreamedIn = Metrics.counter(factory.createMetricName("EntireSSTablesStreamedIn"));
         partialSSTablesStreamedIn = Metrics.counter(factory.createMetricName("PartialSSTablesStreamedIn"));
+        entireSSTableDigestMismatches = Metrics.counter(factory.createMetricName("EntireSSTableDigestMismatches"));
     }
 
     public void countStreamedIn(boolean isEntireSSTable)
     {
         (isEntireSSTable ? entireSSTablesStreamedIn : partialSSTablesStreamedIn).inc();
+    }
+
+    /** An entire-sstable stream was rejected because the received data file did not match the streamed digest. */
+    public void countEntireSSTableDigestMismatch()
+    {
+        entireSSTableDigestMismatches.inc();
     }
 }

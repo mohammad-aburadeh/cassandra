@@ -17,9 +17,6 @@
  */
 package org.apache.cassandra.tools.nodetool;
 
-import io.airlift.airline.Command;
-import io.airlift.airline.Option;
-
 import java.io.PrintStream;
 import java.lang.management.MemoryUsage;
 import java.util.Iterator;
@@ -33,12 +30,14 @@ import org.apache.cassandra.db.ColumnFamilyStoreMBean;
 import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.service.CacheServiceMBean;
 import org.apache.cassandra.tools.NodeProbe;
-import org.apache.cassandra.tools.NodeTool.NodeToolCmd;
+
+import picocli.CommandLine.Command;
+import picocli.CommandLine.Option;
 
 @Command(name = "info", description = "Print node information (uptime, load, ...)")
-public class Info extends NodeToolCmd
+public class Info extends AbstractCommand
 {
-    @Option(name = {"-T", "--tokens"}, description = "Display all tokens")
+    @Option(names = { "-T", "--tokens" }, description = "Display all tokens")
     private boolean tokens = false;
 
     @Override
@@ -119,6 +118,23 @@ public class Info extends NodeToolCmd
                 probe.getCacheMetric("CounterCache", "Requests"),
                 probe.getCacheMetric("CounterCache", "HitRate"),
                 cacheService.getCounterCacheSavePeriodInSeconds());
+
+        // Prepared Stmt Cache: entries, size, capacity, executions, evictions
+        try
+        {
+            out.printf("%-23s: entries %d, size %s, capacity %s, %d executions, %d evictions%n",
+                       "Prepared Stmt Cache",
+                       probe.getCQLMetric("PreparedStatementsCount"),
+                       FileUtils.stringifyFileSize((long) probe.getCQLMetric("PreparedStatementsCacheSize")),
+                       FileUtils.stringifyFileSize((long) probe.getCQLMetric("PreparedStatementsCacheCapacity")),
+                       probe.getCQLMetric("PreparedStatementsExecuted"),
+                       probe.getCQLMetric("PreparedStatementsEvicted"));
+        }
+        catch (RuntimeException e)
+        {
+            if (!(e.getCause() instanceof InstanceNotFoundException))
+                throw e;
+        }
 
         // Chunk Cache: Hits, Requests, RecentHitRate, SavePeriodInSeconds
         try

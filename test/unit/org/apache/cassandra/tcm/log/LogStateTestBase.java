@@ -20,7 +20,9 @@ package org.apache.cassandra.tcm.log;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
+import java.util.stream.Stream;
 
 import org.junit.Before;
 import org.junit.Test;
@@ -113,6 +115,11 @@ public abstract class LogStateTestBase
             return list;
         }
 
+        @Override
+        public String toString()
+        {
+            return (corrupt ? "Corrupted" : "") + "Snapshots{" + Arrays.toString(Stream.of(expected).mapToLong(e -> e.getEpoch()).toArray()) + '}';
+        }
     };
 
     static MetadataSnapshots withCorruptSnapshots(Epoch ... expected)
@@ -134,6 +141,12 @@ public abstract class LogStateTestBase
             {
                 fail("Did not expect to request a snapshot");
                 return null;
+            }
+
+            @Override
+            public String toString()
+            {
+                return "Throwing";
             }
         };
     }

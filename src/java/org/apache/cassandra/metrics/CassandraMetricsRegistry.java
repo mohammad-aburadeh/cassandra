@@ -29,15 +29,13 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
 import java.util.stream.Stream;
+
 import javax.annotation.Nullable;
 import javax.management.MalformedObjectNameException;
 import javax.management.ObjectName;
-
-import com.google.common.annotations.VisibleForTesting;
-import com.google.common.collect.ImmutableList;
-import com.google.common.collect.ImmutableSet;
 
 import com.codahale.metrics.Counter;
 import com.codahale.metrics.Gauge;
@@ -47,7 +45,10 @@ import com.codahale.metrics.Metered;
 import com.codahale.metrics.Metric;
 import com.codahale.metrics.MetricRegistry;
 import com.codahale.metrics.MetricSet;
-import com.codahale.metrics.Timer;
+import com.google.common.annotations.VisibleForTesting;
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
+
 import org.apache.cassandra.db.virtual.CollectionVirtualTableAdapter;
 import org.apache.cassandra.db.virtual.VirtualTable;
 import org.apache.cassandra.db.virtual.model.CounterMetricRow;
@@ -114,6 +115,11 @@ public class CassandraMetricsRegistry extends MetricRegistry
         // for virtual tables.
         metricGroups = ImmutableSet.<String>builder()
                                    .add(AbstractMetrics.TYPE)
+                                   .add(AccordCoordinatorMetrics.ACCORD_COORDINATOR)
+                                   .add(AccordCacheMetrics.ACCORD_CACHE)
+                                   .add(AccordReplicaMetrics.ACCORD_REPLICA)
+                                   .add(AccordExecutorMetrics.ACCORD_EXECUTOR)
+                                   .add(AccordSystemMetrics.ACCORD_SYSTEM)
                                    .add(BatchMetrics.TYPE_NAME)
                                    .add(BufferPoolMetrics.TYPE_NAME)
                                    .add(CIDRAuthorizerMetrics.TYPE_NAME)
@@ -130,14 +136,17 @@ public class CassandraMetricsRegistry extends MetricRegistry
                                    .add(DroppedMessageMetrics.TYPE)
                                    .add(HintedHandoffMetrics.TYPE_NAME)
                                    .add(HintsServiceMetrics.TYPE_NAME)
+                                   .add(org.apache.cassandra.index.accord.IndexMetrics.TYPE)
                                    .add(InternodeInboundMetrics.TYPE_NAME)
                                    .add(InternodeOutboundMetrics.TYPE_NAME)
+                                   .add(org.apache.cassandra.journal.Metrics.TYPE_NAME)
                                    .add(KeyspaceMetrics.TYPE_NAME)
                                    .add(MemtablePool.TYPE_NAME)
                                    .add(MessagingMetrics.TYPE_NAME)
                                    .add(MutualTlsMetrics.TYPE_NAME)
                                    .add(PaxosMetrics.TYPE_NAME)
                                    .add(ReadRepairMetrics.TYPE_NAME)
+                                   .add(ReadResponseMetrics.TYPE_NAME)
                                    .add(RepairMetrics.TYPE_NAME)
                                    .add(RowIndexEntry.TYPE_NAME)
                                    .add(StorageMetrics.TYPE_NAME)
@@ -150,6 +159,7 @@ public class CassandraMetricsRegistry extends MetricRegistry
                                    .add(ThreadPoolMetrics.TYPE_NAME)
                                    .add(TrieMemtableMetricsView.TYPE_NAME)
                                    .add(UnweightedCacheMetrics.TYPE_NAME)
+                                   .add(AutoRepairMetrics.TYPE_NAME)
                                    .build();
     }
 
@@ -164,12 +174,12 @@ public class CassandraMetricsRegistry extends MetricRegistry
             return Long.toString(((Counter) metric).getCount());
         else if (metric instanceof Gauge)
             return getGaugeValue((Gauge) metric);
-        else if (metric instanceof Histogram)
-            return Double.toString(((Histogram) metric).getSnapshot().getMedian());
+        else if (metric instanceof OverrideHistogram)
+            return Double.toString(((OverrideHistogram) metric).getSnapshot().getMedian());
         else if (metric instanceof Meter)
             return Long.toString(((Meter) metric).getCount());
-        else if (metric instanceof Timer)
-            return Long.toString(((Timer) metric).getCount());
+        else if (metric instanceof com.codahale.metrics.Timer)
+            return Long.toString(((com.codahale.metrics.Timer) metric).getCount());
         else
             throw new IllegalStateException("Unknown metric type: " + metric.getClass().getName());
     }
@@ -240,7 +250,7 @@ public class CassandraMetricsRegistry extends MetricRegistry
                                                          "All metrics with type \"Histogram\"",
                                                          new HistogramMetricRowWalker(),
                                                          Metrics.getMetrics(),
-                                                         Histogram.class::isInstance,
+                                                         OverrideHistogram.class::isInstance,
                                                          HistogramMetricRow::new))
                .add(createSinglePartitionedValueFiltered(VIRTUAL_METRICS,
                                                          "type_meter",
@@ -294,28 +304,73 @@ public class CassandraMetricsRegistry extends MetricRegistry
 
     public Counter counter(MetricName... name)
     {
-        Counter counter = super.counter(name[0].getMetricName());
+        String simpleMetricName = name[0].getMetricName();
+        Metric metric = super.getMetrics().get(simpleMetricName);
+        if (metric instanceof Counter)
+            return (Counter) metric;
+
+        Counter counter = new ThreadLocalCounter();
+        super.register(simpleMetricName, counter);
+        Stream.of(name).forEach(n -> register(n, counter));
+        return counter;
+    }
+
+    public Counter atomicLongCounter(MetricName... name)
+    {
+        String simpleMetricName = name[0].getMetricName();
+        Metric metric = super.getMetrics().get(simpleMetricName);
+        if (metric instanceof Counter)
+            return (Counter) metric;
+
+        Counter counter = new AtomicLongCounter();
+        super.register(simpleMetricName, counter);
         Stream.of(name).forEach(n -> register(n, counter));
         return counter;
     }
 
     public Meter meter(MetricName... name)
     {
-        Meter meter = super.meter(name[0].getMetricName());
-        Stream.of(name).forEach(n -> register(n, meter));
+        return meter(false, name);
+    }
+
+    public Meter meter(boolean gaugeCompatible, MetricName... name)
+    {
+        String simpleMetricName = name[0].getMetricName();
+        Metric metric = super.getMetrics().get(simpleMetricName);
+        if (metric instanceof Meter)
+            return (Meter) metric;
+
+        Meter meter = new ThreadLocalMeter();
+        super.register(simpleMetricName, meter);
+        Stream.of(name).forEach(n -> register(gaugeCompatible, n, meter));
         return meter;
     }
 
-    public Histogram histogram(MetricName name, boolean considerZeroes)
+    public OverrideHistogram histogram(MetricName name, boolean considerZeroes)
     {
         return register(name, new ClearableHistogram(new DecayingEstimatedHistogramReservoir(considerZeroes)));
     }
 
-    public Histogram histogram(MetricName name, MetricName alias, boolean considerZeroes)
+    public OverrideHistogram histogram(MetricName name, MetricName alias, boolean considerZeroes)
     {
-        Histogram histogram = histogram(name, considerZeroes);
+        OverrideHistogram histogram = histogram(name, considerZeroes);
         register(alias, histogram);
         return histogram;
+    }
+
+    public ShardedHistogram shardedHistogram(MetricName name, boolean isCumulative)
+    {
+        return register(name, new ShardedHistogram(isCumulative));
+    }
+
+    public OnDemandHistogram onDemandHistogram(MetricName name, Supplier<LogLinearHistogram.LogLinearSnapshot> snapshot, boolean isCumulative)
+    {
+        return register(name, new OnDemandHistogram(snapshot, isCumulative));
+    }
+
+    public <T extends Gauge<?>> T gauge(MetricName name, T gauge)
+    {
+        return register(name, gauge);
     }
 
     public <T extends Gauge<?>> T gauge(MetricName name, MetricName alias, T gauge)
@@ -325,7 +380,7 @@ public class CassandraMetricsRegistry extends MetricRegistry
         return gaugeLoc;
     }
 
-    public Timer timer(MetricName name)
+    public SnapshottingTimer timer(MetricName name)
     {
         return timer(name, DEFAULT_TIMER_UNIT);
     }
@@ -347,14 +402,14 @@ public class CassandraMetricsRegistry extends MetricRegistry
         return timer;
     }
 
-    public static SnapshottingReservoir createReservoir(TimeUnit durationUnit)
+    public static CassandraReservoir createReservoir(TimeUnit durationUnit)
     {
-        SnapshottingReservoir reservoir;
+        CassandraReservoir reservoir;
         if (durationUnit != TimeUnit.NANOSECONDS)
         {
-            SnapshottingReservoir underlying = new DecayingEstimatedHistogramReservoir(DecayingEstimatedHistogramReservoir.DEFAULT_ZERO_CONSIDERATION,
-                                                                           DecayingEstimatedHistogramReservoir.LOW_BUCKET_COUNT,
-                                                                           DecayingEstimatedHistogramReservoir.DEFAULT_STRIPE_COUNT);
+            CassandraReservoir underlying = new DecayingEstimatedHistogramReservoir(DecayingEstimatedHistogramReservoir.DEFAULT_ZERO_CONSIDERATION,
+                                                                                    DecayingEstimatedHistogramReservoir.LOW_BUCKET_COUNT,
+                                                                                    DecayingEstimatedHistogramReservoir.DEFAULT_STRIPE_COUNT);
             // fewer buckets should suffice if timer is not based on nanos
             reservoir = new ScalingReservoir(underlying,
                                              // timer update values in nanos.
@@ -370,13 +425,18 @@ public class CassandraMetricsRegistry extends MetricRegistry
 
     public <T extends Metric> T register(MetricName name, T metric)
     {
+        return register(false, name, metric);
+    }
+
+    public <T extends Metric> T register(boolean gaugeCompatible, MetricName name, T metric)
+    {
         if (metric instanceof MetricSet)
             throw new IllegalArgumentException("MetricSet registration using MetricName is not supported");
 
         try
         {
             verifyUnknownMetric(name);
-            registerMBean(metric, name.getMBeanName(), MBeanWrapper.instance);
+            registerMBean(metric, name.getMBeanName(), MBeanWrapper.instance, gaugeCompatible);
             return super.register(name.getMetricName(), metric);
         }
         catch (IllegalArgumentException e)
@@ -490,7 +550,7 @@ public class CassandraMetricsRegistry extends MetricRegistry
         @Nullable String resolve(String fullName);
     }
 
-    private void registerMBean(Metric metric, ObjectName name, MBeanWrapper mBeanServer)
+    public void registerMBean(Metric metric, ObjectName name, MBeanWrapper mBeanServer, boolean gaugeCompatible)
     {
         AbstractBean mbean;
 
@@ -498,12 +558,25 @@ public class CassandraMetricsRegistry extends MetricRegistry
             mbean = new JmxGauge((Gauge<?>) metric, name);
         else if (metric instanceof Counter)
             mbean = new JmxCounter((Counter) metric, name);
+        else if (metric instanceof OverrideHistogram)
+            mbean = new JmxHistogram((OverrideHistogram) metric, name);
         else if (metric instanceof Histogram)
-            mbean = new JmxHistogram((Histogram) metric, name);
+            throw new UnsupportedOperationException("Must supply a CassandraHistogram");
         else if (metric instanceof Timer)
             mbean = new JmxTimer((Timer) metric, name, TimeUnit.SECONDS, DEFAULT_TIMER_UNIT);
         else if (metric instanceof Metered)
-            mbean = new JmxMeter((Metered) metric, name, TimeUnit.SECONDS);
+        {
+            // If a gauge compatible meter is requested, create a special implementation which
+            // also yields a 'Value' attribute for backwards compatibility.
+            if (gaugeCompatible)
+            {
+                mbean = new JmxMeterGaugeCompatible((Metered) metric, name, TimeUnit.SECONDS);
+            }
+            else
+            {
+                mbean = new JmxMeter((Metered) metric, name, TimeUnit.SECONDS);
+            }
+        }
         else
             throw new IllegalArgumentException("Unknown metric type: " + metric.getClass());
 
@@ -606,14 +679,20 @@ public class CassandraMetricsRegistry extends MetricRegistry
         long[] values();
 
         long[] getRecentValues();
+
+        String bucketsId();
+
+        long[] rawBuckets(int count);
+
+        long[] rawValues();
     }
 
     private static class JmxHistogram extends AbstractBean implements JmxHistogramMBean
     {
-        private final Histogram metric;
+        final OverrideHistogram metric;
         private long[] last = null;
 
-        private JmxHistogram(Histogram metric, ObjectName objectName)
+        private JmxHistogram(OverrideHistogram metric, ObjectName objectName)
         {
             super(objectName);
             this.metric = metric;
@@ -688,24 +767,50 @@ public class CassandraMetricsRegistry extends MetricRegistry
         @Override
         public long[] values()
         {
-            return metric.getSnapshot().getValues();
+            long[] values = metric.getSnapshot().getValues();
+            if (metric.bucketStrategy() == CassandraReservoir.BucketStrategy.log_linear)
+                values = metric.bucketStrategy().translateTo(CassandraReservoir.BucketStrategy.exp_12_nozero, values);
+            return values;
         }
 
         /**
-         * Returns a histogram describing the values recorded since the last time this method was called.
+         * If the Histogram has cumulative data, returns a histogram describing the values recorded since the last time this method was called.
          *
-         * ex. If the counts are [0, 1, 2, 1] at the time the first caller arrives, but change to [1, 2, 3, 2] by the 
+         * ex. If the counts are [0, 1, 2, 1] at the time the first caller arrives, but change to [1, 2, 3, 2] by the
          * time a second caller arrives, the second caller will receive [1, 1, 1, 1].
+         *
+         * If the Histogram does not have cumulative data, simply returns the current snapshot.
          *
          * @return a histogram whose bucket offsets are assumed to be in nanoseconds
          */
         @Override
         public synchronized long[] getRecentValues()
         {
-            long[] now = metric.getSnapshot().getValues();
+            long[] now = values();
+            if (!metric.isCumulative())
+                return now;
+
             long[] delta = delta(now, last);
             last = now;
             return delta;
+        }
+
+        @Override
+        public String bucketsId()
+        {
+            return metric.bucketStrategy().name();
+        }
+
+        @Override
+        public long[] rawBuckets(int count)
+        {
+            return metric.bucketStarts(count);
+        }
+
+        @Override
+        public long[] rawValues()
+        {
+            return metric.getSnapshot().getValues();
         }
     }
 
@@ -815,6 +920,29 @@ public class CassandraMetricsRegistry extends MetricRegistry
         }
     }
 
+    public interface JmxMeterGaugeCompatibleMBean extends JmxMeterMBean, JmxGaugeMBean {}
+
+    /**
+     * An implementation of {@link JmxMeter} that is compatible with {@link JmxGaugeMBean} in that it also
+     * implements {@link JmxGaugeMBean}.  This is useful for metrics that were migrated from {@link JmxGauge}
+     * to {@link JmxMeter} like {@link TableMetrics#bytesAnticompacted} and
+     * {@link TableMetrics#bytesMutatedAnticompaction}.
+     */
+    private static class JmxMeterGaugeCompatible extends JmxMeter implements JmxMeterGaugeCompatibleMBean
+    {
+
+        private JmxMeterGaugeCompatible(Metered metric, ObjectName objectName, TimeUnit rateUnit)
+        {
+            super(metric, objectName, rateUnit);
+        }
+
+        @Override
+        public Object getValue()
+        {
+            return getCount();
+        }
+    }
+
     /**
      * Exports a timer as a JMX MBean, check corresponding {@link org.apache.cassandra.db.virtual.model.TimerMetricRow}
      * for the same functionality for virtual tables.
@@ -846,6 +974,12 @@ public class CassandraMetricsRegistry extends MetricRegistry
         long[] getRecentValues();
 
         String getDurationUnit();
+
+        String bucketsId();
+
+        long[] rawBuckets(int count);
+
+        long[] rawValues();
     }
 
     static class JmxTimer extends JmxMeter implements JmxTimerMBean
@@ -927,7 +1061,10 @@ public class CassandraMetricsRegistry extends MetricRegistry
         @Override
         public long[] values()
         {
-            return metric.getSnapshot().getValues();
+            long[] values = metric.getSnapshot().getValues();
+            if (metric.bucketStrategy() == CassandraReservoir.BucketStrategy.log_linear)
+                values = metric.bucketStrategy().translateTo(CassandraReservoir.BucketStrategy.exp_12_nozero, values);
+            return values;
         }
 
         /**
@@ -941,7 +1078,10 @@ public class CassandraMetricsRegistry extends MetricRegistry
         @Override
         public synchronized long[] getRecentValues()
         {
-            long[] now = metric.getSnapshot().getValues();
+            long[] now = values();
+            if (!metric.isCumulative())
+                return now;
+
             long[] delta = delta(now, last);
             last = now;
             return delta;
@@ -951,6 +1091,24 @@ public class CassandraMetricsRegistry extends MetricRegistry
         public String getDurationUnit()
         {
             return durationUnit;
+        }
+
+        @Override
+        public String bucketsId()
+        {
+            return metric.bucketStrategy().name();
+        }
+
+        @Override
+        public long[] rawBuckets(int count)
+        {
+            return metric.bucketStarts(count);
+        }
+
+        @Override
+        public long[] rawValues()
+        {
+            return metric.getSnapshot().getValues();
         }
     }
 

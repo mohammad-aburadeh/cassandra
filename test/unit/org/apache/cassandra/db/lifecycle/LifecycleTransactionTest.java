@@ -20,7 +20,13 @@ package org.apache.cassandra.db.lifecycle;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+
+import com.google.common.base.Function;
+import com.google.common.base.Predicate;
+import com.google.common.util.concurrent.Uninterruptibles;
 
 import org.junit.After;
 import org.junit.Assert;
@@ -33,6 +39,7 @@ import org.apache.cassandra.db.commitlog.CommitLogPosition;
 import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction.ReaderState;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction.ReaderState.Action;
+import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.schema.MockSchema;
 import org.apache.cassandra.utils.Pair;
@@ -173,6 +180,45 @@ public class LifecycleTransactionTest extends AbstractTransactionalTest
         Assert.assertTrue(all(of(readers.get(1), fresh), idIn(tracker.getView().compacting)));
     }
 
+    /** A batch cancel is one View update, and is validated in full before anything changes. */
+    @Test
+    public void testBatchCancellation()
+    {
+        ColumnFamilyStore cfs = MockSchema.newCFS();
+        AtomicInteger viewUpdates = new AtomicInteger();
+        Tracker tracker = new Tracker(null, null, false)
+        {
+            @Override
+            Pair<View, View> apply(Predicate<View> permit, Function<View, View> function)
+            {
+                viewUpdates.incrementAndGet();
+                return super.apply(permit, function);
+            }
+        };
+        List<SSTableReader> readers = readers(0, 5, cfs);
+        tracker.addInitialSSTables(readers);
+        LifecycleTransaction txn = tracker.tryModify(readers, OperationType.UNKNOWN);
+        SSTableReader notPresent = readers(5, 6, cfs).get(0);
+
+        viewUpdates.set(0);
+        testBadCancel(txn, of(readers.get(0), notPresent));
+        Assert.assertEquals(0, viewUpdates.get());
+        Assert.assertEquals(5, txn.originals().size());
+
+        txn.cancel(readers.subList(0, 4));
+        Assert.assertEquals(1, viewUpdates.get());
+        Assert.assertEquals(1, txn.originals().size());
+        Assert.assertEquals(1, tracker.getView().compacting.size());
+        Assert.assertTrue(all(readers.subList(4, 5), idIn(tracker.getView().compacting)));
+        for (SSTableReader cancelled : readers.subList(0, 4))
+            testBadCancel(txn, cancelled);
+
+        // closing unmarks the one reader still in 'marked'; the cancelled readers were already removed from it,
+        // so nothing is double-unmarked and the tracker ends with no compacting sstables
+        txn.close();
+        Assert.assertTrue(tracker.getView().compacting.isEmpty());
+    }
+
     @Test
     public void testSplit()
     {
@@ -198,6 +244,54 @@ public class LifecycleTransactionTest extends AbstractTransactionalTest
             failed = true;
         }
         Assert.assertTrue(failed);
+    }
+
+    @Test
+    public void testTransferAbort()
+    {
+        ColumnFamilyStore cfs = MockSchema.newCFS();
+        List<SSTableReader> readers = readers(0, 4, cfs);
+        LifecycleTransaction sharedTxn = LifecycleTransaction.offline(OperationType.UNKNOWN);
+        LifecycleTransaction txn = LifecycleTransaction.offline(OperationType.UNKNOWN);
+        readers.forEach(txn::trackNew);
+        txn.prepareToCommit();
+        sharedTxn.takeOwnership(txn);
+        txn.commit();
+        sharedTxn.abort();
+        assertFilesGone(readers);
+    }
+
+    private void assertFilesGone(List<SSTableReader> readers)
+    {
+        readers.forEach(s -> {
+            int i = 0;
+            while (s.descriptor.fileFor(SSTableFormat.Components.DATA).exists() && i++ < 20)
+            {
+                Uninterruptibles.sleepUninterruptibly(1, TimeUnit.SECONDS);
+                LifecycleTransaction.waitForDeletions();
+            }
+            Assert.assertFalse(s.descriptor.fileFor(SSTableFormat.Components.DATA).exists());
+        });
+    }
+
+    @Test
+    public void testTransferAbortEarly()
+    {
+        ColumnFamilyStore cfs = MockSchema.newCFS();
+        List<SSTableReader> readers = readers(0, 4, cfs);
+        LifecycleTransaction sharedTxn = LifecycleTransaction.offline(OperationType.UNKNOWN);
+        LifecycleTransaction txn = LifecycleTransaction.offline(OperationType.UNKNOWN);
+        readers.forEach(txn::trackNew);
+        txn.prepareToCommit();
+        txn.abort();
+        try
+        {
+            sharedTxn.takeOwnership(txn);
+            Assert.fail("child txn is aborted, we should not take ownership");
+        }
+        catch (Exception ignored) {}
+
+        assertFilesGone(readers);
     }
 
     private static void testBadUpdate(LifecycleTransaction txn, SSTableReader update, boolean original)
@@ -229,6 +323,20 @@ public class LifecycleTransactionTest extends AbstractTransactionalTest
     }
 
     private static void testBadCancel(LifecycleTransaction txn, SSTableReader cancel)
+    {
+        boolean failed = false;
+        try
+        {
+            txn.cancel(cancel);
+        }
+        catch (Throwable t)
+        {
+            failed = true;
+        }
+        Assert.assertTrue(failed);
+    }
+
+    private static void testBadCancel(LifecycleTransaction txn, Iterable<SSTableReader> cancel)
     {
         boolean failed = false;
         try

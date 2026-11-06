@@ -29,7 +29,6 @@ Table of Contents
       2.3.1 Initial Handshake
       2.3.2 Compression
     2.4. Frame Payload
-      2.4.1 Frame Header
       2.4.1.1. version
       2.4.1.2. flags
       2.4.1.3. stream
@@ -232,7 +231,7 @@ Table of Contents
   All values in an envelope are big-endian (network byte order).
 
   Each envelope contains a fixed size header (9 bytes) followed by a variable size
-  body. The header is described in Section 2.4.1. The content of the body depends
+  body. The content of the body depends
   on the header opcode value (the body can in particular be empty for some
   opcode values). The list of allowed opcodes is defined in Section 2.4.1.4 and the
   details of each corresponding message are described Section 4.
@@ -255,7 +254,7 @@ Table of Contents
   previously possible to enable compression for an individual envelope. This is no
   longer possible, as the framing format is responsible for compression, which is set for
   the lifetime of a connection and applies to all messages transmitted throughout it
-  (see Section 2.2.1 for caveats). The compression flag is therefore deprecated and
+  (see Section 2.2 for caveats). The compression flag is therefore deprecated and
   ignored in protocol v5.
 
 2.4.1.1. version
@@ -277,7 +276,7 @@ Table of Contents
   connection.
 
   This document describes version 5 of the protocol. For the changes made since
-  version 4, see Section 10.
+  version 4, see Section 9.
 
 2.4.1.2. flags
 
@@ -405,7 +404,7 @@ Table of Contents
                       The purpose is to send small negative values as small unsigned values, so that we save bytes on the wire.
                       To encode a value n use "(n >> 31) ^ (n << 1)" for 32 bit values, and "(n >> 63) ^ (n << 1)"
                       for 64 bit values where "^" is the xor operation, "<<" is the left shift operation and ">>" is
-                      the arithemtic right shift operation (highest-order bit is replicated).
+                      the arithmetic right shift operation (highest-order bit is replicated).
                       Decode with "(n >> 1) ^ -(n & 1)".
 
     [option]          A pair of <id><value> where <id> is a [short] representing
@@ -423,7 +422,7 @@ Table of Contents
                       [byte] representing the IP address.
     [consistency]     A consistency level specification. This is a [short]
                       representing a consistency level with the following
-                      correspondance:
+                      correspondence:
                         0x0000    ANY
                         0x0001    ONE
                         0x0002    TWO
@@ -479,7 +478,7 @@ Table of Contents
       This is optional; if not specified no compression will be used.
     - "DRIVER_NAME": allows clients to supply a free-form label representing the driver
       implementation. This is displayed in the output of `nodetool clientstats`
-    - "DRIVER_VERSION": allows clients to supply a free-form label represting the driver
+    - "DRIVER_VERSION": allows clients to supply a free-form label representing the driver
       version. This is displayed in the output of `nodetool clientstats`
     - "THROW_ON_OVERLOAD": flag to specify server behaviour where the incoming message
       rate is too high. An [string] value of "1" instructs the server to respond with
@@ -539,7 +538,8 @@ Table of Contents
                 to the query (if any) will have the NO_METADATA flag (see
                 Section 4.2.5.2).
         0x0004: Page_size. If set, <result_page_size> is an [int]
-                controlling the desired page size of the result (in CQL3 rows).
+                controlling the desired page size of the result in CQL3 rows,
+                or in bytes when Page_size_in_bytes is also set.
                 See the section on paging (Section 7) for more details.
         0x0008: With_paging_state. If set, <paging_state> should be present.
                 <paging_state> is a [bytes] value that should have been returned
@@ -549,8 +549,8 @@ Table of Contents
                 started (See Section 7 for more details).
         0x0010: With serial consistency. If set, <serial_consistency> should be
                 present. <serial_consistency> is the [consistency] level for the
-                serial phase of conditional updates. That consitency can only be
-                either SERIAL or LOCAL_SERIAL and if not present, it defaults to
+                serial phase of conditional updates. Consistency can be
+                either SERIAL or LOCAL_SERIAL, if not present, it defaults to
                 SERIAL. This option will be ignored for anything else other than a
                 conditional update/insert.
         0x0020: With default timestamp. If set, <timestamp> must be present.
@@ -568,12 +568,18 @@ Table of Contents
                 and using this flag, while supported, is almost surely inefficient.
         0x0080: With keyspace. If set, <keyspace> must be present. <keyspace> is a
                 [string] indicating the keyspace that the query should be executed in.
-                It supercedes the keyspace that the connection is bound to, if any.
+                It supersedes the keyspace that the connection is bound to, if any.
         0x0100: With now in seconds. If set, <now_in_seconds> must be present.
                 <now_in_seconds> is an [int] representing the current time (now) for
                 the query. Affects TTL cell liveness in read queries and local deletion
                 time for tombstones and TTL cells in update requests. It's intended
                 for testing purposes and is optional.
+        0x00000400: Page_size_in_bytes. If set together with Page_size (0x0004),
+                <result_page_size> specifies a byte budget instead of a row count.
+                This flag adds no fields to <query_parameters>. It is an extension
+                introduced in Cassandra 6.0. Clients must first check that the
+                server advertises "BYTES" in "PAGE_UNIT" (Section 4.2.4).
+                See Section 7 for byte-budget semantics and upgrade fallback.
 
   Note that the consistency is ignored by some queries (USE, CREATE, ALTER,
   TRUNCATE, ...).
@@ -594,7 +600,7 @@ Table of Contents
       flags are, given their mask:
         0x01: With keyspace. If set, <keyspace> must be present. <keyspace> is a
               [string] indicating the keyspace that the query should be executed in.
-              It supercedes the keyspace that the connection is bound to, if any.
+              It supersedes the keyspace that the connection is bound to, if any.
 
   The server will respond with a RESULT message with a `prepared` kind (0x0004,
   see Section 4.2.5).
@@ -607,10 +613,10 @@ Table of Contents
   where
     - <id> is the prepared query ID. It's the [short bytes] returned as a
       response to a PREPARE message.
-    - <result_metadata_id> is the ID of the resultset metadata that was sent
+    - <result_metadata_id> is the ID of the result set metadata that was sent
       along with response to PREPARE message. If a RESULT/Rows message reports
-      changed resultset metadata with the Metadata_changed flag, the reported new
-      resultset metadata must be used in subsequent executions.
+      changed result set metadata with the Metadata_changed flag, the reported new
+      result set metadata must be used in subsequent executions.
     - <query_parameters> has the exact same definition as in QUERY (see Section 4.1.4).
 
 
@@ -635,8 +641,8 @@ Table of Contents
       flags are, given their mask:
         0x0010: With serial consistency. If set, <serial_consistency> should be
                 present. <serial_consistency> is the [consistency] level for the
-                serial phase of conditional updates. That consistency can only be
-                either SERIAL or LOCAL_SERIAL and if not present, it defaults to
+                serial phase of conditional updates. Consistency can be
+                either SERIAL or LOCAL_SERIAL, if not present, it defaults to
                 SERIAL. This option will be ignored for anything else other than a
                 conditional update/insert.
         0x0020: With default timestamp. If set, <timestamp> should be present.
@@ -653,7 +659,7 @@ Table of Contents
                 more details].
         0x0080: With keyspace. If set, <keyspace> must be present. <keyspace> is a
                 [string] indicating the keyspace that the query should be executed in.
-                It supercedes the keyspace that the connection is bound to, if any.
+                It supersedes the keyspace that the connection is bound to, if any.
         0x0100: With now in seconds. If set, <now_in_seconds> must be present.
                 <now_in_seconds> is an [int] representing the current time (now) for
                 the query. Affects TTL cell liveness in read queries and local deletion
@@ -678,8 +684,8 @@ Table of Contents
     - <consistency> is the [consistency] level for the operation.
     - <serial_consistency> is only present if the 0x10 flag is set. In that case,
       <serial_consistency> is the [consistency] level for the serial phase of
-      conditional updates. That consitency can only be either SERIAL or
-      LOCAL_SERIAL and if not present will defaults to SERIAL. This option will
+      conditional updates. Consistency can be either SERIAL or
+      LOCAL_SERIAL, if not present, it defaults to SERIAL. This option will
       be ignored for anything else other than a conditional update/insert.
 
   The server will respond with a RESULT message.
@@ -704,7 +710,7 @@ Table of Contents
 
   This section describes the content of the frame body for the different
   responses. Please note that to make room for future evolution, clients should
-  support extra informations (that they should simply discard) to the one
+  support extra information (that they should simply discard) to the one
   described in this document at the end of the frame body.
 
 4.2.1. ERROR
@@ -732,7 +738,7 @@ Table of Contents
 
   The authentication is SASL based and thus consists of a number of server
   challenges (AUTH_CHALLENGE, Section 4.2.7) followed by client responses
-  (AUTH_RESPONSE, Section 4.1.2). The initial exchange is however boostrapped
+  (AUTH_RESPONSE, Section 4.1.2). The initial exchange is however bootstrapped
   by an initial client response. The details of that exchange (including how
   many challenge-response pairs are required) are specific to the authenticator
   in use. The exchange ends when the server sends an AUTH_SUCCESS message or
@@ -757,6 +763,11 @@ Table of Contents
       supported, encoded as the version number followed by a slash and the
       version description. For example: 3/v3, 4/v4, 5/v5-beta. If a version is
       in beta, it will have the word "beta" in its description.
+      - "PAGE_UNIT": the supported page-size units. Cassandra 6.0 advertises
+      "ROWS" and "BYTES". Clients choose the unit per QUERY or EXECUTE request;
+      no STARTUP option is required. Byte paging requires protocol v5 or later.
+      This capability describes the coordinator's support; byte requests can
+      still fall back to row pages during a rolling upgrade (Section 7).
 
 
 4.2.5. RESULT
@@ -810,12 +821,12 @@ Table of Contents
                       during the query (see QUERY and RESULT messages).
             0x0008    Metadata_changed: if set, the No_metadata flag has to be unset
                       and <new_metadata_id> has to be supplied. This flag is to be
-                      used to avoid a roundtrip in case of metadata changes for queries
+                      used to avoid a round trip in case of metadata changes for queries
                       that requested metadata to be skipped.
         - <columns_count> is an [int] representing the number of columns selected
           by the query that produced this result. It defines the number of <col_spec_i>
           elements in and the number of elements for each row in <rows_content>.
-        - <new_metadata_id> is [short bytes] representing the new, changed resultset
+        - <new_metadata_id> is [short bytes] representing the new, changed result set
            metadata. The new metadata ID must also be used in subsequent executions of
            the corresponding prepared statement, if any.
         - <global_table_spec> is present if the Global_tables_spec is set in
@@ -823,8 +834,8 @@ Table of Contents
           (unique) keyspace name and table name the columns belong to.
         - <col_spec_i> specifies the columns returned in the query. There are
           <column_count> such column specifications that are composed of:
-            (<ksname><tablename>)?<name><type>
-          The initial <ksname> and <tablename> are two [string] and are only present
+            (<ks_name><table_name>)?<name><type>
+          The initial <ks_name> and <table_name> are two [string] and are only present
           if the Global_tables_spec flag is not set. The <column_name> is a
           [string] and <type> is an [option] that corresponds to the description
           (what this description is depends a bit on the context: in results to
@@ -902,7 +913,7 @@ Table of Contents
     <id><result_metadata_id><metadata><result_metadata>
   where:
     - <id> is [short bytes] representing the prepared query ID.
-    - <result_metadata_id> is [short bytes] representing the resultset metadata ID.
+    - <result_metadata_id> is [short bytes] representing the result set metadata ID.
     - <metadata> is composed of:
         <flags><columns_count><pk_count>[<pk_index_1>...<pk_index_n>][<global_table_spec>?<col_spec_1>...<col_spec_n>]
       where:
@@ -938,8 +949,8 @@ Table of Contents
         - <col_spec_i> specifies the bind markers in the prepared statement.
           There are <column_count> such column specifications, each with the
           following format:
-            (<ksname><tablename>)?<name><type>
-          The initial <ksname> and <tablename> are two [string] that are only
+            (<ks_name><table_name>)?<name><type>
+          The initial <ks_name> and <table_name> are two [string] that are only
           present if the Global_tables_spec flag is not set. The <name> field
           is a [string] that holds the name of the bind marker (if named),
           or the name of the column, field, or expression that the bind marker
@@ -962,7 +973,7 @@ Table of Contents
 
   Note that the prepared query ID returned is global to the node on which the query
   has been prepared. It can be used on any connection to that node
-  until the node is restarted (after which the query must be reprepared).
+  until the node is restarted (after which the query must be re-prepared).
 
 4.2.5.5. Schema_change
 
@@ -979,7 +990,7 @@ Table of Contents
 4.2.6. EVENT
 
   An event pushed by the server. A client will only receive events for the
-  types it has REGISTERed to. The body of an EVENT message will start with a
+  types it has REGISTER-ed to. The body of an EVENT message will start with a
   [string] representing the event type. The rest of the message depends on the
   event type. The valid event types are:
     - "TOPOLOGY_CHANGE": events related to change in the cluster topology.
@@ -1210,7 +1221,7 @@ Table of Contents
 5.25 vector
 
   For a vector of n dimensions of a fixed-length type, a sequence of those n elements.
-  For a vector with variable-length elements, the size of the elements will preced
+  For a vector with variable-length elements, the size of the elements will precede
   each element.  Each element is the [bytes] representing the serialized value.  The
   number of dimensions is not encoded, since it's part of the type definition.
 
@@ -1230,34 +1241,51 @@ Table of Contents
 
   The protocol allows for paging the result of queries. For that, the QUERY and
   EXECUTE messages have a <result_page_size> value that indicate the desired
-  page size in CQL3 rows.
+  page size in CQL3 rows, or a byte budget when Page_size_in_bytes is set.
 
-  If a positive value is provided for <result_page_size>, the result set of the
-  RESULT message returned for the query will contain at most the
-  <result_page_size> first rows of the query result. If that first page of results
-  contains the full result set for the query, the RESULT message (of kind `Rows`)
-  will have the Has_more_pages flag *not* set. However, if some results are not
-  part of the first response, the Has_more_pages flag will be set and the result
-  will contain a <paging_state> value. In that case, the <paging_state> value
-  should be used in a QUERY or EXECUTE message (that has the *same* query as
-  the original one or the behavior is undefined) to retrieve the next page of
-  results.
+  For row paging, a positive <result_page_size> requests at most that many
+  CQL3 rows in the first RESULT message.
+
+  For either unit, a RESULT message of kind `Rows` has the Has_more_pages flag
+  set when more results remain, and includes a <paging_state> value. Send that
+  value in a QUERY or EXECUTE message with the *same* query to retrieve the next
+  page; using a different query has undefined behavior. When no results remain,
+  the Has_more_pages flag is not set.
+
+  Cassandra 6.0 adds byte paging through the Page_size_in_bytes flag. Set both
+  Page_size and Page_size_in_bytes (mask 0x00000404) and supply a positive
+  <result_page_size> in bytes. For example, 1048576 requests a 1 MiB budget.
+  The budget uses Cassandra's internal row-data size. A page can exceed it
+  when the last row is included, so a row larger than the budget can still be
+  returned. Encoded response size and heap usage can differ from that budget.
+  Explicit byte page sizes are not supported for aggregation queries.
+
+  Clients must check the server's PAGE_UNIT capability before using this
+  extension. An older server using protocol v5 can interpret the supplied
+  page size as a row count if it does not support Page_size_in_bytes.
+
+  A Cassandra 6.0 coordinator uses byte paging only when all cluster members
+  run Cassandra 6.0 or later. Otherwise, it uses pages of
+  10000 rows, reduced by any applicable positive row page-size failure threshold,
+  and returns a warning. This also applies if an older node is recorded between
+  page requests; the existing paging state can be used to continue. The
+  original request is still checked against configured byte page-size guardrails.
 
   Only CQL3 queries that return a result set (RESULT message with a Rows `kind`)
   support paging. For other type of queries, the <result_page_size> value is
   ignored.
 
   Note to client implementors:
-  - While <result_page_size> can be as low as 1, it will likely be detrimental
-    to performance to pick a value too low. A value below 100 is probably too
-    low for most use cases.
+  - For row paging, while <result_page_size> can be as low as 1, choosing a very
+    small value can reduce performance. A value below 100 is probably too low
+    for most use cases.
   - Clients should not rely on the actual size of the result set returned to
     decide if there are more results to fetch or not. Instead, they should always
     check the Has_more_pages flag (unless they did not enable paging for the query
-    obviously). Clients should also not assert that no result will have more than
-    <result_page_size> results. While the current implementation always respects
-    the exact value of <result_page_size>, we reserve the right to return
-    slightly smaller or bigger pages in the future for performance reasons.
+    obviously). Clients should not assume the requested page size is an exact
+    response size: byte pages can exceed their budget to include a row, and
+    compatibility fallback can change the unit to rows. Row pages may also
+    contain fewer rows than requested.
   - The <paging_state> is specific to a protocol version and drivers should not
     send a <paging_state> returned by a node using the protocol v3 to query a node
     using the protocol v4 for instance.
@@ -1319,13 +1347,13 @@ Table of Contents
                              - "BATCH_LOG": the timeout occurred during the
                                write to the batch log when a (logged) batch
                                write was requested.
-                             - "CAS": the timeout occured during the Compare And Set write/update.
-                             - "VIEW": the timeout occured when a write involves
-                               VIEW update and failure to acqiure local view(MV)
+                             - "CAS": the timeout occurred during the Compare And Set write/update.
+                             - "VIEW": the timeout occurred when a write involves
+                               VIEW update and failure to acquire local view(MV)
                                lock for key within timeout
-                             - "CDC": the timeout occured when cdc_total_space is
+                             - "CDC": the timeout occurred when cdc_total_space is
                                exceeded when doing a write to data tracked by cdc.
-                <contentions> is a [short] that describes the number of contentions occured during the CAS operation.
+                <contentions> is a [short] that describes the number of contentions occurred during the CAS operation.
                               The field only presents when the <writeType> is "CAS".
     0x1200    Read_timeout: Timeout exception during a read request. The rest
               of the ERROR message body will be
@@ -1346,7 +1374,7 @@ Table of Contents
                                responded. Otherwise, the value is != 0.
     0x1300    Read_failure: A non-timeout exception during a read request. The rest
               of the ERROR message body will be
-                <cl><received><blockfor><reasonmap><data_present>
+                <cl><received><blockfor><reason_map><data_present>
               where:
                 <cl> is the [consistency] level of the query having triggered
                      the exception.
@@ -1354,12 +1382,88 @@ Table of Contents
                            answered the request.
                 <blockfor> is an [int] representing the number of replicas whose
                            acknowledgement is required to achieve <cl>.
-                <reasonmap> is a map of endpoint to failure reason codes. This maps
+                <reason_map> is a map of endpoint to failure reason codes. This maps
                             the endpoints of the replica nodes that failed when
                             executing the request to a code representing the reason
                             for the failure. The map is encoded starting with an [int] n
-                            followed by n pairs of <endpoint><failurecode> where
-                            <endpoint> is an [inetaddr] and <failurecode> is a [short].
+                            followed by n pairs of <endpoint><failure_code> where
+                            <endpoint> is an [inetaddr] and <failure_code> is a [short].
+                            The currently defined <failure_code> values are:
+                             - 0x0000  UNKNOWN: the failure reason is
+                               unknown. This code is also used when the
+                               coordinator receives an unrecognized code
+                               from a replica running a newer version, for
+                               forward compatibility. Clients should handle
+                               unknown failure codes gracefully.
+                             - 0x0001  READ_TOO_MANY_TOMBSTONES: the read
+                               scanned too many tombstones on the replica
+                               and was aborted. The threshold is configured
+                               by tombstone_failure_threshold in
+                               cassandra.yaml (default: 100000).
+                             - 0x0002  TIMEOUT: the replica did not respond
+                               to the coordinator within the expected
+                               timeout for this operation. This is a
+                               per-replica failure reported within the
+                               <reason_map>; it differs from Read_timeout
+                               (0x1200) and Write_timeout (0x1100), which
+                               indicate that the overall consistency level
+                               could not be met.
+                             - 0x0003  INCOMPATIBLE_SCHEMA: the replica
+                               could not process the request because its
+                               schema differs from the coordinator's (e.g.
+                               a column or table referenced in the request
+                               is not recognized). This can occur during
+                               rolling upgrades or when schema changes have
+                               not yet propagated to all nodes.
+                             - 0x0004  READ_SIZE: the amount of data read
+                               on the replica exceeded a configured size
+                               threshold and the read was aborted. The
+                               thresholds are local_read_size_fail_threshold
+                               and row_index_read_size_fail_threshold in
+                               cassandra.yaml (both disabled by default;
+                               require read_thresholds_enabled: true).
+                             - 0x0005  NODE_DOWN: the replica was known to
+                               be down when the coordinator was assembling
+                               the request. The replica was never contacted.
+                             - 0x0006  INDEX_NOT_AVAILABLE: a secondary
+                               index required by the query is not yet
+                               available on the replica. This can occur
+                               after a node restart, before the index has
+                               completed its initial build or recovery.
+                             - 0x0007  READ_TOO_MANY_INDEXES: the read
+                               referenced more SSTable indexes via SAI
+                               (Storage-Attached Indexes) than the
+                               configured guardrail allows. The threshold
+                               is sai_sstable_indexes_per_query_fail_threshold
+                               in cassandra.yaml.
+                             - 0x0008  NOT_CMS: the request was sent to a
+                               node that is not a member of the Cluster
+                               Metadata Service (CMS), but the operation
+                               requires a CMS member.
+                             - 0x0009  INVALID_ROUTING: the replica does
+                               not own the token or token range for the
+                               requested data according to its current
+                               cluster metadata. This typically indicates
+                               that the coordinator's topology view is
+                               stale.
+                             - 0x000A  COORDINATOR_BEHIND: the coordinator's
+                               cluster metadata is behind the replica's
+                               (e.g. it references a table that has been
+                               dropped, or does not yet know about a table
+                               that has been created). The coordinator
+                               needs to update its metadata before retrying.
+                             - 0x000B  RETRY_ON_DIFFERENT_TRANSACTION_SYSTEM:
+                               the operation was attempted using one
+                               transaction system (Accord or Paxos) but
+                               must be retried using the other, because
+                               the data is managed by or conflicts with
+                               operations on the other system.
+                             - 0x01F7  INDEX_BUILD_IN_PROGRESS: a secondary
+                               index required by the query is currently
+                               being rebuilt on the replica and cannot
+                               serve reads until the build completes. This
+                               is a more specific form of
+                               INDEX_NOT_AVAILABLE (0x0006).
                 <data_present> is a single byte. If its value is 0, it means
                                the replica that was asked for data had not
                                responded. Otherwise, the value is != 0.
@@ -1372,7 +1476,7 @@ Table of Contents
                 <arg_types> [string list] one string for each argument type (as CQL type) of the failed function
     0x1500    Write_failure: A non-timeout exception during a write request. The rest
               of the ERROR message body will be
-                <cl><received><blockfor><reasonmap><write_type>
+                <cl><received><blockfor><reason_map><write_type>
               where:
                 <cl> is the [consistency] level of the query having triggered
                      the exception.
@@ -1380,12 +1484,15 @@ Table of Contents
                            answered the request.
                 <blockfor> is an [int] representing the number of replicas whose
                            acknowledgement is required to achieve <cl>.
-                <reasonmap> is a map of endpoint to failure reason codes. This maps
+                <reason_map> is a map of endpoint to failure reason codes. This maps
                             the endpoints of the replica nodes that failed when
                             executing the request to a code representing the reason
                             for the failure. The map is encoded starting with an [int] n
-                            followed by n pairs of <endpoint><failurecode> where
-                            <endpoint> is an [inetaddr] and <failurecode> is a [short].
+                            followed by n pairs of <endpoint><failure_code> where
+                            <endpoint> is an [inetaddr] and <failure_code> is a [short].
+                            See the <failure_code> values defined in
+                            Read_failure (0x1300) above. The same set of
+                            codes applies to write failures.
                 <writeType> is a [string] that describes the type of the write
                             that failed. The value of that string can be one
                             of:
@@ -1399,17 +1506,17 @@ Table of Contents
                                batch. No batch log write has been attempted.
                              - "COUNTER": the write was a counter write
                                (batched or not).
-                             - "BATCH_LOG": the failure occured during the
+                             - "BATCH_LOG": the failure occurred during the
                                write to the batch log when a (logged) batch
                                write was requested.
-                             - "CAS": the failure occured during the Compare And Set write/update.
-                             - "VIEW": the failure occured when a write involves
-                               VIEW update and failure to acqiure local view(MV)
+                             - "CAS": the failure occurred during the Compare And Set write/update.
+                             - "VIEW": the failure occurred when a write involves
+                               VIEW update and failure to acquire local view(MV)
                                lock for key within timeout
-                             - "CDC": the failure occured when cdc_total_space is
+                             - "CDC": the failure occurred when cdc_total_space is
                                exceeded when doing a write to data tracked by cdc.
     0x1600    CDC_WRITE_FAILURE: // todo
-    0x1700    CAS_WRITE_UNKNOWN: An exception occured due to contended Compare And Set write/update.
+    0x1700    CAS_WRITE_UNKNOWN: An exception occurred due to contended Compare And Set write/update.
               The CAS operation was only partially completed and the operation may or may not get completed by
               the contending CAS write or SERIAL/LOCAL_SERIAL read. The rest of the ERROR message body will be
                 <cl><received><blockfor>
@@ -1445,8 +1552,8 @@ Table of Contents
 
   * Added result set metadata id to Prepared responses (Section 4.2.5.4)
   * Beta protocol flag for v5 native protocol is added (Section 2.2)
-  * <numfailures> in Read_failure and Write_failure error message bodies (Section 9)
-    has been replaced with <reasonmap>. The <reasonmap> maps node IP addresses to
+  * <num_failures> in Read_failure and Write_failure error message bodies (Section 9)
+    has been replaced with <reason_map>. The <reason_map> maps node IP addresses to
     a failure reason code which indicates why the request failed on that node.
   * Enlarged flag's bitmaps for QUERY, EXECUTE and BATCH messages from [byte] to [int]
     (Sections 4.1.4, 4.1.6 and 4.1.7).
@@ -1457,3 +1564,5 @@ Table of Contents
   * Removed NO_COMPACT startup option (Section 4.1.1.)
   * Introduces outer framing format wrapping the "frames" of v4 and earlier, which are
     now referred to as "envelopes" (Sections 2.1, 2.2 and 2.3)
+  * Added <contentions> [short] to the Write_timeout (0x1100) error body. It is
+    only sent when <writeType> is "CAS" (Section 8).

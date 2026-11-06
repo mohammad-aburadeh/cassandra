@@ -31,16 +31,17 @@ import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
+import org.antlr.runtime.RecognitionException;
 import org.apache.commons.lang3.ArrayUtils;
 
-import org.antlr.runtime.RecognitionException;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLFragmentParser;
+import org.apache.cassandra.cql3.CQLStatement;
 import org.apache.cassandra.cql3.ColumnSpecification;
 import org.apache.cassandra.cql3.CqlParser;
-import org.apache.cassandra.cql3.CQLStatement;
 import org.apache.cassandra.cql3.QueryOptions;
-import org.apache.cassandra.cql3.UpdateParameters;
+import org.apache.cassandra.cql3.RowUpdateBuilder;
+import org.apache.cassandra.cql3.RowUpdateBuilder.RegularRowUpdateBuilder;
 import org.apache.cassandra.cql3.functions.types.TypeCodec;
 import org.apache.cassandra.cql3.statements.UpdateStatement;
 import org.apache.cassandra.cql3.statements.schema.CreateTableStatement;
@@ -57,13 +58,17 @@ import org.apache.cassandra.exceptions.SyntaxException;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.KeyspaceParams;
+import org.apache.cassandra.schema.Keyspaces;
 import org.apache.cassandra.schema.Schema;
+import org.apache.cassandra.schema.SchemaTransformation;
 import org.apache.cassandra.schema.SchemaTransformations;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.schema.Tables;
 import org.apache.cassandra.schema.Types;
 import org.apache.cassandra.service.ClientState;
+import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.tcm.serialization.Version;
 import org.apache.cassandra.transport.ProtocolVersion;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.JavaDriverUtils;
@@ -261,21 +266,20 @@ public class StressCQLSSTableWriter implements Closeable
         long now = currentTimeMillis();
         // Note that we asks indexes to not validate values (the last 'false' arg below) because that triggers a 'Keyspace.open'
         // and that forces a lot of initialization that we don't want.
-        UpdateParameters params = new UpdateParameters(insert.metadata(),
-                                                       insert.updatedColumns(),
-                                                       ClientState.forInternalCalls(),
-                                                       options,
-                                                       insert.getTimestamp(TimeUnit.MILLISECONDS.toMicros(now), options),
-                                                       (int) TimeUnit.MILLISECONDS.toSeconds(now),
-                                                       insert.getTimeToLive(options),
-                                                       Collections.emptyMap());
+        RowUpdateBuilder builder = new RegularRowUpdateBuilder(insert.metadata(),
+                                                               ClientState.forInternalCalls(),
+                                                               options,
+                                                               insert.getTimestamp(TimeUnit.MILLISECONDS.toMicros(now), options),
+                                                               (int) TimeUnit.MILLISECONDS.toSeconds(now),
+                                                               insert.getTimeToLive(options),
+                                                               null);
 
         try
         {
             for (ByteBuffer key : keys)
             {
                 for (Clustering<?> clustering : clusterings)
-                    insert.addUpdateForKey(writer.getUpdateFor(key), clustering, params);
+                    insert.addUpdateForKey(writer.getUpdateFor(key), clustering, builder);
             }
             return this;
         }
@@ -622,7 +626,20 @@ public class StressCQLSSTableWriter implements Closeable
             String keyspace = schemaStatement.keyspace();
 
             KeyspaceMetadata ksm = KeyspaceMetadata.create(keyspace, KeyspaceParams.simple(1));
-            Schema.instance.submit((metadata) ->  metadata.schema.getKeyspaces().withAddedOrUpdated(ksm));
+            Schema.instance.submit(new SchemaTransformation()
+            {
+                @Override
+                public Keyspaces apply(ClusterMetadata metadata)
+                {
+                    return metadata.schema.getKeyspaces().withAddedOrUpdated(ksm);
+                }
+
+                @Override
+                public boolean compatibleWith(ClusterMetadata metadata)
+                {
+                    return metadata.directory.commonSerializationVersion.isAtLeast(Version.V0);
+                }
+            });
 
             Types types = createTypes(keyspace, typeStatements);
             Schema.instance.submit(SchemaTransformations.addTypes(types, true));
@@ -641,7 +658,20 @@ public class StressCQLSSTableWriter implements Closeable
                                      .build();
             Tables tables = Tables.of(tableMetadata);
             KeyspaceMetadata updated = ksm.withSwapped(tables);
-            Schema.instance.submit((metadata) ->  metadata.schema.getKeyspaces().withAddedOrUpdated(updated));
+            Schema.instance.submit(new SchemaTransformation()
+                                   {
+                                       @Override
+                                       public Keyspaces apply(ClusterMetadata metadata)
+                                       {
+                                           return metadata.schema.getKeyspaces().withAddedOrUpdated(updated);
+                                       }
+
+                                       @Override
+                                       public boolean compatibleWith(ClusterMetadata metadata)
+                                       {
+                                           return metadata.directory.commonSerializationVersion.isAtLeast(Version.V0);
+                                       }
+                                   });
             Keyspace.setInitialized();
             Directories directories = new Directories(tableMetadata, directoryList.stream().map(f -> new Directories.DataDirectory(new org.apache.cassandra.io.util.File(f.toPath()))).collect(Collectors.toList()));
 

@@ -27,8 +27,10 @@ import java.nio.charset.StandardCharsets;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 
-import io.netty.util.concurrent.FastThreadLocal;
 import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.cassandra.utils.memory.MemoryUtil;
+
+import io.netty.util.concurrent.FastThreadLocal;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.DATA_OUTPUT_BUFFER_ALLOCATE_TYPE;
 import static org.apache.cassandra.config.CassandraRelevantProperties.DOB_DOUBLING_THRESHOLD_MB;
@@ -60,7 +62,7 @@ public class DataOutputBuffer extends BufferedDataOutputStreamPlus
      * Scratch buffers used mostly for serializing in memory. It's important to call #close() when finished
      * to keep the memory overhead from being too large in the system.
      */
-    public static final FastThreadLocal<DataOutputBuffer> scratchBuffer = new FastThreadLocal<DataOutputBuffer>()
+    public static final FastThreadLocal<DataOutputBuffer> scratchBuffer = new FastThreadLocal<>()
     {
         @Override
         protected DataOutputBuffer initialValue()
@@ -183,7 +185,8 @@ public class DataOutputBuffer extends BufferedDataOutputStreamPlus
 
     protected void setBuffer(ByteBuffer newBuffer)
     {
-        FileUtils.clean(buffer); // free if direct
+        // free if direct
+        MemoryUtil.clean(buffer);
         buffer = newBuffer;
     }
 
@@ -196,6 +199,33 @@ public class DataOutputBuffer extends BufferedDataOutputStreamPlus
     public void clear()
     {
         buffer.clear();
+    }
+
+    /**
+     * True if this buffer holds a heap array, the precondition {@link #readFully} and
+     * {@link #getData()} both require. This class allocates such a buffer by default. Note that
+     * {@link #scratchBuffer} does NOT meet it: it allocates off heap unless
+     * {@code cassandra.dob.allocate_type} says otherwise.
+     */
+    public boolean hasArray()
+    {
+        return buffer.hasArray();
+    }
+
+    /**
+     * Reads {@code length} bytes from {@code in} directly into the array of this buffer.
+     *
+     * This makes one copy. A call to {@code in.readFully(byte[])} and then to
+     * {@link #write(byte[], int, int)} makes two, because it copies through a transfer buffer.
+     *
+     * Use this method only on a buffer that holds a heap array: check {@link #hasArray()} first.
+     */
+    public void readFully(DataInputPlus in, int length) throws IOException
+    {
+        if (buffer.remaining() < length)
+            expandToFit(length - buffer.remaining());
+        in.readFully(buffer.array(), buffer.arrayOffset() + buffer.position(), length);
+        buffer.position(buffer.position() + length);
     }
 
     @VisibleForTesting
@@ -285,6 +315,18 @@ public class DataOutputBuffer extends BufferedDataOutputStreamPlus
     public byte[] toByteArray()
     {
         ByteBuffer buffer = buffer();
+        byte[] result = new byte[buffer.remaining()];
+        buffer.get(result);
+        return result;
+    }
+
+    /**
+     * If the calling logic knows that no new calls to this object will happen after calling this
+     * method, then this method can avoid the ByteBuffer copying done in {@link #buffer()}.
+     */
+    public byte[] unsafeToByteArray()
+    {
+        ByteBuffer buffer = unsafeGetBufferAndFlip();
         byte[] result = new byte[buffer.remaining()];
         buffer.get(result);
         return result;

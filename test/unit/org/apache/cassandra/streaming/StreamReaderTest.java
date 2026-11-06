@@ -27,11 +27,12 @@ import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 
+import net.jpountz.lz4.LZ4Factory;
+
 import org.junit.Before;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
-import net.jpountz.lz4.LZ4Factory;
 import org.apache.cassandra.SchemaLoader;
 import org.apache.cassandra.ServerTestUtils;
 import org.apache.cassandra.config.DatabaseDescriptor;
@@ -51,6 +52,7 @@ import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper;
 import org.apache.cassandra.io.sstable.SSTableMultiWriter;
 import org.apache.cassandra.io.sstable.SSTableSimpleIterator;
+import org.apache.cassandra.io.sstable.SSTableTxnSingleStreamWriter;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.Version;
@@ -70,7 +72,10 @@ import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.TimeUUID;
 
-import static org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper.*;
+import static java.util.Collections.emptyList;
+import static org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper.broadcastAddress;
+import static org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper.node1;
+import static org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper.randomInt;
 import static org.apache.cassandra.tcm.ownership.OwnershipUtils.beginJoin;
 import static org.apache.cassandra.tcm.ownership.OwnershipUtils.beginMove;
 import static org.apache.cassandra.tcm.ownership.OwnershipUtils.setLocalTokens;
@@ -366,7 +371,7 @@ public class StreamReaderTest
         StreamResultFuture future = StreamResultFuture.createInitiator(nextTimeUUID(), StreamOperation.REPAIR, Collections.<StreamEventHandler>emptyList(), streamCoordinator);
 
         InetAddressAndPort peer = FBUtilities.getBroadcastAddressAndPort();
-        streamCoordinator.addSessionInfo(new SessionInfo(peer, 0, peer, Collections.emptyList(), Collections.emptyList(), StreamSession.State.INITIALIZED, ""));
+        streamCoordinator.addSessionInfo(new SessionInfo(peer, 0, peer, emptyList(), emptyList(), StreamSession.State.INITIALIZED, ""));
 
         StreamSession session = streamCoordinator.getOrCreateOutboundSession(peer);
         session.init(future);
@@ -380,7 +385,7 @@ public class StreamReaderTest
         CassandraStreamHeader streamHeader = streamMessageHeader(tokens);
         long startMetricCount = StorageMetrics.totalOpsForInvalidToken.getCount();
         IStreamReader reader = streamReader(header, streamHeader, session);
-        StreamSummary streamSummary = new StreamSummary(streamHeader.tableId, 1, 0);
+        StreamSummary streamSummary = new StreamSummary(streamHeader.tableId, emptyList(), 1, 0);
         session.prepareReceiving(streamSummary);
         reader.read(incomingStream(tokens));
         assertEquals(StorageMetrics.totalOpsForInvalidToken.getCount(), startMetricCount);
@@ -392,7 +397,7 @@ public class StreamReaderTest
         StreamMessageHeader header = streamHeader();
         CassandraStreamHeader streamHeader = streamMessageHeader(tokens);
         long startMetricCount = StorageMetrics.totalOpsForInvalidToken.getCount();
-        StreamSummary streamSummary = new StreamSummary(streamHeader.tableId, 1, 0);
+        StreamSummary streamSummary = new StreamSummary(streamHeader.tableId, emptyList(), 1, 0);
         session.prepareReceiving(streamSummary);
         try
         {
@@ -498,7 +503,7 @@ public class StreamReaderTest
             super(header, streamHeader, session);
         }
 
-        protected SSTableMultiWriter createWriter(ColumnFamilyStore cfs, long totalSize, long repairedAt, TimeUUID pendingRepair, SSTableFormat<?,?> format) throws IOException
+        protected SSTableTxnSingleStreamWriter createWriter(ColumnFamilyStore cfs, long totalSize, long repairedAt, TimeUUID pendingRepair, SSTableFormat<?,?> format) throws IOException
         {
             return super.createWriter(cfs, totalSize, repairedAt, pendingRepair, format);
         }

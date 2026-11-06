@@ -19,18 +19,22 @@
 package org.apache.cassandra.tcm.transformations;
 
 import java.io.IOException;
+import java.util.HashSet;
 import java.util.Objects;
+import java.util.Set;
+import java.util.function.Function;
 
 import org.apache.cassandra.exceptions.ExceptionCode;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
-import org.apache.cassandra.tcm.Transformation;
-import org.apache.cassandra.tcm.serialization.AsymmetricMetadataSerializer;
-import org.apache.cassandra.tcm.serialization.Version;
+import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.tcm.ClusterMetadata;
-import org.apache.cassandra.tcm.sequences.LockedRanges;
+import org.apache.cassandra.tcm.Transformation;
 import org.apache.cassandra.tcm.membership.NodeId;
 import org.apache.cassandra.tcm.ownership.PlacementDeltas;
+import org.apache.cassandra.tcm.sequences.LockedRanges;
+import org.apache.cassandra.tcm.serialization.AsymmetricMetadataSerializer;
+import org.apache.cassandra.tcm.serialization.Version;
 
 public abstract class ApplyPlacementDeltas implements Transformation
 {
@@ -60,6 +64,13 @@ public abstract class ApplyPlacementDeltas implements Transformation
         return delta;
     }
 
+    public Set<NodeId> affectedPeers(Function<InetAddressAndPort, NodeId> nodeIdLookup)
+    {
+        Set<NodeId> affectedPeers = new HashSet<>();
+        delta.forEach((replication, d) -> affectedPeers.addAll(d.affectedPeers(nodeIdLookup)));
+        return affectedPeers;
+    }
+
     @Override
     public final Result execute(ClusterMetadata prev)
     {
@@ -72,7 +83,7 @@ public abstract class ApplyPlacementDeltas implements Transformation
         ClusterMetadata.Transformer next = prev.transformer();
 
         if (!delta.isEmpty())
-            next = next.with(delta.apply(prev.nextEpoch(), prev.placements));
+            next = next.with(delta.apply(prev.directory, prev.nextEpoch(), prev.placements()));
 
         next = transform(prev, next);
 

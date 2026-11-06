@@ -20,13 +20,12 @@ package org.apache.cassandra.schema;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.util.Collections;
 import java.util.Set;
 import java.util.function.Supplier;
 
 import com.google.common.collect.ImmutableMap;
 
-import org.apache.cassandra.locator.MetaStrategy;
-import org.apache.cassandra.utils.JVMStabilityInspector;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -35,6 +34,8 @@ import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.cql3.statements.schema.CreateTableStatement;
 import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.exceptions.CasWriteTimeoutException;
+import org.apache.cassandra.locator.MetaStrategy;
+import org.apache.cassandra.service.accord.topology.FastPathStrategy;
 import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.tcm.MetadataSnapshots;
@@ -43,7 +44,9 @@ import org.apache.cassandra.tcm.log.Entry;
 import org.apache.cassandra.tcm.log.LogReader;
 import org.apache.cassandra.tcm.log.LogState;
 import org.apache.cassandra.tcm.transformations.cms.PreInitialize;
+import org.apache.cassandra.utils.JVMStabilityInspector;
 
+import static org.apache.cassandra.schema.SchemaConstants.METADATA_KEYSPACE_NAME;
 import static org.apache.cassandra.tcm.Epoch.FIRST;
 
 public final class DistributedMetadataLogKeyspace
@@ -63,7 +66,7 @@ public final class DistributedMetadataLogKeyspace
      */
     public static final long GENERATION = 0;
 
-    public static final TableId LOG_TABLE_ID = TableId.unsafeDeterministic(SchemaConstants.METADATA_KEYSPACE_NAME, TABLE_NAME);
+    public static final TableId LOG_TABLE_ID = TableId.unsafeDeterministic(METADATA_KEYSPACE_NAME, TABLE_NAME);
     public static final String LOG_TABLE_CQL = "CREATE TABLE %s.%s ("
                                                + "epoch bigint,"
                                                + "entry_id bigint,"
@@ -78,16 +81,16 @@ public final class DistributedMetadataLogKeyspace
                                                           "compaction_window_size","1")))
         .build();
 
-    public static boolean initialize() throws IOException
+    public static boolean insertPreInitialize(PreInitialize preInit) throws IOException
     {
         try
         {
             String init = String.format("INSERT INTO %s.%s (epoch, transformation, kind, entry_id) " +
                                         "VALUES(?, ?, ?, ?) " +
-                                        "IF NOT EXISTS", SchemaConstants.METADATA_KEYSPACE_NAME, TABLE_NAME);
+                                        "IF NOT EXISTS", METADATA_KEYSPACE_NAME, TABLE_NAME);
             UntypedResultSet result = QueryProcessor.execute(init, ConsistencyLevel.QUORUM,
                                                              FIRST.getEpoch(),
-                                                             Transformation.Kind.PRE_INITIALIZE_CMS.toVersionedBytes(PreInitialize.blank()),
+                                                             Transformation.Kind.PRE_INITIALIZE_CMS.toVersionedBytes(preInit),
                                                              Transformation.Kind.PRE_INITIALIZE_CMS.id,
                                                              Entry.Id.NONE.entryId);
 
@@ -122,21 +125,25 @@ public final class DistributedMetadataLogKeyspace
     {
         try
         {
-            if (previousEpoch.is(FIRST) && !initialize())
+            // log is not initialized yet this is unexpected
+            if (previousEpoch.isBefore(FIRST))
+            {
+                logger.warn("Previous epoch {} indicates that the {} has not been initialized yet, " +
+                            "not committing entry {}/{} at epoch {}",
+                            previousEpoch, METADATA_KEYSPACE_NAME, entryId, transform, nextEpoch);
                 return false;
+            }
 
-            // TODO get lowest supported metadata version from ClusterMetadata
-            ByteBuffer serializedEvent = transform.kind().toVersionedBytes(transform);
-
+            ByteBuffer serializedTransform = transform.kind().toVersionedBytes(transform);
             String query = String.format("INSERT INTO %s.%s (epoch, entry_id, transformation, kind) " +
                                          "VALUES (?, ?, ?, ?) " +
                                          "IF NOT EXISTS;",
-                                         SchemaConstants.METADATA_KEYSPACE_NAME, TABLE_NAME);
+                                         METADATA_KEYSPACE_NAME, TABLE_NAME);
             UntypedResultSet result = QueryProcessor.execute(query,
                                                              ConsistencyLevel.QUORUM,
                                                              nextEpoch.getEpoch(),
                                                              entryId.entryId,
-                                                             serializedEvent,
+                                                             serializedTransform,
                                                              transform.kind().id);
 
             return result.one().getBoolean("[applied]");
@@ -148,6 +155,7 @@ public final class DistributedMetadataLogKeyspace
         }
         catch (Throwable t)
         {
+            JVMStabilityInspector.inspectThrowable(t);
             logger.error("Caught an exception while trying to CAS", t);
             return false;
         }
@@ -184,8 +192,29 @@ public final class DistributedMetadataLogKeyspace
             // note that we want all entries with epoch >= since - but since we use a reverse partitioner, we actually
             // want all entries where the token is less than token(since)
             UntypedResultSet resultSet = execute(String.format("SELECT epoch, kind, transformation, entry_id FROM %s.%s WHERE token(epoch) <= token(?)",
-                                                               SchemaConstants.METADATA_KEYSPACE_NAME, TABLE_NAME),
+                                                               METADATA_KEYSPACE_NAME, TABLE_NAME),
                                                  consistencyLevel, since.getEpoch());
+            EntryHolder entryHolder = new EntryHolder(since);
+            for (UntypedResultSet.Row row : resultSet)
+            {
+                long entryId = row.getLong("entry_id");
+                Epoch epoch = Epoch.create(row.getLong("epoch"));
+                Transformation.Kind kind = Transformation.Kind.fromId(row.getInt("kind"));
+                Transformation transform = kind.fromVersionedBytes(row.getBlob("transformation"));
+                entryHolder.add(new Entry(new Entry.Id(entryId), epoch, transform));
+            }
+            return entryHolder;
+        }
+
+        public EntryHolder getEntries(Epoch since, Epoch until) throws IOException
+        {
+            // during gossip upgrade we have epoch = Long.MIN_VALUE + 1 (and the reverse partitioner doesn't support negative keys)
+            since = since.isBefore(Epoch.EMPTY) ? Epoch.EMPTY : since;
+            // note that we want all entries with epoch >= since - but since we use a reverse partitioner, we actually
+            // want all entries where the token is less than token(since)
+            UntypedResultSet resultSet = execute(String.format("SELECT epoch, kind, transformation, entry_id FROM %s.%s WHERE token(epoch) <= token(?) AND token(epoch) >= token(?)",
+                                                               SchemaConstants.METADATA_KEYSPACE_NAME, TABLE_NAME),
+                                                 consistencyLevel, since.getEpoch(), until.getEpoch());
             EntryHolder entryHolder = new EntryHolder(since);
             for (UntypedResultSet.Row row : resultSet)
             {
@@ -214,7 +243,7 @@ public final class DistributedMetadataLogKeyspace
 
     private static TableMetadata.Builder parse(String cql, String table, String description)
     {
-        return CreateTableStatement.parse(String.format(cql, SchemaConstants.METADATA_KEYSPACE_NAME, table), SchemaConstants.METADATA_KEYSPACE_NAME)
+        return CreateTableStatement.parse(String.format(cql, METADATA_KEYSPACE_NAME, table), METADATA_KEYSPACE_NAME)
                                    .id(LOG_TABLE_ID)
                                    .epoch(FIRST)
                                    .comment(description);
@@ -222,6 +251,11 @@ public final class DistributedMetadataLogKeyspace
 
     public static KeyspaceMetadata initialMetadata(Set<String> knownDatacenters)
     {
-        return KeyspaceMetadata.create(SchemaConstants.METADATA_KEYSPACE_NAME, new KeyspaceParams(true, ReplicationParams.simpleMeta(1, knownDatacenters)), Tables.of(Log));
+        return KeyspaceMetadata.create(METADATA_KEYSPACE_NAME, new KeyspaceParams(true, ReplicationParams.simpleMeta(1, knownDatacenters), FastPathStrategy.simple()), Tables.of(Log));
+    }
+
+    public static KeyspaceMetadata initialMetadata(String datacenter)
+    {
+        return initialMetadata(Collections.singleton(datacenter));
     }
 }

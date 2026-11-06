@@ -27,6 +27,13 @@ options {
     private final List<ErrorListener> listeners = new ArrayList<ErrorListener>();
     protected final List<ColumnIdentifier> bindVariables = new ArrayList<ColumnIdentifier>();
 
+    // enables parsing txn specific syntax when true
+    protected boolean isParsingTxn = false;
+
+    protected List<RowDataReference.Raw> references;
+
+    private Token statementBeginMarker;
+
     public static final Set<String> reservedTypeNames = new HashSet<String>()
     {{
         add("byte");
@@ -57,6 +64,19 @@ options {
         Json.Marker marker = new Json.Marker(bindVariables.size());
         bindVariables.add(name);
         return marker;
+    }
+
+    public RowDataReference.Raw newRowDataReference(Selectable.RawIdentifier tuple, Selectable.Raw selectable)
+    {
+        if (!isParsingTxn)
+            throw new SyntaxException("Cannot create a row data reference unless parsing a transaction");
+
+        if (references == null)
+            references = new ArrayList<>();
+
+        RowDataReference.Raw reference = RowDataReference.Raw.fromSelectable(tuple, selectable);
+        references.add(reference);
+        return reference;
     }
 
     public void addErrorListener(ErrorListener listener)
@@ -122,14 +142,24 @@ options {
         return res;
     }
 
-    public void addRawUpdate(List<Pair<ColumnIdentifier, Operation.RawUpdate>> operations, ColumnIdentifier key, Operation.RawUpdate update)
+    public void addRawUpdate(UpdateStatement.OperationCollector collector, ColumnIdentifier key, Operation.RawUpdate update)
     {
-        for (Pair<ColumnIdentifier, Operation.RawUpdate> p : operations)
-        {
-            if (p.left.equals(key) && !p.right.isCompatibleWith(update))
-                addRecognitionError("Multiple incompatible setting of column " + key);
-        }
-        operations.add(Pair.create(key, update));
+        if (collector.conflictsWithExistingUpdate(key, update))
+            addRecognitionError("Multiple incompatible setting of column " + key);
+        if (collector.conflictsWithExistingSubstitution(key))
+            addRecognitionError("Normal and reference operations for " + key);
+
+        collector.addRawUpdate(key, update);
+    }
+
+    public void addRawReferenceOperation(UpdateStatement.OperationCollector collector, ColumnIdentifier key, ReferenceOperation.Raw update)
+    {
+        if (collector.conflictsWithExistingUpdate(key))
+            addRecognitionError("Multiple incompatible setting of column " + key);
+        if (collector.conflictsWithExistingSubstitution(key))
+            addRecognitionError("Normal and reference operations for " + key);
+
+        collector.addRawReferenceOperation(key, update);
     }
 
     public Set<Permission> filterPermissions(Set<Permission> permissions, IResource resource)
@@ -186,6 +216,19 @@ options {
     {
         // Do nothing.
     }
+
+    public Token stmtBegins()
+    {
+        statementBeginMarker = input.LT(1);
+        return statementBeginMarker;
+    }
+
+    public StatementSource stmtSrc()
+    {
+        StatementSource stmtSrc = StatementSource.create(statementBeginMarker);
+        statementBeginMarker = null;
+        return stmtSrc;
+    }
 }
 
 /** STATEMENTS **/
@@ -236,6 +279,19 @@ cqlStatement returns [CQLStatement.Raw stmt]
     | st42=addIdentityStatement            { $stmt = st42; }
     | st43=dropIdentityStatement           { $stmt = st43; }
     | st44=listSuperUsersStatement         { $stmt = st44; }
+    | st45=copyTableStatement              { $stmt = st45; }
+    | st46=batchTxnStatement               { $stmt = st46; }
+    | st47=letStatement                    { $stmt = st47; }
+    | st48=commentOnKeyspaceStatement      { $stmt = st48; }
+    | st49=securityLabelOnKeyspaceStatement { $stmt = st49; }
+    | st50=commentOnTableStatement         { $stmt = st50; }
+    | st51=securityLabelOnTableStatement   { $stmt = st51; }
+    | st52=commentOnColumnStatement        { $stmt = st52; }
+    | st53=securityLabelOnColumnStatement  { $stmt = st53; }
+    | st54=commentOnUserTypeStatement      { $stmt = st54; }
+    | st55=securityLabelOnUserTypeStatement    { $stmt = st55; }
+    | st56=commentOnUserTypeFieldStatement     { $stmt = st56; }
+    | st57=securityLabelOnUserTypeFieldStatement   { $stmt = st57; }
     ;
 
 /*
@@ -259,6 +315,8 @@ selectStatement returns [SelectStatement.RawStatement expr]
         List<Selectable.Raw> groups = new ArrayList<>();
         boolean allowFiltering = false;
         boolean isJson = false;
+        SelectOptions options = new SelectOptions();
+        stmtBegins();
     }
     : K_SELECT
         // json is a valid column name. By consequence, we need to resolve the ambiguity for "json - json"
@@ -270,15 +328,45 @@ selectStatement returns [SelectStatement.RawStatement expr]
       ( K_PER K_PARTITION K_LIMIT rows=intValue { perPartitionLimit = rows; } )?
       ( K_LIMIT rows=intValue { limit = rows; } )?
       ( K_ALLOW K_FILTERING  { allowFiltering = true; } )?
+      ( K_WITH properties[options] )?
       {
           SelectStatement.Parameters params = new SelectStatement.Parameters(orderings,
                                                                              groups,
                                                                              $sclause.isDistinct,
                                                                              allowFiltering,
-                                                                             isJson);
+                                                                             isJson,
+                                                                             null);
           WhereClause where = wclause == null ? WhereClause.empty() : wclause.build();
-          $expr = new SelectStatement.RawStatement(cf, params, $sclause.selectors, where, limit, perPartitionLimit);
+          $expr = new SelectStatement.RawStatement(cf, params, $sclause.selectors, where, limit, perPartitionLimit, stmtSrc(), options);
       }
+    ;
+    
+/**
+ * ex. LET x = (SELECT * FROM <table> WHERE k=1 AND c=2)
+ * ex. LET y = (SELECT * FROM <table> WHERE k=1 LIMIT 1)
+ */
+letStatement returns [SelectStatement.RawStatement expr]
+    @init {
+        Term.Raw limit = null;
+    }
+    : K_LET txnVar=IDENT '='
+      '(' { stmtBegins(); } K_SELECT assignments=letSelectors K_FROM cf=columnFamilyName K_WHERE wclause=whereClause ( K_LIMIT rows=intValue { limit = rows; } )? ')'
+      {
+          SelectStatement.Parameters params = new SelectStatement.Parameters(Collections.emptyList(), Collections.emptyList(), false, false, false, $txnVar.text);
+          WhereClause where = wclause == null ? WhereClause.empty() : wclause.build();
+
+          $expr = new SelectStatement.RawStatement(cf, params, assignments, where, limit, null, stmtSrc(), SelectOptions.EMPTY);
+      }
+    ;
+    
+letSelectors returns [List<RawSelector> expr]
+    : t1=letSelector { $expr = new ArrayList<RawSelector>(); $expr.add(t1); } (',' tN=letSelector { $expr.add(tN); })*
+    | '\*' { $expr = Collections.<RawSelector>emptyList();}
+    ;
+    
+letSelector returns [RawSelector s]
+    @init{ ColumnIdentifier alias = null; }
+    : us=unaliasedSelector { $s = new RawSelector(us, alias); }
     ;
 
 selectClause returns [boolean isDistinct, List<RawSelector> selectors]
@@ -474,6 +562,9 @@ groupByClause[List<Selectable.Raw> groups]
  *
  */
 insertStatement returns [ModificationStatement.Parsed expr]
+    @init {
+        stmtBegins();
+    }
     : K_INSERT K_INTO cf=columnFamilyName
         ( st1=normalInsertStatement[cf] { $expr = st1; }
         | K_JSON st2=jsonInsertStatement[cf] { $expr = st2; })
@@ -488,12 +579,17 @@ normalInsertStatement [QualifiedName qn] returns [UpdateStatement.ParsedInsert e
     }
     : '(' c1=cident { columnNames.add(c1); }  ( ',' cn=cident { columnNames.add(cn); } )* ')'
       K_VALUES
-      '(' v1=term { values.add(v1); } ( ',' vn=term { values.add(vn); } )* ')'
+      '(' insertValue[values] ( ',' insertValue[values] )* ')'
       ( K_IF K_NOT K_EXISTS { ifNotExists = true; } )?
       ( usingClause[attrs] )?
       {
-          $expr = new UpdateStatement.ParsedInsert(qn, attrs, columnNames, values, ifNotExists);
+          $expr = new UpdateStatement.ParsedInsert(qn, attrs, columnNames, values, ifNotExists, stmtSrc(), isParsingTxn);
       }
+    ;
+
+insertValue[List<Term.Raw> values]
+    : t=term { values.add(t); }
+    | {isParsingTxn}? dr=rowDataReference { values.add(new ReferenceValue.Substitution.Raw(dr)); }
     ;
 
 jsonInsertStatement [QualifiedName qn] returns [UpdateStatement.ParsedInsertJson expr]
@@ -507,7 +603,7 @@ jsonInsertStatement [QualifiedName qn] returns [UpdateStatement.ParsedInsertJson
       ( K_IF K_NOT K_EXISTS { ifNotExists = true; } )?
       ( usingClause[attrs] )?
       {
-          $expr = new UpdateStatement.ParsedInsertJson(qn, attrs, val, defaultUnset, ifNotExists);
+          $expr = new UpdateStatement.ParsedInsertJson(qn, attrs, val, defaultUnset, ifNotExists, stmtSrc(), isParsingTxn);
       }
     ;
 
@@ -536,8 +632,9 @@ usingClauseObjective[Attributes.Raw attrs]
 updateStatement returns [UpdateStatement.ParsedUpdate expr]
     @init {
         Attributes.Raw attrs = new Attributes.Raw();
-        List<Pair<ColumnIdentifier, Operation.RawUpdate>> operations = new ArrayList<>();
+        UpdateStatement.OperationCollector operations = new UpdateStatement.OperationCollector();
         boolean ifExists = false;
+        stmtBegins();
     }
     : K_UPDATE cf=columnFamilyName
       ( usingClause[attrs] )?
@@ -550,7 +647,9 @@ updateStatement returns [UpdateStatement.ParsedUpdate expr]
                                                    operations,
                                                    wclause.build(),
                                                    conditions == null ? Collections.<ColumnCondition.Raw>emptyList() : conditions,
-                                                   ifExists);
+                                                   ifExists,
+                                                   isParsingTxn,
+                                                   stmtSrc());
      }
     ;
 
@@ -571,6 +670,7 @@ deleteStatement returns [DeleteStatement.Parsed expr]
         Attributes.Raw attrs = new Attributes.Raw();
         List<Operation.RawDeletion> columnDeletions = Collections.emptyList();
         boolean ifExists = false;
+        stmtBegins();
     }
     : K_DELETE ( dels=deleteSelection { columnDeletions = dels; } )?
       K_FROM cf=columnFamilyName
@@ -583,7 +683,9 @@ deleteStatement returns [DeleteStatement.Parsed expr]
                                              columnDeletions,
                                              wclause.build(),
                                              conditions == null ? Collections.<ColumnCondition.Raw>emptyList() : conditions,
-                                             ifExists);
+                                             ifExists,
+                                             stmtSrc(),
+                                             isParsingTxn);
       }
     ;
 
@@ -647,6 +749,115 @@ batchStatementObjective returns [ModificationStatement.Parsed statement]
     : i=insertStatement  { $statement = i; }
     | u=updateStatement  { $statement = u; }
     | d=deleteStatement  { $statement = d; }
+    ;
+
+/**
+ * ex. conditional update returning pre-update values
+ *
+ * BEGIN TRANSACTION
+ *   LET row1 = (SELECT * FROM <table> WHERE k=1 AND c=2);
+ *   LET row2 = (SELECT * FROM <table> WHERE k=2 AND c=2);
+ *   SELECT row1.v, row2.v;
+ *   IF row1.v = 3 AND row2.v = 4 THEN
+ *     UPDATE <table> SET v = row1.v + 1 WHERE k = 1 AND c = 2;
+ *   END IF
+ * COMMIT TRANSACTION
+ *
+ * ex. read-only transaction
+ * 
+ * BEGIN TRANSACTION
+ *   SELECT * FROM <table> WHERE k=1 AND c=2;
+ * COMMIT TRANSACTION
+ *
+ * ex. write-only transaction
+ * 
+ * BEGIN TRANSACTION
+ *   INSERT INTO <table> (k, c, v) VALUES (0, 0, 1);
+ * COMMIT TRANSACTION
+ */
+batchTxnStatement returns [TransactionStatement.Parsed expr]
+    @init {
+        isParsingTxn = true;
+        List<SelectStatement.RawStatement> assignments = new ArrayList<>();
+        SelectStatement.RawStatement select = null;
+        List<RowDataReference.Raw> returning = null;
+        List<List<ConditionStatement.Raw>> conditions = new ArrayList<>();
+        List<List<ModificationStatement.Parsed>> updates = new ArrayList<>();
+    }
+    : K_BEGIN K_TRANSACTION
+      ( let=letStatement ';' { assignments.add(let); })*
+      ( ( (selectStatement) => s=selectStatement ';' { select = s; }) | ( K_SELECT drs=rowDataReferences ';' { returning = drs; }) )?
+      (
+          K_IF c=txnConditions K_THEN u=updateStatements { conditions.add(c); if (!u.isEmpty()) updates.add(u); else throw new SyntaxException(TransactionStatement.MISSING_BODY_BLOCK_MESSAGE); }
+          ( K_ELSE K_IF c=txnConditions K_THEN u=updateStatements { conditions.add(c); if (!u.isEmpty()) updates.add(u); else throw new SyntaxException(TransactionStatement.MISSING_BODY_BLOCK_MESSAGE); } )*
+          ( K_ELSE u=updateStatements { conditions.add(Collections.singletonList(new ConditionStatement.Raw(null, ConditionStatement.Kind.ELSE, null))); if (!u.isEmpty()) updates.add(u); else throw new SyntaxException(TransactionStatement.MISSING_BODY_BLOCK_MESSAGE); } )?
+          K_END K_IF
+      )?
+      ( u=updateStatements { if (!u.isEmpty()) updates.add(u); } )
+      (K_COMMIT K_TRANSACTION)
+    {
+        $expr = new TransactionStatement.Parsed(assignments, select, returning, updates, conditions, references);
+    }
+    ;
+    finally { isParsingTxn = false; }
+
+updateStatements returns [List<ModificationStatement.Parsed> updates]
+    @init {
+        updates = new ArrayList<ModificationStatement.Parsed>();
+    }
+    : (upd=batchStatementObjective ';' { updates.add(upd); })*
+    ;
+
+rowDataReferences returns [List<RowDataReference.Raw> refs]
+    : r1=rowDataReference { refs = new ArrayList<RowDataReference.Raw>(); refs.add(r1); } (',' rN=rowDataReference { refs.add(rN); })*
+    ;
+
+rowDataReference returns [RowDataReference.Raw rawRef]
+    @init { Selectable.RawIdentifier tuple = null; Selectable.Raw selectable = null; }
+    @after { $rawRef = newRowDataReference(tuple, selectable); }
+    : t=sident ('.' s=referenceSelection)? { tuple = t; selectable = s; }
+    ;
+
+referenceSelection returns [Selectable.Raw s]
+    : g=referenceSelectionWithoutField m=selectorModifier[g] {$s = m;}
+    ;
+
+referenceSelectionWithoutField returns [Selectable.Raw s]
+    @init { Selectable.Raw tmp = null; }
+    @after { $s = tmp; }
+    : sn=sident  { tmp=sn; }
+    | (selectionTypeHint)=> h=selectionTypeHint { tmp=h; }
+    | t=selectionTupleOrNestedSelector { tmp=t; }
+    | l=selectionList { tmp=l; }
+    | m=selectionMapOrSet { tmp=m; }
+    // UDTs are equivalent to maps from the syntax point of view, so the final decision will be done in Selectable.WithMapOrUdt
+    ;
+
+txnConditions returns [List<ConditionStatement.Raw> conditions]
+    @init { conditions = new ArrayList<ConditionStatement.Raw>(); }
+    : txnColumnCondition[conditions] ( K_AND txnColumnCondition[conditions] )*
+    ;
+
+txnConditionKind returns [ConditionStatement.Kind op]
+    : '='  { $op = ConditionStatement.Kind.EQ; }
+    | '<'  { $op = ConditionStatement.Kind.LT; }
+    | '<=' { $op = ConditionStatement.Kind.LTE; }
+    | '>'  { $op = ConditionStatement.Kind.GT; }
+    | '>=' { $op = ConditionStatement.Kind.GTE; }
+    | '!=' { $op = ConditionStatement.Kind.NEQ; }
+    ;
+
+txnColumnCondition[List<ConditionStatement.Raw> conditions]
+    : lhs=rowDataReference
+      ( 
+        K_IS 
+        (
+            K_NOT K_NULL { conditions.add(new ConditionStatement.Raw(lhs, ConditionStatement.Kind.IS_NOT_NULL, null)); }
+            | K_NULL { conditions.add(new ConditionStatement.Raw(lhs, ConditionStatement.Kind.IS_NULL, null)); }
+        )
+        | (txnConditionKind term)=> op=txnConditionKind t=term { conditions.add(new ConditionStatement.Raw(lhs, op, t)); }
+      )
+    | lhs=term op=txnConditionKind rhs=rowDataReference { conditions.add(new ConditionStatement.Raw(lhs, op, rhs)); }
     ;
 
 createAggregateStatement returns [CreateAggregateStatement.Raw stmt]
@@ -779,10 +990,45 @@ tableDefinition[CreateTableStatement.Raw stmt]
     ;
 
 tableColumns[CreateTableStatement.Raw stmt]
-    @init { boolean isStatic = false; }
-    : k=ident v=comparatorType (K_STATIC { isStatic = true; })? (mask=columnMask)? { $stmt.addColumn(k, v, isStatic, mask); }
+    @init { boolean isStatic = false; boolean isNotNull = false; }
+    : k=ident v=comparatorType (K_STATIC { isStatic = true; })? (K_NOT K_NULL { isNotNull = true; })? (mask=columnMask)? (constraints=columnConstraints)? { $stmt.addColumn(k, v, isStatic, isNotNull, mask, constraints); }
         (K_PRIMARY K_KEY { $stmt.setPartitionKeyColumn(k); })?
     | K_PRIMARY K_KEY '(' tablePartitionKey[stmt] (',' c=ident { $stmt.markClusteringColumn(c); } )* ')'
+    ;
+
+columnConstraints returns [ColumnConstraints.Raw constraints]
+    @init {
+        boolean isStatic = false;
+        List constraintsList = new ArrayList();
+    }
+    : K_CHECK cc=columnConstraint { constraintsList.add(cc); } (K_AND cc=columnConstraint { constraintsList.add(cc); })* { $constraints = new ColumnConstraints.Raw(constraintsList); }
+    ;
+
+columnConstraint returns [ColumnConstraint columnConstraint]
+    @init { List<String> arguments = new ArrayList<>(); }
+    : K_NOT K_NULL
+    {
+        $columnConstraint = new UnaryFunctionColumnConstraint.Raw("NOT_NULL").prepare();
+    }
+    | funcName=ident columnConstraintsArguments[arguments] (op=relationType t=value)?
+    {
+        if (op != null && t != null)
+        {
+            $columnConstraint = new FunctionColumnConstraint.Raw(funcName, arguments, op, t.getText()).prepare();
+        }
+        else
+        {
+            $columnConstraint = new UnaryFunctionColumnConstraint.Raw(funcName, arguments).prepare();
+        }
+    }
+    | k=ident op=relationType t=value
+    {
+        $columnConstraint = new ScalarColumnConstraint.Raw(k, op, t.getText()).prepare();
+    }
+    | funcName=ident
+    {
+         $columnConstraint = new UnaryFunctionColumnConstraint.Raw(funcName).prepare();
+    }
     ;
 
 columnMask returns [ColumnMask.Raw mask]
@@ -793,6 +1039,12 @@ columnMask returns [ColumnMask.Raw mask]
 
 columnMaskArguments[List<Term.Raw> arguments]
     : '('  ')' | '(' c=term { arguments.add(c); } (',' cn=term { arguments.add(cn); })* ')'
+    ;
+
+columnConstraintsArguments[List<String> arguments]
+    : '('  ')'
+    | '(' c=term { try { arguments.add(c.toString()); } catch (Throwable t) { throw new SyntaxException("Constraint function parameters need to be strings."); }; } (',' cn=term { try { arguments.add(cn.toString()); } catch (Throwable t) { throw new SyntaxException("Constraint function parameters need to be strings."); }; })* ')'
+    | '(' ci=ident { throw new SyntaxException("Constraint function parameters need to be strings."); } (',' cni=ident)* ')'
     ;
 
 tablePartitionKey[CreateTableStatement.Raw stmt]
@@ -811,6 +1063,28 @@ tableProperty[CreateTableStatement.Raw stmt]
 tableClusteringOrder[CreateTableStatement.Raw stmt]
     @init{ boolean ascending = true; }
     : k=ident (K_ASC | K_DESC { ascending = false; } ) { $stmt.extendClusteringOrder(k, ascending); }
+    ;
+
+/**
+ * CREATE TABLE [IF NOT EXISTS] <NEW_TABLE> LIKE <OLD_TABLE> WITH <property> = <value> AND ...;
+ */
+copyTableStatement returns  [CopyTableStatement.Raw stmt]
+    @init { boolean ifNotExists = false; }
+    : K_CREATE K_COLUMNFAMILY (K_IF K_NOT K_EXISTS { ifNotExists = true; } )?
+      newCf=columnFamilyName K_LIKE oldCf=columnFamilyName
+      { $stmt = new CopyTableStatement.Raw(newCf, oldCf, ifNotExists); }
+      ( K_WITH propertyOrOption[stmt] ( K_AND propertyOrOption[stmt] )*)?
+    ;
+
+propertyOrOption[CopyTableStatement.Raw stmt]
+    : likeOption[stmt]
+    | property[stmt.attrs]
+    ;
+
+likeOption[CopyTableStatement.Raw stmt]
+    : K_INDEXES {$stmt.addLikeOption(CopyTableStatement.CreateLikeOption.INDEXES);}
+    | K_COMMENTS {$stmt.addLikeOption(CopyTableStatement.CreateLikeOption.COMMENTS);}
+    | K_SECURITY K_LABELS {$stmt.addLikeOption(CopyTableStatement.CreateLikeOption.SECURITY_LABELS);}
     ;
 
 /**
@@ -953,12 +1227,14 @@ alterTableStatement returns [AlterTableStatement.Raw stmt]
 
       | K_ALTER ( K_IF K_EXISTS { $stmt.ifColumnExists(true); } )? id=cident
               ( mask=columnMask { $stmt.mask(id, mask); }
-              | K_DROP K_MASKED { $stmt.mask(id, null); } )
+              | constraints=columnConstraints { $stmt.constraint(id, constraints); }
+              | K_DROP K_MASKED { $stmt.mask(id, null); }
+              | K_DROP K_CHECK { $stmt.constraint(id, null); })
 
       | K_ADD ( K_IF K_NOT K_EXISTS { $stmt.ifColumnNotExists(true); } )?
-              (        id=ident  v=comparatorType  b=isStaticColumn (m=columnMask)? { $stmt.add(id,  v,  b, m);  }
-               | ('('  id1=ident v1=comparatorType b1=isStaticColumn (m1=columnMask)? { $stmt.add(id1, v1, b1, m1); }
-                 ( ',' idn=ident vn=comparatorType bn=isStaticColumn (mn=columnMask)? { $stmt.add(idn, vn, bn, mn); mn=null; } )* ')') )
+              (        id=ident  v=comparatorType  b=isStaticColumn (m=columnMask)? (c=columnConstraints)? { $stmt.add(id,  v,  b, m, c);  }
+               | ('('  id1=ident v1=comparatorType b1=isStaticColumn (m1=columnMask)? (c=columnConstraints)? { $stmt.add(id1, v1, b1, m1, c); }
+                 ( ',' idn=ident vn=comparatorType bn=isStaticColumn (mn=columnMask)? (c=columnConstraints)? { $stmt.add(idn, vn, bn, mn, c); mn=null; c=null;} )* ')') )
 
       | K_DROP ( K_IF K_EXISTS { $stmt.ifColumnExists(true); } )?
                (       id=ident { $stmt.drop(id);  }
@@ -1020,6 +1296,89 @@ alterTypeStatement returns [AlterTypeStatement.Raw stmt]
 dropKeyspaceStatement returns [DropKeyspaceStatement.Raw stmt]
     @init { boolean ifExists = false; }
     : K_DROP K_KEYSPACE (K_IF K_EXISTS { ifExists = true; } )? ks=keyspaceName { $stmt = new DropKeyspaceStatement.Raw(ks, ifExists); }
+    ;
+
+/**
+ * COMMENT ON KEYSPACE <keyspace> IS <comment>;
+ */
+commentOnKeyspaceStatement returns [CommentOnKeyspaceStatement.Raw stmt]
+    : K_COMMENT K_ON K_KEYSPACE ks=keyspaceName K_IS (comment=STRING_LITERAL | K_NULL) { $stmt = new CommentOnKeyspaceStatement.Raw(ks, comment != null ? $comment.text : null); }
+    ;
+
+/**
+ * SECURITY LABEL [FOR <provider>] ON KEYSPACE <keyspace> IS <label>;
+ */
+securityLabelOnKeyspaceStatement returns [SecurityLabelOnKeyspaceStatement.Raw stmt]
+    @init { String provider = null; }
+    : K_SECURITY K_LABEL (K_FOR prov=noncol_ident { provider = prov.toString(); })? K_ON K_KEYSPACE ks=keyspaceName K_IS (label=STRING_LITERAL | K_NULL) { $stmt = new SecurityLabelOnKeyspaceStatement.Raw(ks, label != null ? $label.text : null, provider); }
+    ;
+
+/**
+ * COMMENT ON TABLE <table> IS <comment>;
+ */
+commentOnTableStatement returns [CommentOnTableStatement.Raw stmt]
+    : K_COMMENT K_ON K_COLUMNFAMILY cf=columnFamilyName K_IS (comment=STRING_LITERAL | K_NULL) { $stmt = new CommentOnTableStatement.Raw(cf, comment != null ? $comment.text : null); }
+    ;
+
+/**
+ * SECURITY LABEL [FOR <provider>] ON TABLE <table> IS <label>;
+ */
+securityLabelOnTableStatement returns [SecurityLabelOnTableStatement.Raw stmt]
+    @init { String provider = null; }
+    : K_SECURITY K_LABEL (K_FOR prov=noncol_ident { provider = prov.toString(); })? K_ON K_COLUMNFAMILY cf=columnFamilyName K_IS (label=STRING_LITERAL | K_NULL) { $stmt = new SecurityLabelOnTableStatement.Raw(cf, label != null ? $label.text : null, provider); }
+    ;
+
+/**
+ * COMMENT ON COLUMN <table>.<column> IS <comment>;
+ * COMMENT ON COLUMN <keyspace>.<table>.<column> IS <comment>;
+ */
+commentOnColumnStatement returns [CommentOnColumnStatement.Raw stmt]
+    : K_COMMENT K_ON K_COLUMN columnRef=columnReference K_IS (comment=STRING_LITERAL | K_NULL)
+      { $stmt = new CommentOnColumnStatement.Raw($columnRef.table, $columnRef.column, comment != null ? $comment.text : null); }
+    ;
+
+/**
+ * SECURITY LABEL [FOR <provider>] ON COLUMN <table>.<column> IS <label>;
+ * SECURITY LABEL [FOR <provider>] ON COLUMN <keyspace>.<table>.<column> IS <label>;
+ */
+securityLabelOnColumnStatement returns [SecurityLabelOnColumnStatement.Raw stmt]
+    @init { String provider = null; }
+    : K_SECURITY K_LABEL (K_FOR prov=noncol_ident { provider = prov.toString(); })? K_ON K_COLUMN columnRef=columnReference K_IS (label=STRING_LITERAL | K_NULL)
+      { $stmt = new SecurityLabelOnColumnStatement.Raw($columnRef.table, $columnRef.column, label != null ? $label.text : null, provider); }
+    ;
+
+/**
+ * COMMENT ON TYPE <type> IS <comment>;
+ */
+commentOnUserTypeStatement returns [CommentOnUserTypeStatement.Raw stmt]
+    : K_COMMENT K_ON K_TYPE tn=userTypeName K_IS (comment=STRING_LITERAL | K_NULL) { $stmt = new CommentOnUserTypeStatement.Raw(tn, comment != null ? $comment.text : null); }
+    ;
+
+/**
+ * SECURITY LABEL [FOR <provider>] ON TYPE <type> IS <label>;
+ */
+securityLabelOnUserTypeStatement returns [SecurityLabelOnUserTypeStatement.Raw stmt]
+    @init { String provider = null; }
+    : K_SECURITY K_LABEL (K_FOR prov=noncol_ident { provider = prov.toString(); })? K_ON K_TYPE tn=userTypeName K_IS (label=STRING_LITERAL | K_NULL) { $stmt = new SecurityLabelOnUserTypeStatement.Raw(tn, label != null ? $label.text : null, provider); }
+    ;
+
+/**
+ * COMMENT ON FIELD <type>.<field> IS <comment>;
+ * COMMENT ON FIELD <keyspace>.<type>.<field> IS <comment>;
+ */
+commentOnUserTypeFieldStatement returns [CommentOnUserTypeFieldStatement.Raw stmt]
+    : K_COMMENT K_ON K_FIELD typeFieldRef=typeFieldReference K_IS (comment=STRING_LITERAL | K_NULL)
+      { $stmt = new CommentOnUserTypeFieldStatement.Raw($typeFieldRef.typeName, $typeFieldRef.field, comment != null ? $comment.text : null); }
+    ;
+
+/**
+ * SECURITY LABEL [FOR <provider>] ON FIELD <type>.<field> IS <label>;
+ * SECURITY LABEL [FOR <provider>] ON FIELD <keyspace>.<type>.<field> IS <label>;
+ */
+securityLabelOnUserTypeFieldStatement returns [SecurityLabelOnUserTypeFieldStatement.Raw stmt]
+    @init { String provider = null; }
+    : K_SECURITY K_LABEL (K_FOR prov=noncol_ident { provider = prov.toString(); })? K_ON K_FIELD typeFieldRef=typeFieldReference K_IS (label=STRING_LITERAL | K_NULL)
+      { $stmt = new SecurityLabelOnUserTypeFieldStatement.Raw($typeFieldRef.typeName, $typeFieldRef.field, label != null ? $label.text : null, provider); }
     ;
 
 /**
@@ -1200,15 +1559,8 @@ createUserStatement returns [CreateRoleStatement stmt]
         {
            throw new SyntaxException("Options 'password' and 'hashed password' are mutually exclusive");
         }
-        if (opts.getPassword().isPresent() && opts.isGeneratedPassword())
-        {
-           throw new SyntaxException("Options 'password' and 'generated password' are mutually exclusive");
-        }
-        if (opts.getHashedPassword().isPresent() && opts.isGeneratedPassword())
-        {
-           throw new SyntaxException("Options 'hashed password' and 'generated password' are mutually exclusive");
-        }
-        $stmt = new CreateRoleStatement(name, opts, DCPermissions.all(), CIDRPermissions.all(), ifNotExists); }
+        $stmt = new CreateRoleStatement(name, opts, DCPermissions.all(), CIDRPermissions.all(), ifNotExists);
+      }
     ;
 
 /**
@@ -1282,10 +1634,11 @@ listUsersStatement returns [ListRolesStatement stmt]
     ;
 
 /**
- * CREATE ROLE [IF NOT EXISTS] <rolename> [ [WITH] option [ [AND] option ]* ]
+ * CREATE [GENERATED] ROLE [IF NOT EXISTS] <rolename> [ [WITH] option [ [AND] option ]* ]
  *
  * where option can be:
  *  PASSWORD = '<password>'
+ *  GENERATED PASSWORD
  *  SUPERUSER = (true|false)
  *  LOGIN = (true|false)
  *  OPTIONS = { 'k1':'v1', 'k2':'v2'}
@@ -1300,8 +1653,9 @@ createRoleStatement returns [CreateRoleStatement stmt]
         DCPermissions.Builder dcperms = DCPermissions.builder();
         CIDRPermissions.Builder cidrperms = CIDRPermissions.builder();
         boolean ifNotExists = false;
+        boolean isGeneratedName = false;
     }
-    : K_CREATE K_ROLE (K_IF K_NOT K_EXISTS { ifNotExists = true; })? name=userOrRoleName
+    : K_CREATE (K_GENERATED { isGeneratedName = true; })? K_ROLE (K_IF K_NOT K_EXISTS { ifNotExists = true; })? (name=userOrRoleName)?
       ( K_WITH roleOptions[opts, dcperms, cidrperms] )?
       {
         // set defaults if they weren't explictly supplied
@@ -1324,6 +1678,18 @@ createRoleStatement returns [CreateRoleStatement stmt]
         if (opts.getHashedPassword().isPresent() && opts.isGeneratedPassword())
         {
            throw new SyntaxException("Options 'hashed password' and 'generated password' are mutually exclusive");
+        }
+        if (isGeneratedName)
+        {
+           if (name != null)
+           {
+               throw new SyntaxException("Name can not be specified together with GENERATED keyword.");
+           }
+           if (ifNotExists)
+           {
+               throw new SyntaxException("GENERATED keyword for role creation can not be used together with IF NOT EXISTS.");
+           }
+           opts.setOption(IRoleManager.Option.GENERATED_NAME, true);
         }
         $stmt = new CreateRoleStatement(name, opts, dcperms.build(), cidrperms.build(), ifNotExists);
       }
@@ -1514,10 +1880,36 @@ indexName returns [QualifiedName name]
     : (ksName[name] '.')? idxName[name]
     ;
 
+indexNameOrWildcard returns [QualifiedName name]
+    : n=indexName { $name = n; }
+    | '\*'        { $name = QualifiedName.WILDCARD; }
+    ;
+
+indexNamesOrWildcards returns [Set<QualifiedName> names]
+    @init { $names = new HashSet<QualifiedName>(); }
+    : '{' ( t1=indexNameOrWildcard { names.add(t1); } ( ',' tn=indexNameOrWildcard { names.add(tn); } )* )? '}'
+    ;
+
 columnFamilyName returns [QualifiedName name]
     @init { $name = new QualifiedName(); }
     : (ksName[name] '.')? cfName[name]
     ;
+
+columnReference returns [QualifiedName table, ColumnIdentifier column]
+    @init { $table = new QualifiedName(); }
+    : cfName[$table] '.' col=cident
+      { $column = col; }
+    | ksName[$table] '.' cfName[$table] '.' col=cident
+      { $column = col; }
+    ;
+
+typeFieldReference returns [UTName typeName, FieldIdentifier field]
+    : ut=non_type_ident '.' fld=fident
+      { $typeName = new UTName(null, ut); $field = fld; }
+    | ks=noncol_ident '.' ut=non_type_ident '.' fld=fident
+      { $typeName = new UTName(ks, ut); $field = fld; }
+    ;
+
 
 userTypeName returns [UTName name]
     : (ks=noncol_ident '.')? ut=non_type_ident { $name = new UTName(ks, ut); }
@@ -1690,18 +2082,18 @@ simpleTerm returns [Term.Raw term]
     | K_CAST '(' t=simpleTerm K_AS n=native_type ')' { $term = FunctionCall.Raw.newCast(t, n); }
     ;
 
-columnOperation[List<Pair<ColumnIdentifier, Operation.RawUpdate>> operations]
+columnOperation[UpdateStatement.OperationCollector operations]
     : key=cident columnOperationDifferentiator[operations, key]
     ;
 
-columnOperationDifferentiator[List<Pair<ColumnIdentifier, Operation.RawUpdate>> operations, ColumnIdentifier key]
+columnOperationDifferentiator[UpdateStatement.OperationCollector operations, ColumnIdentifier key]
     : '=' normalColumnOperation[operations, key]
     | shorthandColumnOperation[operations, key]
     | '[' k=term ']' collectionColumnOperation[operations, key, k]
     | '.' field=fident udtColumnOperation[operations, key, field]
     ;
 
-normalColumnOperation[List<Pair<ColumnIdentifier, Operation.RawUpdate>> operations, ColumnIdentifier key]
+normalColumnOperation[UpdateStatement.OperationCollector operations, ColumnIdentifier key]
     : t=term ('+' c=cident )?
       {
           if (c == null)
@@ -1729,27 +2121,56 @@ normalColumnOperation[List<Pair<ColumnIdentifier, Operation.RawUpdate>> operatio
               addRecognitionError("Only expressions of the form X = X " + ($i.text.charAt(0) == '-' ? '-' : '+') + " <value> are supported.");
           addRawUpdate(operations, key, new Operation.Addition(Constants.Literal.integer($i.text)));
       }
+     | {isParsingTxn}? r=rowDataReference
+       {
+           addRawReferenceOperation(operations, key, new ReferenceOperation.Raw(new Operation.SetValue(r), key, new ReferenceValue.Substitution.Raw(r)));
+       }
     ;
 
-shorthandColumnOperation[List<Pair<ColumnIdentifier, Operation.RawUpdate>> operations, ColumnIdentifier key]
-    : sig=('+=' | '-=') t=term
-      {
-          addRawUpdate(operations, key, $sig.text.equals("+=") ? new Operation.Addition(t) : new Operation.Substraction(t));
-      }
+shorthandColumnOperation[UpdateStatement.OperationCollector operations, ColumnIdentifier key]
+    : sig=('+=' | '-=')
+      (
+          t=term
+          {
+              addRawUpdate(operations, key, $sig.text.equals("+=") ? new Operation.Addition(t) : new Operation.Substraction(t));
+          }
+          | {isParsingTxn}? dr=rowDataReference
+            {
+                ReferenceValue.Raw right = new ReferenceValue.Substitution.Raw(dr);
+                Operation.RawUpdate operation = $sig.text.equals("+=") ? new Operation.Addition(dr) : new Operation.Substraction(dr);
+                addRawReferenceOperation(operations, key, new ReferenceOperation.Raw(operation, key, right));
+            }
+      )
     ;
 
-collectionColumnOperation[List<Pair<ColumnIdentifier, Operation.RawUpdate>> operations, ColumnIdentifier key, Term.Raw k]
-    : '=' t=term
-      {
-          addRawUpdate(operations, key, new Operation.SetElement(k, t));
-      }
+collectionColumnOperation[UpdateStatement.OperationCollector operations, ColumnIdentifier key, Term.Raw k]
+    : '='
+      (
+          t=term
+          {
+              addRawUpdate(operations, key, new Operation.SetElement(k, t));
+          }
+          | {isParsingTxn}? dr=rowDataReference
+            {
+                ReferenceValue.Raw right = new ReferenceValue.Substitution.Raw(dr);
+                addRawReferenceOperation(operations, key, new ReferenceOperation.Raw(new Operation.SetElement(k, dr), key, right));
+            }
+      )
     ;
 
-udtColumnOperation[List<Pair<ColumnIdentifier, Operation.RawUpdate>> operations, ColumnIdentifier key, FieldIdentifier field]
-    : '=' t=term
-      {
-          addRawUpdate(operations, key, new Operation.SetField(field, t));
-      }
+udtColumnOperation[UpdateStatement.OperationCollector operations, ColumnIdentifier key, FieldIdentifier field]
+    : '='
+      (
+          t=term
+          {
+              addRawUpdate(operations, key, new Operation.SetField(field, t));
+          }
+          | {isParsingTxn}? dr=rowDataReference
+            {
+                ReferenceValue.Raw right = new ReferenceValue.Substitution.Raw(dr);
+                addRawReferenceOperation(operations, key, new ReferenceOperation.Raw(new Operation.SetField(field, dr), key, right));
+            }
+      )
     ;
 
 columnCondition returns [ColumnCondition.Raw condition]
@@ -1773,9 +2194,15 @@ properties[PropertyDefinitions props]
     : property[props] (K_AND property[props])*
     ;
 
+indexProperty returns [String s]
+    : 'included_indexes' { s = "included_indexes"; }
+    | 'excluded_indexes' { s = "excluded_indexes"; }
+    ;
+
 property[PropertyDefinitions props]
     : k=noncol_ident '=' simple=propertyValue { try { $props.addProperty(k.toString(), simple); } catch (SyntaxException e) { addRecognitionError(e.getMessage()); } }
     | k=noncol_ident '=' map=fullMapLiteral { try { $props.addProperty(k.toString(), convertPropertyMap(map)); } catch (SyntaxException e) { addRecognitionError(e.getMessage()); } }
+    | s=indexProperty '=' names=indexNamesOrWildcards { try { $props.addProperty(s, names); } catch (SyntaxException e) { addRecognitionError(e.getMessage()); } }
     ;
 
 propertyValue returns [String str]
@@ -1952,12 +2379,14 @@ vector_type returns [CQL3Type.Raw vt]
 username
     : IDENT
     | STRING_LITERAL
+    | unreserved_keyword
     | QUOTED_NAME { addRecognitionError("Quoted strings are are not supported for user names and USER is deprecated, please use ROLE");}
     ;
 
 identity
     : IDENT
     | STRING_LITERAL
+    | unreserved_keyword
     | QUOTED_NAME { addRecognitionError("Quoted strings are are not supported for identity");}
     ;
 
@@ -2024,6 +2453,7 @@ basic_unreserved_keyword returns [String str]
         | K_ONLY
         | K_STATIC
         | K_FROZEN
+        | K_FOR
         | K_TUPLE
         | K_FUNCTION
         | K_FUNCTIONS
@@ -2055,5 +2485,20 @@ basic_unreserved_keyword returns [String str]
         | K_VECTOR
         | K_ANN
         | K_BETWEEN
+        | K_CHECK
+        | K_INDEXES
+        | K_COMMIT
+        | K_END
+        | K_LET
+        | K_THEN
+        | K_ELSE
+        | K_TRANSACTION
+        | K_COMMENT
+        | K_COMMENTS
+        | K_SECURITY
+        | K_LABEL
+        | K_LABELS
+        | K_FIELD
+        | K_COLUMN
         ) { $str = $k.text; }
     ;

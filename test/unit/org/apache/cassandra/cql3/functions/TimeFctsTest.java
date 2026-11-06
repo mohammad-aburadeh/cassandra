@@ -18,21 +18,26 @@
 package org.apache.cassandra.cql3.functions;
 
 import java.nio.ByteBuffer;
-import java.time.*;
+import java.time.LocalDate;
+import java.time.LocalTime;
+import java.time.ZoneOffset;
+import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.Date;
 
 import org.junit.Test;
 
+import org.apache.cassandra.cql3.QueryOptions;
 import org.apache.cassandra.db.marshal.LongType;
 import org.apache.cassandra.db.marshal.SimpleDateType;
 import org.apache.cassandra.db.marshal.TimeUUIDType;
 import org.apache.cassandra.db.marshal.TimestampType;
-import org.apache.cassandra.transport.ProtocolVersion;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.TimeUUID;
 
-import static org.apache.cassandra.cql3.functions.TimeFcts.*;
+import static org.apache.cassandra.cql3.functions.TimeFcts.toDate;
+import static org.apache.cassandra.cql3.functions.TimeFcts.toTimestamp;
+import static org.apache.cassandra.cql3.functions.TimeFcts.toUnixTimestamp;
 import static org.apache.cassandra.utils.TimeUUID.Generator.atUnixMillisAsBytes;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNull;
@@ -183,7 +188,7 @@ public class TimeFctsTest
 
     private static ByteBuffer executeFunction(Function function, ByteBuffer input)
     {
-        Arguments arguments = function.newArguments(ProtocolVersion.CURRENT);
+        Arguments arguments = function.newArguments(QueryOptions.DEFAULT);
         arguments.set(0, input);
         return ((ScalarFunction) function).execute(arguments);
     }

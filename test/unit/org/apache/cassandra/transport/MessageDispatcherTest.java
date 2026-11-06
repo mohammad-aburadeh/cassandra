@@ -22,17 +22,19 @@ import java.util.concurrent.Callable;
 import java.util.concurrent.TimeUnit;
 
 import com.google.common.util.concurrent.Uninterruptibles;
+
 import org.junit.AfterClass;
 import org.junit.Assert;
 import org.junit.BeforeClass;
 import org.junit.Test;
+import org.mockito.Mockito;
 
-import io.netty.channel.Channel;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.metrics.ClientMetrics;
 import org.apache.cassandra.service.QueryState;
 import org.apache.cassandra.transport.messages.AuthResponse;
-import org.mockito.Mockito;
+
+import io.netty.channel.Channel;
 
 public class MessageDispatcherTest
 {
@@ -155,7 +157,7 @@ public class MessageDispatcherTest
     public long tryAuth(Callable<Long> check, Message.Request request) throws Exception
     {
         long start = check.call();
-        dispatch.dispatch(null, request, (channel,req,response) -> null, ClientResourceLimits.Overload.NONE);
+        dispatch.dispatch(null, request, (p, channel, req, response) -> null, null, ClientResourceLimits.Overload.NONE);
 
         // While this is timeout based, we should be *well below* a full second on any of this processing in any sane environment.
         long timeout = System.currentTimeMillis();
@@ -174,9 +176,10 @@ public class MessageDispatcherTest
         }
 
         @Override
-        void processRequest(Channel channel,
+        <P> void processRequest(Channel channel,
                             Message.Request request,
-                            FlushItemConverter forFlusher,
+                            FlushItemConverter<P> forFlusher,
+                            P param,
                             ClientResourceLimits.Overload backpressure,
                             RequestTime requestTime)
         {
@@ -188,7 +191,7 @@ public class MessageDispatcherTest
     {
         Connection.Tracker tracker = Mockito.mock(Connection.Tracker.class);
         Mockito.when(tracker.isRunning()).thenAnswer(invocation -> true);
-        Connection c = Mockito.mock(Connection.class);
+        Connection c = Mockito.mock(ServerConnection.class);
         Mockito.when(c.getTracker()).thenAnswer(invocation -> tracker);
         return c;
     }

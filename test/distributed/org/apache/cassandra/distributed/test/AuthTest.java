@@ -22,11 +22,12 @@ import java.io.IOException;
 import java.util.Collections;
 import java.util.function.Function;
 
-import org.junit.Test;
-
 import com.datastax.driver.core.PlainTextAuthProvider;
 import com.datastax.driver.core.Session;
 import com.datastax.driver.core.policies.DCAwareRoundRobinPolicy;
+
+import org.junit.Test;
+
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.ICoordinator;
@@ -80,6 +81,8 @@ public class AuthTest extends TestBaseImpl
                                         .withTokenSupplier(TokenSupplier.evenlyDistributedTokens(2, 1))
                                         .withConfig(config -> config.with(NETWORK, GOSSIP, NATIVE_PROTOCOL)
                                                                     .set("authenticator", "PasswordAuthenticator")
+                                                                    // Test drops all TCM communication, which precludes topology discovery
+                                                                    .set("accord.enabled", false)
                                                                     .set("credentials_validity", "2s")) // revert to OSS default
                                         .start())
         {

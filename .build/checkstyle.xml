@@ -58,14 +58,14 @@
     </module>
 
     <module name="SuppressWithNearbyCommentFilter">
-      <property name="commentFormat" value="checkstyle: permit this invocation"/>
-      <property name="idFormat" value="blockPathToFile"/>
-      <property name="influenceFormat" value="0"/>
+       <property name="commentFormat" value="checkstyle: permit this invocation"/>
+       <property name="idFormat" value="blockInstantNow|blockPathToFile|blockToCases"/>
+       <property name="influenceFormat" value="0"/>
     </module>
 
     <module name="SuppressWithNearbyCommentFilter">
       <property name="commentFormat" value="checkstyle: permit this invocation"/>
-      <property name="idFormat" value="blockToCases"/>
+      <property name="idFormat" value="blockInstantNow"/>
       <property name="influenceFormat" value="0"/>
     </module>
 
@@ -185,6 +185,15 @@
 
     <module name="IllegalType"> <!-- usage of var check -->
       <property name="illegalClassNames" value="var"/>
+    </module>
+
+    <module name="AvoidStarImport"/>
+    <module name="ImportOrder">
+      <property name="groups" value="java,javax,/^com\./,/^net\./,/^org\./,/^accord\./,/^org\.apache\.cassandra\./"/>
+      <property name="ordered" value="true"/>
+      <property name="separated" value="true"/>
+      <property name="option" value="bottom"/>
+      <property name="sortStaticImportsAlphabetically" value="true"/>
     </module>
 
     <module name="RedundantImport"/>

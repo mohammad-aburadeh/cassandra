@@ -23,11 +23,12 @@ import java.util.BitSet;
 import java.util.Map;
 import java.util.function.Consumer;
 
+import com.carrotsearch.hppc.ObjectIntHashMap;
 import com.google.common.collect.Iterables;
 import com.google.common.collect.Maps;
 
-import com.carrotsearch.hppc.ObjectIntHashMap;
 import net.nicoulaj.compilecommand.annotations.Inline;
+
 import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.ClusteringBound;
 import org.apache.cassandra.db.DecoratedKey;
@@ -52,6 +53,7 @@ import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.Replica;
 import org.apache.cassandra.locator.ReplicaPlan;
 import org.apache.cassandra.schema.ColumnMetadata;
+import org.apache.cassandra.service.reads.repair.ReadRepair.ReadRepairSource;
 
 public class RowIteratorMergeListener<E extends Endpoints<E>>
         implements UnfilteredRowIterators.MergeListener
@@ -390,13 +392,13 @@ public class RowIteratorMergeListener<E extends Endpoints<E>>
             else if (repairs[i] != null)
                 update = repairs[i].build();
 
-            Mutation mutation = BlockingReadRepairs.createRepairMutation(update, readPlan.consistencyLevel(), replica.endpoint(), false);
+            Mutation mutation = BlockingReadRepairs.createRepairMutation(update, readPlan.consistencyLevel(), replica.endpoint(), false, readRepair.coordinatorPotentialTxnConflicts());
             if (mutation == null)
                 continue;
 
             mutations.put(replica, mutation);
         }
 
-        readRepair.repairPartition(partitionKey, mutations, repairPlan);
+        readRepair.repairPartition(partitionKey, mutations, repairPlan, ReadRepairSource.OTHER);
     }
 }

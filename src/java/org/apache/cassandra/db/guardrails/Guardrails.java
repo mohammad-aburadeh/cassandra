@@ -23,10 +23,14 @@ import java.util.Map;
 import java.util.Set;
 import java.util.function.Function;
 import java.util.stream.Collectors;
+
 import javax.annotation.Nullable;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.core.type.TypeReference;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableSet;
+
 import org.apache.commons.lang3.StringUtils;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
@@ -36,9 +40,12 @@ import org.apache.cassandra.config.DurationSpec;
 import org.apache.cassandra.config.GuardrailsOptions;
 import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.compaction.TimeWindowCompactionStrategy;
+import org.apache.cassandra.io.compress.IDictionaryCompressor;
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.schema.SystemDistributedKeyspace;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.service.disk.usage.DiskUsageBroadcaster;
+import org.apache.cassandra.utils.JsonUtils;
 import org.apache.cassandra.utils.MBeanWrapper;
 
 import static java.lang.String.format;
@@ -144,6 +151,17 @@ public final class Guardrails implements GuardrailsMBean
                  "Table Properties");
 
     /**
+     * Guardrail warning about, ignoring or rejecting the usage of certain keyspace properties.
+     */
+    public static final Values<String> keyspaceProperties =
+    new Values<>("keyspace_properties",
+                 null,
+                 state -> CONFIG_PROVIDER.getOrCreate(state).getKeyspacePropertiesWarned(),
+                 state -> CONFIG_PROVIDER.getOrCreate(state).getKeyspacePropertiesIgnored(),
+                 state -> CONFIG_PROVIDER.getOrCreate(state).getKeyspacePropertiesDisallowed(),
+                 "Keyspace Properties");
+
+    /**
      * Guardrail disabling user-provided timestamps.
      */
     public static final EnableFlag userTimestampsEnabled =
@@ -242,7 +260,7 @@ public final class Guardrails implements GuardrailsMBean
                            "Filtering query with intersection on mutable columns at consistency level requiring coordinator reconciliation");
 
     /**
-     * Guardrail on the number of elements returned within page.
+     * Guardrail on the requested page size in rows.
      */
     public static final MaxThreshold pageSize =
     new MaxThreshold("page_size",
@@ -253,6 +271,20 @@ public final class Guardrails implements GuardrailsMBean
                      isWarning ? format("Query for table %s with page size %s exceeds warning threshold of %s.",
                                         what, value, threshold)
                                : format("Aborting query for table %s, page size %s exceeds fail threshold of %s.",
+                                        what, value, threshold));
+
+    /**
+     * Guardrail on the requested page size in bytes.
+     */
+    public static final MaxThreshold pageSizeInBytes =
+    new MaxThreshold("page_size_in_bytes",
+                     null,
+                     state -> sizeToBytes(CONFIG_PROVIDER.getOrCreate(state).getPageSizeInBytesWarnThreshold()),
+                     state -> sizeToBytes(CONFIG_PROVIDER.getOrCreate(state).getPageSizeInBytesFailThreshold()),
+                     (isWarning, what, value, threshold) ->
+                     isWarning ? format("Query for table %s with page size %s bytes exceeds warning threshold of %s bytes.",
+                                        what, value, threshold)
+                               : format("Aborting query for table %s, page size %s bytes exceeds fail threshold of %s bytes.",
                                         what, value, threshold));
 
     /**
@@ -361,7 +393,7 @@ public final class Guardrails implements GuardrailsMBean
                                     what, value, isWarning ? "warning" : "failure", threshold));
 
     /**
-     * Guardrail on the size of a collection.
+     * Guardrail on the size of a simple type column.
      */
     public static final MaxThreshold columnValueSize =
     new MaxThreshold("column_value_size",
@@ -371,6 +403,45 @@ public final class Guardrails implements GuardrailsMBean
                      (isWarning, what, value, threshold) ->
                      format("Value of column '%s' has size %s, this exceeds the %s threshold of %s.",
                             what, value, isWarning ? "warning" : "failure", threshold));
+
+
+    /**
+     * Guardrail on the size of an ascii type column.
+     */
+    public static final MaxThreshold columnAsciiValueSize =
+    new MaxThreshold("column_ascii_value_size",
+                     null,
+                     state -> sizeToBytes(CONFIG_PROVIDER.getOrCreate(state).getColumnAsciiValueSizeWarnThreshold()),
+                     state -> sizeToBytes(CONFIG_PROVIDER.getOrCreate(state).getColumnAsciiValueSizeFailThreshold()),
+                     (isWarning, what, value, threshold) ->
+                     format("Value of column '%s' has size %s, this exceeds the %s threshold of %s.",
+                            what, value, isWarning ? "warning" : "failure", threshold));
+
+    /**
+     * Guardrail on the size of a blob type column.
+     */
+    public static final MaxThreshold columnBlobValueSize =
+    new MaxThreshold("column_blob_value_size",
+                     null,
+                     state -> sizeToBytes(CONFIG_PROVIDER.getOrCreate(state).getColumnBlobValueSizeWarnThreshold()),
+                     state -> sizeToBytes(CONFIG_PROVIDER.getOrCreate(state).getColumnBlobValueSizeFailThreshold()),
+                     (isWarning, what, value, threshold) ->
+                     format("Value of column '%s' has size %s, this exceeds the %s threshold of %s.",
+                            what, value, isWarning ? "warning" : "failure", threshold));
+
+
+    /**
+     * Guardrail on the size of a text and varchar type column.
+     */
+    public static final MaxThreshold columnTextAndVarcharValueSize =
+    new MaxThreshold("column_text_value_size",
+                     null,
+                     state -> sizeToBytes(CONFIG_PROVIDER.getOrCreate(state).getColumnTextAndVarcharValueSizeWarnThreshold()),
+                     state -> sizeToBytes(CONFIG_PROVIDER.getOrCreate(state).getColumnTextAndVarcharValueSizeFailThreshold()),
+                     (isWarning, what, value, threshold) ->
+                     format("Value of column '%s' has size %s, this exceeds the %s threshold of %s.",
+                            what, value, isWarning ? "warning" : "failure", threshold));
+
 
     /**
      * Guardrail on the size of a collection.
@@ -383,6 +454,45 @@ public final class Guardrails implements GuardrailsMBean
                      (isWarning, what, value, threshold) ->
                      format("Detected collection %s of size %s, this exceeds the %s threshold of %s.",
                             what, value, isWarning ? "warning" : "failure", threshold));
+
+    /**
+     * Guardrail on the size of a map collection.
+     */
+    public static final FallbackThreshold<MaxThreshold> collectionMapSize = new FallbackThreshold<>(
+    new MaxThreshold("collection_map_size",
+                     null,
+                     state -> sizeToBytes(CONFIG_PROVIDER.getOrCreate(state).getCollectionMapSizeWarnThreshold()),
+                     state -> sizeToBytes(CONFIG_PROVIDER.getOrCreate(state).getCollectionMapSizeFailThreshold()),
+                     (isWarning, what, value, threshold) ->
+                     format("Detected collection %s of size %s, this exceeds the %s threshold of %s.",
+                            what, value, isWarning ? "warning" : "failure", threshold)),
+    collectionSize);
+
+    /**
+     * Guardrail on the size of a set collection.
+     */
+    public static final FallbackThreshold<MaxThreshold> collectionSetSize = new FallbackThreshold<>(
+    new MaxThreshold("collection_set_size",
+                     null,
+                     state -> sizeToBytes(CONFIG_PROVIDER.getOrCreate(state).getCollectionSetSizeWarnThreshold()),
+                     state -> sizeToBytes(CONFIG_PROVIDER.getOrCreate(state).getCollectionSetSizeFailThreshold()),
+                     (isWarning, what, value, threshold) ->
+                     format("Detected collection %s of size %s, this exceeds the %s threshold of %s.",
+                            what, value, isWarning ? "warning" : "failure", threshold))
+    , collectionSize);
+
+    /**
+     * Guardrail on the size of a list collection.
+     */
+    public static final FallbackThreshold<MaxThreshold> collectionListSize = new FallbackThreshold<>(
+    new MaxThreshold("collection_list_size",
+                     null,
+                     state -> sizeToBytes(CONFIG_PROVIDER.getOrCreate(state).getCollectionListSizeWarnThreshold()),
+                     state -> sizeToBytes(CONFIG_PROVIDER.getOrCreate(state).getCollectionListSizeFailThreshold()),
+                     (isWarning, what, value, threshold) ->
+                     format("Detected collection %s of size %s, this exceeds the %s threshold of %s.",
+                            what, value, isWarning ? "warning" : "failure", threshold)),
+    collectionSize);
 
     /**
      * Guardrail on the number of items of a collection.
@@ -465,10 +575,39 @@ public final class Guardrails implements GuardrailsMBean
                      isWarning ? "Replica disk usage exceeds warning threshold"
                                : "Write request failed because disk usage exceeds failure threshold");
     /**
+     * Guardrail on the data disk usage of replicas across a datacenter which replicates a given keyspace.
+     * This is used at write time to verify the status of any node which might replicate a given keyspace.
+     */
+    public static final Predicates<String> diskUsageKeyspaceWideProtection =
+    new Predicates<>("disk_usage_keyspace_wide_protection",
+                     null,
+                     state -> DiskUsageBroadcaster.instance::isDatacenterStuffed,
+                     state -> DiskUsageBroadcaster.instance::isDatacenterFull,
+                     (isWarning, value) ->
+                     isWarning ? "Disk usage in keyspace datacenter exceeds warning threshold"
+                               : "Write request failed because disk usage exceeds failure threshold in keyspace datacenter.");
+
+    /**
+     * Guardrail on client driver versions. Warns or rejects connections from drivers
+     * whose version is below the configured minimum for that driver name.
+     * Connections that do not report a driver name or version are considered valid.
+     */
+    public static final ClientDriverVersionGuardrail minimumClientDriverVersion =
+    new ClientDriverVersionGuardrail(
+            state -> CONFIG_PROVIDER.getOrCreate(state).getMinimumClientDriverVersionsWarned(),
+            state -> CONFIG_PROVIDER.getOrCreate(state).getMinimumClientDriverVersionsDisallowed());
+
+    /**
      * Guardrail on passwords for CREATE / ALTER ROLE statements.
      */
-    public static final PasswordGuardrail password =
-    new PasswordGuardrail(() -> CONFIG_PROVIDER.getOrCreate(null).getPasswordValidatorConfig());
+    public static final PasswordPolicyGuardrail passwordPolicy =
+    new PasswordPolicyGuardrail(() -> CONFIG_PROVIDER.getOrCreate(null).getPasswordPolicyConfig());
+
+    /**
+     * Guardrail on name for CREATE ROLE / USER statements.
+     */
+    public static final RoleNamePolicyGuardrail roleNamePolicy =
+    new RoleNamePolicyGuardrail(() -> CONFIG_PROVIDER.getOrCreate(null).getRoleNamePolicyConfig());
 
     static
     {
@@ -489,6 +628,12 @@ public final class Guardrails implements GuardrailsMBean
                      (isWarning, what, value, threshold) ->
                      format("The keyspace %s has a replication factor of %s, below the %s threshold of %s.",
                             what, value, isWarning ? "warning" : "failure", threshold));
+
+    /**
+     * Guardrail on the minimum CMS size (aggregate replication factor across DCs).
+     */
+    public static final CMSSizeGuardrail minimumCmsSize =
+    new CMSSizeGuardrail(state -> CONFIG_PROVIDER.getOrCreate(state).getMinimumCmsSizeFailThreshold());
 
     /**
      * Guardrail on the maximum replication factor.
@@ -542,6 +687,18 @@ public final class Guardrails implements GuardrailsMBean
                             what, value, isWarning ? "warning" : "failure", threshold));
 
     /**
+     * Guardrail on the size of a blob term written to SAI index.
+     */
+    public static final MaxThreshold saiBlobTermSize =
+    new MaxThreshold("sai_blob_term_size",
+                     null,
+                     state -> sizeToBytes(CONFIG_PROVIDER.getOrCreate(state).getSaiBlobTermSizeWarnThreshold()),
+                     state -> sizeToBytes(CONFIG_PROVIDER.getOrCreate(state).getSaiBlobTermSizeFailThreshold()),
+                     (isWarning, what, value, threshold) ->
+                     format("Value of column '%s' has size %s, this exceeds the %s threshold of %s.",
+                            what, value, isWarning ? "warning" : "failure", threshold));
+
+    /**
      * Guardrail on the size of a frozen term written to SAI index.
      */
     public static final MaxThreshold saiFrozenTermSize =
@@ -570,6 +727,32 @@ public final class Guardrails implements GuardrailsMBean
                    "Executing a query on secondary indexes without partition key restriction might degrade performance",
                    state -> CONFIG_PROVIDER.getOrCreate(state).getNonPartitionRestrictedQueryEnabled(),
                    "Non-partition key restricted query");
+
+    public static final EnableFlag unsetTrainingMinFrequency =
+    new EnableFlag("unset_training_min_frequency_enabled",
+                   format("Table uses ZstdDictionaryCompressor without %s set. Unlimited training frequency may degrade " +
+                          "compression quality and accumulate dictionaries in %s.%s. " +
+                          "Consider to set %s to a non-zero value.",
+                          IDictionaryCompressor.TRAINING_MIN_FREQUENCY_PARAMETER_NAME,
+                          SystemDistributedKeyspace.NAME,
+                          SystemDistributedKeyspace.COMPRESSION_DICTIONARIES,
+                          IDictionaryCompressor.TRAINING_MIN_FREQUENCY_PARAMETER_NAME),
+                   state -> CONFIG_PROVIDER.getOrCreate(state).getUnsetTrainingMinFrequencyWarned(),
+                   state -> CONFIG_PROVIDER.getOrCreate(state).getUnsetTrainingMinFrequencyEnabled(),
+                   "unset minimum frequency of training for dictionary compressor");
+
+    public static final PreparedStatementParameterRequirementGuardrail preparedStatementsRequireParameters =
+    new PreparedStatementParameterRequirementGuardrail();
+
+    public static final MaxThreshold zstdCompressionLevelThreshold =
+    new MaxThreshold("zstd_compression_level",
+                     "Higher Zstd compression levels have detrimental " +
+                     "effects on CPU and memory usage while yielding almost no improvement on compression ratio.",
+                     state -> CONFIG_PROVIDER.getOrCreate(state).getZstdCompressionLevelWarnThreshold(),
+                     state -> CONFIG_PROVIDER.getOrCreate(state).getZstdCompressionLevelFailThreshold(),
+                     (isWarning, what, value, threshold) ->
+                     format("Value of Zstd compression level is '%s', this exceeds the %s threshold of %s.",
+                            value, isWarning ? "warning" : "failure", threshold));
 
     private Guardrails()
     {
@@ -766,6 +949,93 @@ public final class Guardrails implements GuardrailsMBean
     }
 
     @Override
+    public Set<String> getKeyspacePropertiesWarned()
+    {
+        return DEFAULT_CONFIG.getKeyspacePropertiesWarned();
+    }
+
+    @Override
+    public String getKeyspacePropertiesWarnedCSV()
+    {
+        return toCSV(DEFAULT_CONFIG.getKeyspacePropertiesWarned());
+    }
+
+    public void setKeyspacePropertiesWarned(String... properties)
+    {
+        setKeyspacePropertiesWarned(ImmutableSet.copyOf(properties));
+    }
+
+    @Override
+    public void setKeyspacePropertiesWarned(Set<String> properties)
+    {
+        DEFAULT_CONFIG.setKeyspacePropertiesWarned(properties);
+    }
+
+    @Override
+    public void setKeyspacePropertiesWarnedCSV(String properties)
+    {
+        setKeyspacePropertiesWarned(fromCSV(properties));
+    }
+
+    @Override
+    public Set<String> getKeyspacePropertiesDisallowed()
+    {
+        return DEFAULT_CONFIG.getKeyspacePropertiesDisallowed();
+    }
+
+    @Override
+    public String getKeyspacePropertiesDisallowedCSV()
+    {
+        return toCSV(DEFAULT_CONFIG.getKeyspacePropertiesDisallowed());
+    }
+
+    public void setKeyspacePropertiesDisallowed(String... properties)
+    {
+        setKeyspacePropertiesDisallowed(ImmutableSet.copyOf(properties));
+    }
+
+    @Override
+    public void setKeyspacePropertiesDisallowed(Set<String> properties)
+    {
+        DEFAULT_CONFIG.setKeyspacePropertiesDisallowed(properties);
+    }
+
+    @Override
+    public void setKeyspacePropertiesDisallowedCSV(String properties)
+    {
+        setKeyspacePropertiesDisallowed(fromCSV(properties));
+    }
+
+    @Override
+    public Set<String> getKeyspacePropertiesIgnored()
+    {
+        return DEFAULT_CONFIG.getKeyspacePropertiesIgnored();
+    }
+
+    @Override
+    public String getKeyspacePropertiesIgnoredCSV()
+    {
+        return toCSV(DEFAULT_CONFIG.getKeyspacePropertiesIgnored());
+    }
+
+    public void setKeyspacePropertiesIgnored(String... properties)
+    {
+        setKeyspacePropertiesIgnored(ImmutableSet.copyOf(properties));
+    }
+
+    @Override
+    public void setKeyspacePropertiesIgnored(Set<String> properties)
+    {
+        DEFAULT_CONFIG.setKeyspacePropertiesIgnored(properties);
+    }
+
+    @Override
+    public void setKeyspacePropertiesIgnoredCSV(String properties)
+    {
+        setKeyspacePropertiesIgnored(fromCSV(properties));
+    }
+    
+    @Override
     public boolean getUserTimestampsEnabled()
     {
         return DEFAULT_CONFIG.getUserTimestampsEnabled();
@@ -904,6 +1174,26 @@ public final class Guardrails implements GuardrailsMBean
     }
 
     @Override
+    @Nullable
+    public String getPageSizeInBytesWarnThreshold()
+    {
+        return sizeToString(DEFAULT_CONFIG.getPageSizeInBytesWarnThreshold());
+    }
+
+    @Override
+    @Nullable
+    public String getPageSizeInBytesFailThreshold()
+    {
+        return sizeToString(DEFAULT_CONFIG.getPageSizeInBytesFailThreshold());
+    }
+
+    @Override
+    public void setPageSizeInBytesThreshold(@Nullable String warnSize, @Nullable String failSize)
+    {
+        DEFAULT_CONFIG.setPageSizeInBytesThreshold(sizeFromString(warnSize), sizeFromString(failSize));
+    }
+
+    @Override
     public boolean getReadBeforeWriteListOperationsEnabled()
     {
         return DEFAULT_CONFIG.getReadBeforeWriteListOperationsEnabled();
@@ -993,6 +1283,66 @@ public final class Guardrails implements GuardrailsMBean
 
     @Override
     @Nullable
+    public String getColumnAsciiValueSizeWarnThreshold()
+    {
+        return sizeToString(DEFAULT_CONFIG.getColumnAsciiValueSizeWarnThreshold());
+    }
+
+    @Override
+    @Nullable
+    public String getColumnAsciiValueSizeFailThreshold()
+    {
+        return sizeToString(DEFAULT_CONFIG.getColumnAsciiValueSizeFailThreshold());
+    }
+
+    @Override
+    public void setColumnAsciiValueSizeThreshold(@Nullable String warnSize, @Nullable String failSize)
+    {
+        DEFAULT_CONFIG.setColumnAsciiValueSizeThreshold(sizeFromString(warnSize), sizeFromString(failSize));
+    }
+
+    @Override
+    @Nullable
+    public String getColumnBlobValueSizeWarnThreshold()
+    {
+        return sizeToString(DEFAULT_CONFIG.getColumnBlobValueSizeWarnThreshold());
+    }
+
+    @Override
+    @Nullable
+    public String getColumnBlobValueSizeFailThreshold()
+    {
+        return sizeToString(DEFAULT_CONFIG.getColumnBlobValueSizeFailThreshold());
+    }
+
+    @Override
+    public void setColumnBlobValueSizeThreshold(@Nullable String warnSize, @Nullable String failSize)
+    {
+        DEFAULT_CONFIG.setColumnBlobValueSizeThreshold(sizeFromString(warnSize), sizeFromString(failSize));
+    }
+
+    @Override
+    @Nullable
+    public String getColumnTextAndVarcharValueSizeWarnThreshold()
+    {
+        return sizeToString(DEFAULT_CONFIG.getColumnTextAndVarcharValueSizeWarnThreshold());
+    }
+
+    @Override
+    @Nullable
+    public String getColumnTextAndVarcharValueSizeFailThreshold()
+    {
+        return sizeToString(DEFAULT_CONFIG.getColumnTextAndVarcharValueSizeFailThreshold());
+    }
+
+    @Override
+    public void setColumnTextAndVarcharValueSizeThreshold(@Nullable String warnSize, @Nullable String failSize)
+    {
+        DEFAULT_CONFIG.setColumnTextAndVarcharValueSizeThreshold(sizeFromString(warnSize), sizeFromString(failSize));
+    }
+
+    @Override
+    @Nullable
     public String getCollectionSizeWarnThreshold()
     {
         return sizeToString(DEFAULT_CONFIG.getCollectionSizeWarnThreshold());
@@ -1009,6 +1359,66 @@ public final class Guardrails implements GuardrailsMBean
     public void setCollectionSizeThreshold(@Nullable String warnSize, @Nullable String failSize)
     {
         DEFAULT_CONFIG.setCollectionSizeThreshold(sizeFromString(warnSize), sizeFromString(failSize));
+    }
+
+    @Override
+    @Nullable
+    public String getCollectionMapSizeWarnThreshold()
+    {
+        return sizeToString(DEFAULT_CONFIG.getCollectionMapSizeWarnThreshold());
+    }
+
+    @Override
+    @Nullable
+    public String getCollectionMapSizeFailThreshold()
+    {
+        return sizeToString(DEFAULT_CONFIG.getCollectionMapSizeFailThreshold());
+    }
+
+    @Override
+    public void setCollectionMapSizeThreshold(@Nullable String warnSize, @Nullable String failSize)
+    {
+        DEFAULT_CONFIG.setCollectionMapSizeThreshold(sizeFromString(warnSize), sizeFromString(failSize));
+    }
+
+    @Override
+    @Nullable
+    public String getCollectionSetSizeWarnThreshold()
+    {
+        return sizeToString(DEFAULT_CONFIG.getCollectionSetSizeWarnThreshold());
+    }
+
+    @Override
+    @Nullable
+    public String getCollectionSetSizeFailThreshold()
+    {
+        return sizeToString(DEFAULT_CONFIG.getCollectionSetSizeFailThreshold());
+    }
+
+    @Override
+    public void setCollectionSetSizeThreshold(@Nullable String warnSize, @Nullable String failSize)
+    {
+        DEFAULT_CONFIG.setCollectionSetSizeThreshold(sizeFromString(warnSize), sizeFromString(failSize));
+    }
+
+    @Override
+    @Nullable
+    public String getCollectionListSizeWarnThreshold()
+    {
+        return sizeToString(DEFAULT_CONFIG.getCollectionListSizeWarnThreshold());
+    }
+
+    @Override
+    @Nullable
+    public String getCollectionListSizeFailThreshold()
+    {
+        return sizeToString(DEFAULT_CONFIG.getCollectionListSizeFailThreshold());
+    }
+
+    @Override
+    public void setCollectionListSizeThreshold(@Nullable String warnSize, @Nullable String failSize)
+    {
+        DEFAULT_CONFIG.setCollectionListSizeThreshold(sizeFromString(warnSize), sizeFromString(failSize));
     }
 
     @Override
@@ -1210,15 +1620,55 @@ public final class Guardrails implements GuardrailsMBean
     }
 
     @Override
-    public Map<String, Object> getPasswordValidatorConfig()
+    public String getPasswordPolicy()
     {
-        return password.getConfig();
+        try
+        {
+            return JsonUtils.JSON_OBJECT_MAPPER.writeValueAsString(passwordPolicy.getConfig());
+        }
+        catch (Throwable t)
+        {
+            throw new RuntimeException("Unable to serialize password_policy configuration");
+        }
     }
 
     @Override
-    public void reconfigurePasswordValidator(Map<String, Object> config)
+    public String getRoleNamePolicy()
     {
-        password.reconfigure(config);
+        try
+        {
+            return JsonUtils.JSON_OBJECT_MAPPER.writeValueAsString(roleNamePolicy.getConfig());
+        }
+        catch (Throwable t)
+        {
+            throw new RuntimeException("Unable to serialize role_name_policy configuration");
+        }
+    }
+
+    @Override
+    public void setPasswordPolicy(String value)
+    {
+        try
+        {
+            passwordPolicy.reconfigure(JsonUtils.JSON_OBJECT_MAPPER.readValue(value, new TypeReference<>() {}));
+        }
+        catch (Throwable t)
+        {
+            throw new RuntimeException(t);
+        }
+    }
+
+    @Override
+    public void setRoleNamePolicy(String value)
+    {
+        try
+        {
+            roleNamePolicy.reconfigure(JsonUtils.JSON_OBJECT_MAPPER.readValue(value, new TypeReference<>() {}));
+        }
+        catch (Throwable t)
+        {
+            throw new RuntimeException(t);
+        }
     }
 
     @Override
@@ -1253,6 +1703,18 @@ public final class Guardrails implements GuardrailsMBean
     }
 
     @Override
+    public boolean getDataDiskUsageKeyspaceWideProtectionEnabled()
+    {
+        return DEFAULT_CONFIG.getDataDiskUsageKeyspaceWideProtectionEnabled();
+    }
+
+    @Override
+    public void setDataDiskUsageKeyspaceWideProtectionEnabled(boolean enabled)
+    {
+        DEFAULT_CONFIG.setDataDiskUsageKeyspaceWideProtectionEnabled(enabled);
+    }
+
+    @Override
     public int getMinimumReplicationFactorWarnThreshold()
     {
         return DEFAULT_CONFIG.getMinimumReplicationFactorWarnThreshold();
@@ -1268,6 +1730,18 @@ public final class Guardrails implements GuardrailsMBean
     public void setMinimumReplicationFactorThreshold(int warn, int fail)
     {
         DEFAULT_CONFIG.setMinimumReplicationFactorThreshold(warn, fail);
+    }
+
+    @Override
+    public int getMinimumCmsSizeFailThreshold()
+    {
+        return DEFAULT_CONFIG.getMinimumCmsSizeFailThreshold();
+    }
+
+    @Override
+    public void setMinimumCmsSizeFailThreshold(int fail)
+    {
+        DEFAULT_CONFIG.setMinimumCmsSizeFailThreshold(fail);
     }
 
     @Override
@@ -1370,6 +1844,26 @@ public final class Guardrails implements GuardrailsMBean
 
     @Override
     @Nullable
+    public String getSaiBlobTermSizeWarnThreshold()
+    {
+        return sizeToString(DEFAULT_CONFIG.getSaiBlobTermSizeWarnThreshold());
+    }
+
+    @Override
+    @Nullable
+    public String getSaiBlobTermSizeFailThreshold()
+    {
+        return sizeToString(DEFAULT_CONFIG.getSaiBlobTermSizeFailThreshold());
+    }
+
+    @Override
+    public void setSaiBlobTermSizeThreshold(@Nullable String warnSize, @Nullable String failSize)
+    {
+        DEFAULT_CONFIG.setSaiBlobTermSizeThreshold(sizeFromString(warnSize), sizeFromString(failSize));
+    }
+
+    @Override
+    @Nullable
     public String getSaiFrozenTermSizeWarnThreshold()
     {
         return sizeToString(DEFAULT_CONFIG.getSaiFrozenTermSizeWarnThreshold());
@@ -1442,6 +1936,128 @@ public final class Guardrails implements GuardrailsMBean
     public void setIntersectFilteringQueryEnabled(boolean value)
     {
         DEFAULT_CONFIG.setIntersectFilteringQueryEnabled(value);
+    }
+
+    @Override
+    public void setUnsetTrainingMinFrequencyWarned(boolean value)
+    {
+        DEFAULT_CONFIG.setUnsetTrainingMinFrequencyWarned(value);
+    }
+
+    @Override
+    public boolean getUnsetTrainingMinFrequencyWarned()
+    {
+        return DEFAULT_CONFIG.getUnsetTrainingMinFrequencyWarned();
+    }
+
+    @Override
+    public void setUnsetTrainingMinFrequencyEnabled(boolean value)
+    {
+        DEFAULT_CONFIG.setUnsetTrainingMinFrequencyEnabled(value);
+    }
+
+    @Override
+    public boolean getUnsetTrainingMinFrequencyEnabled()
+    {
+        return DEFAULT_CONFIG.getUnsetTrainingMinFrequencyEnabled();
+    }
+
+    @Override
+    public String getMinimumClientDriverVersionsWarned()
+    {
+        try
+        {
+            return JsonUtils.JSON_OBJECT_MAPPER.writeValueAsString(DEFAULT_CONFIG.getMinimumClientDriverVersionsWarned());
+        }
+        catch (Throwable t)
+        {
+            throw new RuntimeException("Unable to serialize minimum_client_driver_versions_warned configuration: " + t.getMessage());
+        }
+    }
+
+    @Override
+    public String getMinimumClientDriverVersionsDisallowed()
+    {
+        try
+        {
+            return JsonUtils.JSON_OBJECT_MAPPER.writeValueAsString(DEFAULT_CONFIG.getMinimumClientDriverVersionsDisallowed());
+        }
+        catch (Throwable t)
+        {
+            throw new RuntimeException("Unable to serialize minimum_client_driver_versions_disallowed configuration: " + t.getMessage());
+        }
+    }
+
+    @Override
+    public void setMinimumClientDriverVersionsWarned(String value)
+    {
+        try
+        {
+            Map<String, String> map = JsonUtils.JSON_OBJECT_MAPPER.readValue(value, new TypeReference<>() {});
+            GuardrailsOptions.validateAndSanitizeClientDriverVersions(map, "minimum_client_driver_versions_warned");
+            DEFAULT_CONFIG.setMinimumClientDriverVersionsWarned(map);
+        }
+        catch (JsonProcessingException t)
+        {
+            throw new RuntimeException("Unable to deserialize payload for minimum_client_driver_versions_warned: " + t.getMessage());
+        }
+    }
+
+    @Override
+    public void setMinimumClientDriverVersionsDisallowed(String value)
+    {
+        try
+        {
+            Map<String, String> map = JsonUtils.JSON_OBJECT_MAPPER.readValue(value, new TypeReference<>() {});
+            GuardrailsOptions.validateAndSanitizeClientDriverVersions(map, "minimum_client_driver_versions_disallowed");
+            DEFAULT_CONFIG.setMinimumClientDriverVersionsDisallowed(map);
+        }
+        catch (JsonProcessingException t)
+        {
+            throw new RuntimeException("Unable to deserialize minimum_client_driver_versions_disallowed: " + t.getMessage());
+        }
+    }
+
+    @Override
+    public boolean getPreparedStatementsRequireParametersWarned()
+    {
+        return DEFAULT_CONFIG.getPreparedStatementsRequireParametersWarned();
+    }
+
+    @Override
+    public boolean getPreparedStatementsRequireParametersEnabled()
+    {
+        return DEFAULT_CONFIG.getPreparedStatementsRequireParametersEnabled();
+    }
+
+    @Override
+    public void setPreparedStatementsRequireParametersWarned(boolean warned)
+    {
+        DEFAULT_CONFIG.setPreparedStatementsRequireParametersWarned(warned);
+    }
+
+    @Override
+    public void setPreparedStatementsRequireParametersEnabled(boolean enabled)
+    {
+        DEFAULT_CONFIG.setPreparedStatementsRequireParametersEnabled(enabled);
+    }
+
+    @Override
+    public int getZstdCompressionLevelWarnThreshold()
+    {
+        return DEFAULT_CONFIG.getZstdCompressionLevelWarnThreshold();
+    }
+
+    @Override
+    public int getZstdCompressionLevelFailThreshold()
+    {
+        return DEFAULT_CONFIG.getZstdCompressionLevelFailThreshold();
+    }
+
+    @Override
+    public void setZstdCompressionLevelThreshold(int warn, int fail)
+    {
+        DEFAULT_CONFIG.setZstdCompressionLevelThreshold(warn, fail);
     }
 
     private static String toCSV(Set<String> values)

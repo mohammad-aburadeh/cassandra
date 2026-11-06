@@ -36,12 +36,13 @@ import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.index.sai.disk.SSTableIndex;
 import org.apache.cassandra.index.sai.disk.v1.segment.Segment;
 import org.apache.cassandra.index.sai.disk.v1.segment.SegmentMetadata;
+import org.apache.cassandra.index.sai.disk.v1.vector.PrimaryKeyWithScore;
 import org.apache.cassandra.index.sai.iterators.KeyRangeIterator;
-import org.apache.cassandra.index.sai.iterators.KeyRangeUnionIterator;
 import org.apache.cassandra.index.sai.plan.Expression;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.FileUtils;
+import org.apache.cassandra.utils.CloseableIterator;
 import org.apache.cassandra.utils.Throwables;
 
 import static org.apache.cassandra.index.sai.virtual.SegmentsSystemView.CELL_COUNT;
@@ -98,8 +99,8 @@ public class V1SSTableIndex extends SSTableIndex
 
             this.bounds = AbstractBounds.bounds(minKey, true, maxKey, true);
 
-            this.minTerm = metadatas.stream().map(m -> m.minTerm).min(indexTermType.comparator()).orElse(null);
-            this.maxTerm = metadatas.stream().map(m -> m.maxTerm).max(indexTermType.comparator()).orElse(null);
+            this.minTerm = metadatas.stream().map(m -> m.minTerm).reduce(indexTermType::min).orElse(null);
+            this.maxTerm = metadatas.stream().map(m -> m.maxTerm).reduce(indexTermType::max).orElse(null);
 
             this.numRows = metadatas.stream().mapToLong(m -> m.numRows).sum();
 
@@ -109,7 +110,8 @@ public class V1SSTableIndex extends SSTableIndex
         catch (Throwable t)
         {
             FileUtils.closeQuietly(indexFiles);
-            FileUtils.closeQuietly(sstableContext);
+            // Close the shared copy we just created in the superclass constructor:
+            FileUtils.closeQuietly(super.sstableContext);
             throw Throwables.unchecked(t);
         }
     }
@@ -174,14 +176,25 @@ public class V1SSTableIndex extends SSTableIndex
         return segmentIterators;
     }
 
-    @Override
-    public KeyRangeIterator limitToTopKResults(QueryContext context, List<PrimaryKey> primaryKeys, Expression expression) throws IOException
+    public List<CloseableIterator<PrimaryKeyWithScore>> orderBy(Expression orderer, AbstractBounds<PartitionPosition> keyRange, QueryContext context) throws IOException
     {
-        KeyRangeUnionIterator.Builder unionIteratorBuilder = KeyRangeUnionIterator.builder(segments.size());
+        // Return a list to allow the caller to merge the results from multiple sstables into a single iterator.
+        List<CloseableIterator<PrimaryKeyWithScore>> iterators = new ArrayList<>(segments.size());
         for (Segment segment : segments)
-            unionIteratorBuilder.add(segment.limitToTopKResults(context, primaryKeys, expression));
+            if (segment.intersects(keyRange))
+                iterators.add(segment.orderBy(orderer, keyRange, context));
 
-        return unionIteratorBuilder.build();
+        return iterators;
+    }
+
+    public List<CloseableIterator<PrimaryKeyWithScore>> orderResultsBy(QueryContext context, List<PrimaryKey> results, Expression orderer) throws IOException
+    {
+        // Return a list to allow the caller to merge the results from multiple sstables into a single iterator.
+        List<CloseableIterator<PrimaryKeyWithScore>> iterators = new ArrayList<>(segments.size());
+        for (Segment segment : segments)
+            iterators.add(segment.orderResultsBy(context, results, orderer));
+
+        return iterators;
     }
 
     @Override

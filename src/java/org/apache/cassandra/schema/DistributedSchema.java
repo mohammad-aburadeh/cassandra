@@ -21,19 +21,22 @@ package org.apache.cassandra.schema;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collection;
-import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Set;
+import java.util.Optional;
 import java.util.UUID;
+import java.util.stream.Collectors;
 
 import com.google.common.base.Preconditions;
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 
 import org.apache.cassandra.auth.AuthKeyspace;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.functions.UserFunction;
+import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.db.marshal.UserType;
@@ -45,6 +48,7 @@ import org.apache.cassandra.tcm.serialization.MetadataSerializer;
 import org.apache.cassandra.tcm.serialization.Version;
 import org.apache.cassandra.tracing.TraceKeyspace;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.Pair;
 
 import static org.apache.cassandra.db.TypeSizes.sizeof;
 
@@ -55,27 +59,23 @@ public class DistributedSchema implements MetadataValue<DistributedSchema>
 {
     public static final Serializer serializer = new Serializer();
 
-    public static final DistributedSchema empty()
+    public static DistributedSchema empty()
     {
         return new DistributedSchema(Keyspaces.none(), Epoch.EMPTY);
     }
 
-    public static DistributedSchema first(Set<String> knownDatacenters)
+    private static ImmutableMap<TableId, TableMetadata> keyspacesToTableMap(Keyspaces keyspaces)
     {
-        if (knownDatacenters.isEmpty())
-        {
-            if (DatabaseDescriptor.getLocalDataCenter() != null)
-                knownDatacenters = Collections.singleton(DatabaseDescriptor.getLocalDataCenter());
-            else
-                knownDatacenters = Collections.singleton("DC1");
-        }
-        return new DistributedSchema(Keyspaces.of(DistributedMetadataLogKeyspace.initialMetadata(knownDatacenters)), Epoch.FIRST);
+        ImmutableMap.Builder<TableId, TableMetadata> builder = ImmutableMap.builder();
+        keyspaces.forEach(ksm -> ksm.tablesAndViews().forEach(tbl -> builder.put(tbl.id, tbl)));
+        return builder.build();
     }
 
     private final Keyspaces keyspaces;
     private final Epoch epoch;
     private final UUID version;
     private final Map<String, Keyspace> keyspaceInstances = new HashMap<>();
+    private final transient ImmutableMap<TableId, TableMetadata> tables;
 
     public DistributedSchema(Keyspaces keyspaces)
     {
@@ -88,6 +88,7 @@ public class DistributedSchema implements MetadataValue<DistributedSchema>
         this.keyspaces = keyspaces;
         this.epoch = epoch;
         this.version = new UUID(0, epoch.getEpoch());
+        this.tables = keyspacesToTableMap(keyspaces);
         validate();
     }
 
@@ -113,21 +114,48 @@ public class DistributedSchema implements MetadataValue<DistributedSchema>
         return keyspaces.get(keyspace).get();
     }
 
-    public static DistributedSchema fromSystemTables(Keyspaces keyspaces, Set<String> knownDatacenters)
+    public Optional<KeyspaceMetadata> maybeGetKeyspaceMetadata(String keyspace)
     {
-        if (!keyspaces.containsKeyspace(SchemaConstants.METADATA_KEYSPACE_NAME))
-        {
-            Keyspaces kss = Keyspaces.of(DistributedMetadataLogKeyspace.initialMetadata(knownDatacenters),
-                                         TraceKeyspace.metadata(),
-                                         SystemDistributedKeyspace.metadata(),
-                                         AuthKeyspace.metadata());
-            for (KeyspaceMetadata ksm : keyspaces) // on disk keyspaces
-                kss = kss.withAddedOrUpdated(kss.get(ksm.name)
-                                                .map(k -> merged(ksm, k))
-                                                .orElse(ksm));
-            keyspaces = kss;
-        }
-        return new DistributedSchema(keyspaces, Epoch.UPGRADE_GOSSIP);
+        return keyspaces.get(keyspace);
+    }
+
+    public TableMetadata getTableMetadata(TableId id)
+    {
+        return tables.get(id);
+    }
+
+    public TableMetadata getTableMetadata(String keyspace, String cf)
+    {
+        KeyspaceMetadata ks = keyspaces.getNullable(keyspace);
+        return ks == null ? null : ks.tables.getNullable(cf);
+    }
+
+    public boolean hasAccordKeyspaces()
+    {
+        return keyspaces.stream().anyMatch(ksm -> ksm.tables.stream().anyMatch(TableMetadata::requiresAccordSupport));
+    }
+
+    /**
+     * @deprecated since TCM, used on upgrade from gossip to populate system schema tables with the correct generation
+     */
+    @Deprecated(since = "TCM")
+    public static List<Pair<KeyspaceMetadata, Long>> distributedKeyspacesWithGeneration()
+    {
+        return ImmutableList.of(Pair.create(TraceKeyspace.metadata(), TraceKeyspace.GENERATION),
+                                Pair.create(SystemDistributedKeyspace.metadata(), SystemDistributedKeyspace.GENERATION),
+                                Pair.create(AuthKeyspace.metadata(),AuthKeyspace.GENERATION));
+    }
+
+    public static DistributedSchema fromSystemTables(Keyspaces keyspaces)
+    {
+        Keyspaces kss = Keyspaces.none();
+        for (Pair<KeyspaceMetadata, Long> ksmGen : distributedKeyspacesWithGeneration())
+            kss = kss.with(ksmGen.left);
+        for (KeyspaceMetadata ksm : keyspaces) // on disk keyspaces
+            kss = kss.withAddedOrUpdated(kss.get(ksm.name)
+                                            .map(k -> merged(ksm, k))
+                                            .orElse(ksm));
+        return new DistributedSchema(kss, Epoch.UPGRADE_GOSSIP);
     }
 
     /**
@@ -187,16 +215,8 @@ public class DistributedSchema implements MetadataValue<DistributedSchema>
         SchemaChangeNotifier schemaChangeNotifier = Schema.instance.schemaChangeNotifier();
         schemaChangeNotifier.notifyPreChanges(new SchemaTransformation.SchemaTransformationResult(prev, this, ksDiff));
 
-        ksDiff.dropped.forEach(metadata -> {
-            schemaChangeNotifier.notifyKeyspaceDropped(metadata, loadSSTables);
-            dropKeyspace(metadata, true);
-        });
-
-        ksDiff.created.forEach(metadata -> {
-            schemaChangeNotifier.notifyKeyspaceCreated(metadata);
-            keyspaceInstances.put(metadata.name, new Keyspace(Schema.instance, metadata, loadSSTables));
-        });
-
+        ksDiff.dropped.forEach(metadata -> dropKeyspace(metadata, true));
+        ksDiff.created.forEach(metadata -> keyspaceInstances.put(metadata.name, new Keyspace(Schema.instance, metadata, loadSSTables, DatabaseDescriptor.isClientOrToolInitialized())));
         ksDiff.altered.forEach(delta -> {
             boolean initialized = Keyspace.isInitialized();
 
@@ -218,20 +238,86 @@ public class DistributedSchema implements MetadataValue<DistributedSchema>
                 delta.tables.altered.forEach(diff -> alterTable(keyspace, diff.after));
                 delta.views.altered.forEach(diff -> alterView(keyspace, diff.after));
 
-                schemaChangeNotifier.notifyKeyspaceAltered(delta, loadSSTables);
                 // deal with all added, and altered views
                 keyspace.viewManager.reload(keyspaces.get(keyspace.getName()).get());
             }
-
-            SchemaDiagnostics.keyspaceAltered(Schema.instance, delta);
         });
 
-        // Avoid system table side effects during initialization
-        if (epoch.isEqualOrAfter(Epoch.FIRST))
+        // Avoid system table side effects before initialization, otherwise mismatching schema can block CMS
+        // progress as nodes report disagreement. Also, tooling should not mutate system tables.
+        if (epoch.isEqualOrAfter(Epoch.FIRST) && !DatabaseDescriptor.isClientOrToolInitialized())
         {
             Collection<Mutation> mutations = SchemaKeyspace.convertSchemaDiffToMutations(ksDiff, FBUtilities.timestampMicros());
             SchemaKeyspace.applyChanges(mutations);
         }
+    }
+
+    public void notifyPostCommit(DistributedSchema prevSchema, boolean loadSSTables)
+    {
+        if (!prevSchema.isEmpty() && prevSchema.keyspaceInstances.isEmpty())
+            prevSchema = DistributedSchema.empty();
+
+        Keyspaces.KeyspacesDiff ksDiff = Keyspaces.diff(prevSchema.getKeyspaces(), getKeyspaces());
+
+        SchemaChangeNotifier schemaChangeNotifier = Schema.instance.schemaChangeNotifier();
+
+        ksDiff.dropped.forEach(metadata -> {
+            schemaChangeNotifier.notifyKeyspaceDropped(metadata, loadSSTables);
+            if (Keyspace.isInitialized())
+            {
+                metadata.views.forEach((tableMetadata) -> SchemaDiagnostics.tableDropped(Schema.instance, tableMetadata.metadata));
+                metadata.tables.forEach((tableMetadata) -> SchemaDiagnostics.tableDropped(Schema.instance, tableMetadata));
+                SchemaDiagnostics.metadataRemoved(Schema.instance, metadata);
+                SchemaDiagnostics.keyspaceDropped(Schema.instance, metadata);
+            }
+        });
+        ksDiff.created.forEach(schemaChangeNotifier::notifyKeyspaceCreated);
+
+        ksDiff.created.forEach(ks -> {
+            if (ks.tables.size() == 0)
+                return;
+
+            boolean initialized = Keyspace.isInitialized();
+            Keyspace keyspace = initialized ? keyspaceInstances.get(ks.name) : null;
+
+            if (keyspace != null)
+            {
+                for (ColumnFamilyStore cfs : keyspace.getColumnFamilyStores())
+                    for (IndexMetadata info : cfs.metadata().indexes)
+                        cfs.indexManager.addIndex(info, true);
+            }
+        });
+
+        ksDiff.altered.forEach(delta -> {
+            boolean initialized = Keyspace.isInitialized();
+            Keyspace keyspace = initialized ? keyspaceInstances.get(delta.before.name) : null;
+            if (initialized)
+            {
+                assert keyspace != null : String.format("Keyspace %s is not initialized. Initialized keyspaces: %s.", delta.before.name, keyspaceInstances.keySet());
+                assert delta.before.name.equals(delta.after.name);
+                schemaChangeNotifier.notifyKeyspaceAltered(delta, loadSSTables);
+
+                // drop tables and views
+                delta.views.dropped.forEach(v -> SchemaDiagnostics.tableDropped(Schema.instance, v.metadata));
+                delta.tables.dropped.forEach(t -> SchemaDiagnostics.tableDropped(Schema.instance, t));
+
+                // add tables and views
+                delta.tables.created.forEach(t -> SchemaDiagnostics.tableCreated(Schema.instance, t));
+
+                delta.tables.created.forEach(t -> {
+                    ColumnFamilyStore cfs = keyspace.getColumnFamilyStore(t.name);
+                    for (IndexMetadata info : cfs.metadata().indexes)
+                        cfs.indexManager.addIndex(info, true);
+                });
+
+                delta.views.created.forEach(v -> SchemaDiagnostics.tableCreated(Schema.instance, v.metadata));
+
+                // update tables and views
+                delta.tables.altered.forEach(diff -> SchemaDiagnostics.tableAltered(Schema.instance, diff.after));
+                delta.views.altered.forEach(diff -> SchemaDiagnostics.tableAltered(Schema.instance, diff.after.metadata));
+            }
+            SchemaDiagnostics.keyspaceAltered(Schema.instance, delta);
+        });
     }
 
     public static void maybeRebuildViews(DistributedSchema prev, DistributedSchema current)
@@ -274,7 +360,6 @@ public class DistributedSchema implements MetadataValue<DistributedSchema>
             // remove the keyspace from the static instances
             Keyspace unloadedKeyspace = keyspaceInstances.remove(keyspaceMetadata.name);
             unloadedKeyspace.unload(true);
-            SchemaDiagnostics.metadataRemoved(Schema.instance, keyspaceMetadata);
             assert unloadedKeyspace == keyspace;
 
             Keyspace.writeOrder.awaitNewBarrier();
@@ -282,10 +367,7 @@ public class DistributedSchema implements MetadataValue<DistributedSchema>
         else
         {
             keyspace.unload(true);
-            SchemaDiagnostics.metadataRemoved(Schema.instance, keyspaceMetadata);
         }
-
-        SchemaDiagnostics.keyspaceDropped(Schema.instance, keyspaceMetadata);
     }
     /**
      *
@@ -296,35 +378,30 @@ public class DistributedSchema implements MetadataValue<DistributedSchema>
     {
         SchemaDiagnostics.tableDropping(Schema.instance, metadata);
         keyspace.dropCf(metadata.id, dropData);
-        SchemaDiagnostics.tableDropped(Schema.instance, metadata);
     }
 
     private void createTable(Keyspace keyspace, TableMetadata table, boolean loadSSTables)
     {
         SchemaDiagnostics.tableCreating(Schema.instance, table);
-        keyspace.initCf(table, loadSSTables);
-        SchemaDiagnostics.tableCreated(Schema.instance, table);
+        keyspace.initCf(table, loadSSTables, DatabaseDescriptor.isClientOrToolInitialized());
     }
 
     private void createView(Keyspace keyspace, ViewMetadata view)
     {
         SchemaDiagnostics.tableCreating(Schema.instance, view.metadata);
-        keyspace.initCf(view.metadata, true);
-        SchemaDiagnostics.tableCreated(Schema.instance, view.metadata);
+        keyspace.initCf(view.metadata, true, DatabaseDescriptor.isClientOrToolInitialized());
     }
 
     private void alterTable(Keyspace keyspace, TableMetadata updated)
     {
         SchemaDiagnostics.tableAltering(Schema.instance, updated);
         keyspace.getColumnFamilyStore(updated.name).reload(updated);
-        SchemaDiagnostics.tableAltered(Schema.instance, updated);
     }
 
     private void alterView(Keyspace keyspace, ViewMetadata updated)
     {
         SchemaDiagnostics.tableAltering(Schema.instance, updated.metadata);
         keyspace.getColumnFamilyStore(updated.name()).reload(updated.metadata);
-        SchemaDiagnostics.tableAltered(Schema.instance, updated.metadata);
     }
 
     public Keyspaces getKeyspaces()
@@ -378,6 +455,17 @@ public class DistributedSchema implements MetadataValue<DistributedSchema>
             ksm.types.forEach(ut -> Preconditions.checkArgument(ut.keyspace.equals(ksm.name), "Type %s points to keyspace %s while defined in keyspace %s", ut.name, ut.keyspace, ksm.name));
             ksm.userFunctions.forEach(f -> Preconditions.checkArgument(f.name().keyspace.equals(ksm.name), "Function %s points to keyspace %s while defined in keyspace %s", f.name().name, f.name().keyspace, ksm.name));
         });
+    }
+
+    public String conciseToString()
+    {
+        return keyspaces.stream()
+                        .map(ksm -> ksm.name + ": {" +
+                                    ksm.tables.stream()
+                                              .map(t -> t.name)
+                                              .collect(Collectors.joining(","))
+                                    + '}')
+                 .collect(Collectors.joining(","));
     }
 
     public static class Serializer implements MetadataSerializer<DistributedSchema>

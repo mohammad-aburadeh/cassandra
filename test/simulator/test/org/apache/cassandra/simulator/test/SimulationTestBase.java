@@ -21,29 +21,48 @@ package org.apache.cassandra.simulator.test;
 import java.io.IOException;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.IntSupplier;
 import java.util.function.LongConsumer;
+import java.util.function.LongSupplier;
 import java.util.function.Predicate;
 
+import javax.annotation.Nullable;
+
 import com.google.common.collect.Iterators;
+
 import org.junit.BeforeClass;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.concurrent.ExecutorFactory;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
+import org.apache.cassandra.distributed.api.IInstanceConfig;
+import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.api.IIsolatedExecutor;
+import org.apache.cassandra.distributed.api.IMessage;
 import org.apache.cassandra.distributed.impl.AbstractCluster;
 import org.apache.cassandra.distributed.impl.IsolatedExecutor;
 import org.apache.cassandra.distributed.shared.InstanceClassLoader;
-import org.apache.cassandra.simulator.*;
+import org.apache.cassandra.simulator.AbstractSimulation;
+import org.apache.cassandra.simulator.Action;
+import org.apache.cassandra.simulator.ActionList;
+import org.apache.cassandra.simulator.ActionPlan;
+import org.apache.cassandra.simulator.ActionSchedule;
 import org.apache.cassandra.simulator.ActionSchedule.Work;
+import org.apache.cassandra.simulator.ClusterSimulation;
+import org.apache.cassandra.simulator.Debug;
+import org.apache.cassandra.simulator.FutureActionScheduler;
+import org.apache.cassandra.simulator.RandomSource;
+import org.apache.cassandra.simulator.RunnableActionScheduler;
+import org.apache.cassandra.simulator.Simulation;
+import org.apache.cassandra.simulator.SimulationException;
+import org.apache.cassandra.simulator.SimulationRunner;
 import org.apache.cassandra.simulator.asm.InterceptClasses;
 import org.apache.cassandra.simulator.asm.NemesisFieldSelectors;
+import org.apache.cassandra.simulator.cluster.ClusterActions;
 import org.apache.cassandra.simulator.systems.Failures;
 import org.apache.cassandra.simulator.systems.InterceptedWait;
 import org.apache.cassandra.simulator.systems.InterceptibleThread;
@@ -65,39 +84,47 @@ import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.apache.cassandra.config.CassandraRelevantProperties.CLOCK_GLOBAL;
 import static org.apache.cassandra.config.CassandraRelevantProperties.CLOCK_MONOTONIC_APPROX;
 import static org.apache.cassandra.config.CassandraRelevantProperties.CLOCK_MONOTONIC_PRECISE;
+import static org.apache.cassandra.config.CassandraRelevantProperties.SIMULATOR_ITERATIONS;
 import static org.apache.cassandra.simulator.ActionSchedule.Mode.TIME_LIMITED;
 import static org.apache.cassandra.simulator.ActionSchedule.Mode.UNLIMITED;
 import static org.apache.cassandra.simulator.ClusterSimulation.ISOLATE;
 import static org.apache.cassandra.simulator.ClusterSimulation.SHARE;
 import static org.apache.cassandra.simulator.SimulatorUtils.failWithOOM;
+import static org.apache.cassandra.simulator.cluster.ClusterActions.InitialConfiguration.initializeAll;
 import static org.apache.cassandra.simulator.utils.KindOfSequence.UNIFORM;
 import static org.apache.cassandra.utils.Shared.Scope.ANY;
 import static org.apache.cassandra.utils.Shared.Scope.SIMULATION;
 
 public class SimulationTestBase
 {
+    public static final int DEFAULT_ITERATIONS = SIMULATOR_ITERATIONS.getInt();
+
     @BeforeClass
     public static void beforeAll()
     {
+        // The shutdown threadcount invariant for normal tests does not apply to the Simulator
+        CassandraRelevantProperties.DTEST_IGNORE_SHUTDOWN_THREADCOUNT.setBoolean(true);
+
         // Disallow time on the bootstrap classloader
         for (CassandraRelevantProperties property : Arrays.asList(CLOCK_GLOBAL, CLOCK_MONOTONIC_APPROX, CLOCK_MONOTONIC_PRECISE))
             property.setString("org.apache.cassandra.simulator.systems.SimulatedTime$Delegating");
         try { Clock.Global.nanoTime(); } catch (IllegalStateException e) {} // make sure static initializer gets called
     }
 
-    private static final Logger logger = LoggerFactory.getLogger(Logger.class);
+    // Don't use loggers before invoking simulator it messes up initialization order
+//    private static final Logger logger = LoggerFactory.getLogger(Logger.class);
 
-    static abstract class DTestClusterSimulation implements Simulation
+
+    static abstract class SimpleSimulation extends AbstractSimulation
     {
-        protected final SimulatedSystems simulated;
-        protected final RunnableActionScheduler scheduler;
-        protected final Cluster cluster;
-
-        public DTestClusterSimulation(SimulatedSystems simulated, RunnableActionScheduler scheduler, Cluster cluster)
+        protected SimpleSimulation(SimulatedSystems simulated, RunnableActionScheduler scheduler, Cluster cluster)
         {
-            this.simulated = simulated;
-            this.scheduler = scheduler;
-            this.cluster = cluster;
+            super(simulated, scheduler, cluster);
+        }
+
+        protected SimpleSimulation(SimulatedSystems simulated, RunnableActionScheduler scheduler, Cluster cluster, ClusterActions.Options options)
+        {
+            super(simulated, scheduler, cluster, options);
         }
 
         public Action executeQuery(int node, String query, ConsistencyLevel cl, Object... bindings)
@@ -113,64 +140,96 @@ public class SimulationTestBase
 
         public Action schemaChange(int node, String query)
         {
+            return schemaChange(node, query, null);
+        }
+
+        public Action schemaChange(int node, String query, @Nullable Predicate<Throwable> onFailure)
+        {
             return new SimulatedQuery(String.format("Schema change: %s", query),
                                       simulated,
                                       cluster.get(node),
                                       query,
                                       org.apache.cassandra.distributed.api.ConsistencyLevel.ALL,
-                                      null);
+                                      null,
+                                      onFailure);
         }
 
-        protected abstract ActionList initialize();
-        protected abstract ActionList teardown();
+        protected ActionList initialize()
+        {
+            return ActionList.of(clusterActions.initializeCluster(initializeAll(cluster.size())));
+        }
+        protected ActionList teardown()
+        {
+            return ActionList.of();
+        }
         protected abstract ActionList execute();
 
+        protected ActionSchedule.Mode mode()
+        {
+            return TIME_LIMITED;
+        }
+
+        protected long runForNanos()
+        {
+            return MINUTES.toNanos(10);
+        }
+
+        @Override
         public CloseableIterator<?> iterator()
         {
-            return ActionPlan.setUpTearDown(ActionList.of(initialize()),
-                                            ActionList.of(teardown()))
+            return ActionPlan.setUpTearDown(initialize(),
+                                            teardown())
                              .encapsulate(ActionPlan.interleave(Collections.singletonList(execute())))
-                             .iterator(TIME_LIMITED, MINUTES.toNanos(10), () -> 0L, simulated.time, scheduler, simulated.futureScheduler);
-        }
-
-        public void run()
-        {
-            try (CloseableIterator<?> iter = iterator())
-            {
-                while (iter.hasNext())
-                    iter.next();
-            }
-        }
-
-        public void close() throws Exception
-        {
-
+                             .iterator(mode(), runForNanos(), () -> 0L, simulated.time, scheduler, simulated.futureScheduler);
         }
     }
 
-    static class DTestClusterSimulationBuilder extends ClusterSimulation.Builder<DTestClusterSimulation>
+    static abstract class BasicSimulationBuilder<S extends Simulation> extends ClusterSimulation.Builder<S>
     {
-        protected final Function<DTestClusterSimulation, ActionList> init;
-        protected final Function<DTestClusterSimulation, ActionList> test;
-        protected final Function<DTestClusterSimulation, ActionList> teardown;
+        abstract S create(SimulatedSystems simulated, RunnableActionScheduler scheduler, Cluster cluster, ClusterActions.Options options);
 
-        DTestClusterSimulationBuilder(Function<DTestClusterSimulation, ActionList> init,
-                                      Function<DTestClusterSimulation, ActionList> test,
-                                      Function<DTestClusterSimulation, ActionList> teardown)
+        protected void updateConfig(IInstanceConfig config)
         {
-            this.init = init;
-            this.test = test;
-            this.teardown = teardown;
+
         }
 
-        public ClusterSimulation<DTestClusterSimulation> create(long seed) throws IOException
+        public ClusterSimulation<S> create(long seed) throws IOException
         {
             RandomSource random = new RandomSource.Default();
             random.reset(seed);
 
             return new ClusterSimulation<>(random, seed, 1, this,
-                                           (c) -> {},
-                                           (simulated, scheduler, cluster, options) -> new DTestClusterSimulation(simulated, scheduler, cluster)
+                                           this::updateConfig,
+                                           this::create);
+        }
+    }
+
+    static class DTestClusterSimulationBuilder extends ClusterSimulation.Builder<SimpleSimulation>
+    {
+        protected final Function<SimpleSimulation, ActionList> init;
+        protected final Function<SimpleSimulation, ActionList> test;
+        protected final Function<SimpleSimulation, ActionList> teardown;
+        protected final BiConsumer<RandomSource, IInstanceConfig> configUpdater;
+
+        DTestClusterSimulationBuilder(Function<SimpleSimulation, ActionList> init,
+                                      Function<SimpleSimulation, ActionList> test,
+                                      Function<SimpleSimulation, ActionList> teardown,
+                                      BiConsumer<RandomSource, IInstanceConfig> configUpdater)
+        {
+            this.init = init;
+            this.test = test;
+            this.teardown = teardown;
+            this.configUpdater = configUpdater;
+        }
+
+        public ClusterSimulation<SimpleSimulation> create(long seed) throws IOException
+        {
+            RandomSource random = new RandomSource.Default();
+            random.reset(seed);
+
+            return new ClusterSimulation<>(random, seed, 1, this,
+                                           c -> configUpdater.accept(random, c),
+                                           (simulated, scheduler, cluster, options) -> new SimpleSimulation(simulated, scheduler, cluster)
                                            {
                                                protected ActionList initialize()
                                                {
@@ -190,34 +249,133 @@ public class SimulationTestBase
         }
     }
 
-    public static void simulate(Function<DTestClusterSimulation, ActionList> init,
-                                Function<DTestClusterSimulation, ActionList> test,
-                                Function<DTestClusterSimulation, ActionList> teardown,
-                                Consumer<ClusterSimulation.Builder<DTestClusterSimulation>> configure) throws IOException
+    static void simulate(Function<SimpleSimulation, ActionList> init,
+                         Function<SimpleSimulation, ActionList> test,
+                         Function<SimpleSimulation, ActionList> teardown,
+                         Consumer<ClusterSimulation.Builder<SimpleSimulation>> configure) throws IOException
     {
-        simulate(new DTestClusterSimulationBuilder(init, test, teardown),
+        simulate(init, test, teardown, configure, (i1, i2) -> {});
+    }
+
+    static void simulate(Function<SimpleSimulation, ActionList> init,
+                         Function<SimpleSimulation, ActionList> test,
+                         Function<SimpleSimulation, ActionList> teardown,
+                         Consumer<ClusterSimulation.Builder<SimpleSimulation>> configure,
+                         int iterations) throws IOException
+    {
+        simulate(System::currentTimeMillis, new DTestClusterSimulationBuilder(init, test, teardown, (i1, i2) -> {}),
+                 configure, iterations);
+    }
+
+    @SuppressWarnings("unused")
+    static void simulate(long seed,
+                         Function<SimpleSimulation, ActionList> init,
+                         Function<SimpleSimulation, ActionList> test,
+                         Function<SimpleSimulation, ActionList> teardown,
+                         Consumer<ClusterSimulation.Builder<SimpleSimulation>> configure) throws IOException
+    {
+        simulate(seed, init, test, teardown, configure, (i1, i2) -> {});
+    }
+
+    static void simulate(Function<SimpleSimulation, ActionList> init,
+                         Function<SimpleSimulation, ActionList> test,
+                         Function<SimpleSimulation, ActionList> teardown,
+                         Consumer<ClusterSimulation.Builder<SimpleSimulation>> configure,
+                         BiConsumer<RandomSource, IInstanceConfig> configUpdater) throws IOException
+    {
+        simulate(new DTestClusterSimulationBuilder(init, test, teardown, configUpdater),
                  configure);
+    }
+
+    @SuppressWarnings("unused")
+    static void simulate(long seed,
+                         Function<SimpleSimulation, ActionList> init,
+                         Function<SimpleSimulation, ActionList> test,
+                         Function<SimpleSimulation, ActionList> teardown,
+                         Consumer<ClusterSimulation.Builder<SimpleSimulation>> configure,
+                         BiConsumer<RandomSource, IInstanceConfig> configUpdater) throws IOException
+    {
+        simulate(() -> seed, new DTestClusterSimulationBuilder(init, test, teardown, configUpdater),
+                configure);
     }
 
     public static <T extends Simulation> void simulate(ClusterSimulation.Builder<T> factory,
                                                        Consumer<ClusterSimulation.Builder<T>> configure) throws IOException
     {
+        simulate(System::currentTimeMillis, factory, configure);
+    }
+
+    public static <T extends Simulation> void simulate(long seed, ClusterSimulation.Builder<T> factory) throws IOException
+    {
+        simulate(() -> seed, factory, i ->{});
+    }
+
+    public static <T extends Simulation> void simulate(ClusterSimulation.SimulationFactory<T> factory) throws IOException
+    {
+        simulate(System.currentTimeMillis(), factory);
+    }
+
+    public static <T extends Simulation> void simulate(long seed, ClusterSimulation.SimulationFactory<T> factory) throws IOException
+    {
+        simulate(seed, factory, b -> {});
+    }
+
+    public static <T extends Simulation> void simulate(ClusterSimulation.SimulationFactory<T> factory, Consumer<ClusterSimulation.Builder<T>> configure) throws IOException
+    {
+        simulate(System.currentTimeMillis(), factory, configure);
+    }
+
+    public static <T extends Simulation> void simulate(long seed, ClusterSimulation.SimulationFactory<T> factory, Consumer<ClusterSimulation.Builder<T>> configure) throws IOException
+    {
+        BasicSimulationBuilder<T> builder = new BasicSimulationBuilder<>()
+        {
+            @Override
+            T create(SimulatedSystems simulated, RunnableActionScheduler scheduler, Cluster cluster, ClusterActions.Options options)
+            {
+                return factory.create(simulated, scheduler, cluster, options);
+            }
+        };
+        simulate(() -> seed, builder, configure);
+    }
+
+    public static <T extends Simulation> void simulate(LongSupplier seedGen,
+                                                       ClusterSimulation.Builder<T> factory,
+                                                       Consumer<ClusterSimulation.Builder<T>> configure) throws IOException
+    {
+        simulate(seedGen, factory, configure, 1);
+    }
+
+    public static <T extends Simulation> void simulate(LongSupplier seedGen,
+                                                       ClusterSimulation.Builder<T> factory,
+                                                       Consumer<ClusterSimulation.Builder<T>> configure,
+                                                       int iterations) throws IOException
+    {
         SimulationRunner.beforeAll();
-        long seed = System.currentTimeMillis();
+        long seed = seedGen.getAsLong();
         // Development seed:
         //long seed = 1687184561194L;
-        logger.info("Simulation seed: {}L", seed);
+        System.out.printf("Simulation seed: %dL%n", seed);
         configure.accept(factory);
-        try (ClusterSimulation<?> cluster = factory.create(seed))
+        for (int i = 0; i < iterations; i++)
         {
-            try (Simulation simulation = cluster.simulation())
+            long currentSeed = seed + i;
+            System.out.printf("Running iteration %d of %d with seed %dL%n", i + 1, iterations, currentSeed);
+            try (ClusterSimulation<?> cluster = factory.create(currentSeed))
             {
-                simulation.run();
+                try (Simulation simulation = cluster.simulation())
+                {
+                    simulation.run();
+                }
+                catch (Throwable t)
+                {
+                    throw new SimulationException(currentSeed, t);
+                }
             }
             catch (Throwable t)
             {
-                throw new AssertionError(String.format("Failed on seed %s", Long.toHexString(seed)),
-                                         t);
+                if (t instanceof SimulationException)
+                    throw t;
+                throw new SimulationException(currentSeed, t);
             }
         }
     }
@@ -225,14 +383,33 @@ public class SimulationTestBase
     public static void simulate(IIsolatedExecutor.SerializableRunnable run,
                                 IIsolatedExecutor.SerializableRunnable check)
     {
-        simulate(new IIsolatedExecutor.SerializableRunnable[]{run},
-                 check);
+        simulate(new IIsolatedExecutor.SerializableRunnable[]{run}, check, 1);
+    }
+
+    public static void simulate(IIsolatedExecutor.SerializableRunnable run,
+                                IIsolatedExecutor.SerializableRunnable check,
+                                int iterations)
+    {
+        simulate(new IIsolatedExecutor.SerializableRunnable[]{run}, check, iterations);
     }
 
     public static void simulate(IIsolatedExecutor.SerializableRunnable[] runnables,
                                 IIsolatedExecutor.SerializableRunnable check)
     {
-        simulate(runnables, check, System.currentTimeMillis());
+        simulate(runnables, check, 1);
+    }
+
+    public static void simulate(IIsolatedExecutor.SerializableRunnable[] runnables,
+                                IIsolatedExecutor.SerializableRunnable check,
+                                int iterations)
+    {
+        long seed = System.currentTimeMillis();
+        for (int i = 0; i < iterations; i++)
+        {
+            long currentSeed = seed + i;
+            System.out.printf("Running iteration %d of %d with seed %dL%n", i + 1, iterations, currentSeed);
+            simulate(runnables, check, currentSeed);
+        }
     }
 
     public static void simulate(IIsolatedExecutor.SerializableRunnable[] runnables,
@@ -251,7 +428,7 @@ public class SimulationTestBase
         InstanceClassLoader classLoader = new InstanceClassLoader(1, 1, AbstractCluster.CURRENT_VERSION.classpath,
                                                                   Thread.currentThread().getContextClassLoader(),
                                                                   sharedClassPredicate,
-                                                                  new InterceptClasses(() -> 1.0f, () -> 1.0f,
+                                                                  new InterceptClasses((x) -> () -> 1.0f, (x) -> () -> 1.0f,
                                                                                        NemesisFieldSelectors.get(),
                                                                                        ClassLoader.getSystemClassLoader(),
                                                                                        sharedClassPredicate.negate())::apply);
@@ -277,25 +454,25 @@ public class SimulationTestBase
         SimulatedSystems simulated = new SimulatedSystems(random, time, null, execution, null, null, null, new FutureActionScheduler()
         {
             @Override
-            public Deliver shouldDeliver(int from, int to)
+            public DeliverResult shouldDeliver(int from, int to, IInvokableInstance invoker, IMessage message)
             {
-                return Deliver.DELIVER;
+                return DELIVER_UNPROTECTED_RESULT;
             }
 
             @Override
-            public long messageDeadlineNanos(int from, int to)
-            {
-                return 0;
-            }
-
-            @Override
-            public long messageTimeoutNanos(long expiresAfterNanos, long expirationIntervalNanos)
+            public long messageDeadlineNanos(int from, int to, boolean protectedMessage)
             {
                 return 0;
             }
 
             @Override
-            public long messageFailureNanos(int from, int to)
+            public long messageTimeoutNanos(long expiresAfterNanos, long expirationIntervalNanos, boolean protectedMessage)
+            {
+                return 0;
+            }
+
+            @Override
+            public long messageFailureNanos(int from, int to, boolean protectedMessage)
             {
                 return 0;
             }
@@ -349,6 +526,7 @@ public class SimulationTestBase
                                 factory.startParked("begin", runnable));
     }
 
+    @SafeVarargs
     public static <T> T[] arr(T... arr)
     {
         return arr;

@@ -18,12 +18,15 @@
 
 package org.apache.cassandra.distributed.test;
 
+import java.io.File;
 import java.io.IOException;
 import java.util.Arrays;
 import java.util.Set;
 import java.util.UUID;
 
 import com.google.common.collect.ImmutableSet;
+
+import org.assertj.core.api.Assertions;
 import org.junit.Test;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
@@ -33,9 +36,9 @@ import org.apache.cassandra.distributed.api.Feature;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.impl.InstanceConfig;
 import org.apache.cassandra.distributed.shared.ClusterUtils;
-import org.apache.cassandra.io.util.FileUtils;
+import org.apache.cassandra.locator.NoOpProximity;
+import org.apache.cassandra.locator.SimpleLocationProvider;
 import org.apache.cassandra.tools.ToolRunner;
-import org.assertj.core.api.Assertions;
 
 import static org.apache.cassandra.distributed.shared.ClusterUtils.assertRingIs;
 import static org.apache.cassandra.distributed.shared.ClusterUtils.getDirectories;
@@ -44,6 +47,25 @@ import static org.apache.cassandra.distributed.shared.ClusterUtils.updateAddress
 
 public class IPMembershipTest extends TestBaseImpl
 {
+
+    private static void deleteRecursiveNoStaticInit(File file)
+    {
+        if (file.isDirectory())
+        {
+            for (File entry : file.listFiles())
+                deleteRecursiveNoStaticInit(entry);
+        }
+        else
+        {
+            file.delete();
+        }
+    }
+
+    private static void deleteRecursiveNoStaticInit(org.apache.cassandra.io.util.File file)
+    {
+        deleteRecursiveNoStaticInit(new File(file.absolutePath()));
+    }
+
     /**
      * Port of replace_address_test.py::fail_without_replace_test to jvm-dtest
      */
@@ -62,7 +84,7 @@ public class IPMembershipTest extends TestBaseImpl
             for (boolean auto_bootstrap : Arrays.asList(true, false))
             {
                 stopUnchecked(nodeToReplace);
-                getDirectories(nodeToReplace).forEach(FileUtils::deleteRecursive);
+                getDirectories(nodeToReplace).forEach(IPMembershipTest::deleteRecursiveNoStaticInit);
 
                 nodeToReplace.config().set("auto_bootstrap", auto_bootstrap);
 
@@ -83,8 +105,9 @@ public class IPMembershipTest extends TestBaseImpl
     {
         try (Cluster cluster = Cluster.build(3)
                                       .withConfig(c -> c.with(Feature.GOSSIP, Feature.NATIVE_PROTOCOL)
-                                                        // disable DistributedTestSnitch as it tries to query before we setup
-                                                        .set("endpoint_snitch", "org.apache.cassandra.locator.SimpleSnitch"))
+                                                        // disable DistributedTestInitialLocationProvider as it tries to query before we setup
+                                                        .set("node_proximity", NoOpProximity.class.getName())
+                                                        .set("initial_location_provider", SimpleLocationProvider.class.getName()))
                                       .start())
         {
             IInvokableInstance nodeToReplace = cluster.get(3);

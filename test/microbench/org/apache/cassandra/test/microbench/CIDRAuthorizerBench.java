@@ -28,14 +28,8 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
-import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 
-import org.apache.cassandra.auth.AuthTestUtils;
-import org.apache.cassandra.auth.AuthenticatedUser;
-import org.apache.cassandra.cql3.CIDR;
-import org.apache.cassandra.cql3.CQLTester;
-import org.apache.cassandra.exceptions.UnauthorizedException;
 import org.openjdk.jmh.annotations.Benchmark;
 import org.openjdk.jmh.annotations.BenchmarkMode;
 import org.openjdk.jmh.annotations.Fork;
@@ -49,6 +43,13 @@ import org.openjdk.jmh.annotations.State;
 import org.openjdk.jmh.annotations.TearDown;
 import org.openjdk.jmh.annotations.Threads;
 import org.openjdk.jmh.annotations.Warmup;
+
+import org.apache.cassandra.auth.AuthTestUtils;
+import org.apache.cassandra.auth.AuthenticatedUser;
+import org.apache.cassandra.cql3.CIDR;
+import org.apache.cassandra.cql3.CQLTester;
+import org.apache.cassandra.exceptions.UnauthorizedException;
+import org.apache.cassandra.utils.TestHelper;
 
 /**
  * Benchmark CIDR authorizer (enforce mode)
@@ -98,9 +99,9 @@ public class CIDRAuthorizerBench extends CQLTester
     }
 
     @TearDown(Level.Trial)
-    public void teardown() throws IOException, ExecutionException, InterruptedException
+    public void teardown() throws Exception
     {
-        CQLTester.cleanup();
+        TestHelper.teardown();
     }
 
     @State(Scope.Thread)

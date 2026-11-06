@@ -27,6 +27,7 @@ import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.concurrent.atomic.AtomicLong;
 
 import com.google.common.collect.ImmutableList;
+
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -59,6 +60,18 @@ public class AtomicLongBackedProcessor extends AbstractLocalProcessor
     }
 
     @Override
+    public boolean acceptCommit(ClusterMetadata metadata)
+    {
+        // AtomicLongBackedProcessor is only for use in tests and offline tools and it should be safe to assume that it
+        // is always allowed to process commit requests. In a non-test setup, when the CMS is initialized the initiating
+        // node is also registered. This is not the case in tests (see initCMS/recreateCMS in ServerTestUtils for more
+        // detail), as this simplifies setting up/tearing down topologies in test cases. The processor intended for use
+        // in real clusters (PaxosBackedProcessor) performs some actual validation here to ensure that the node is
+        // really a CMS member.
+        return true;
+    }
+
+    @Override
     protected boolean tryCommitOne(Entry.Id entryId, Transformation transform, Epoch previousEpoch, Epoch nextEpoch)
     {
         if (epochHolder.get() == 0)
@@ -71,7 +84,7 @@ public class AtomicLongBackedProcessor extends AbstractLocalProcessor
     }
 
     @Override
-    public ClusterMetadata fetchLogAndWait(Epoch waitFor, Retry.Deadline retry)
+    public ClusterMetadata fetchLogAndWait(Epoch waitFor, Retry retry)
     {
         return log.waitForHighestConsecutive();
     }
@@ -128,7 +141,17 @@ public class AtomicLongBackedProcessor extends AbstractLocalProcessor
         @Override
         public synchronized EntryHolder getEntries(Epoch since)
         {
-            throw new IllegalStateException("We have overridden all callers of this method, it should never be called");
+            EntryHolder entryHolder = new EntryHolder(since);
+            entries.stream().filter(e -> e.epoch.isAfter(since)).forEach(entryHolder::add);
+            return entryHolder;
+        }
+
+        @Override
+        public synchronized EntryHolder getEntries(Epoch since, Epoch until)
+        {
+            EntryHolder entryHolder = new EntryHolder(since);
+            entries.stream().filter(e -> e.epoch.isAfter(since) && e.epoch.isEqualOrBefore(until)).forEach(entryHolder::add);
+            return entryHolder;
         }
     }
 

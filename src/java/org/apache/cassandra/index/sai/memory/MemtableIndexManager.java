@@ -19,9 +19,10 @@
 package org.apache.cassandra.index.sai.memory;
 
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.Iterator;
-import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.TimeUnit;
@@ -30,18 +31,13 @@ import javax.annotation.Nullable;
 
 import com.google.common.annotations.VisibleForTesting;
 
+import org.apache.cassandra.cql3.statements.schema.IndexTarget;
 import org.apache.cassandra.db.DecoratedKey;
-import org.apache.cassandra.db.PartitionPosition;
-import org.apache.cassandra.db.lifecycle.LifecycleNewTracker;
+import org.apache.cassandra.db.lifecycle.ILifecycleTransaction;
 import org.apache.cassandra.db.memtable.Memtable;
+import org.apache.cassandra.db.memtable.ShardBoundaries;
 import org.apache.cassandra.db.rows.Row;
-import org.apache.cassandra.dht.AbstractBounds;
-import org.apache.cassandra.index.sai.QueryContext;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
-import org.apache.cassandra.index.sai.plan.Expression;
-import org.apache.cassandra.index.sai.iterators.KeyRangeIterator;
-import org.apache.cassandra.index.sai.iterators.KeyRangeUnionIterator;
-import org.apache.cassandra.index.sai.utils.PrimaryKey;
 import org.apache.cassandra.utils.Clock;
 import org.apache.cassandra.utils.FBUtilities;
 
@@ -56,15 +52,28 @@ public class MemtableIndexManager
         this.liveMemtableIndexMap = new ConcurrentHashMap<>();
     }
 
+    public void maybeInitializeMemtableIndex(Memtable memtable)
+    {
+        if (index.termType().isVector())
+            initializeMemtableIndex(memtable);
+    }
+
+    private MemtableIndex initializeMemtableIndex(Memtable mt)
+    {
+        return liveMemtableIndexMap.computeIfAbsent(mt, memtable -> {
+            int shardCount = index.shardCount();
+            if (shardCount > 1)
+            {
+                ShardBoundaries boundaries = index.baseCfs().localRangeSplits(shardCount);
+                return new ShardedMemtableIndex(index, boundaries, memtable);
+            }
+            return new UnshardedMemtableIndex(index, memtable);
+        });
+    }
+
     public long index(DecoratedKey key, Row row, Memtable mt)
     {
-        MemtableIndex current = liveMemtableIndexMap.get(mt);
-
-        // We expect the relevant IndexMemtable to be present most of the time, so only make the
-        // call to computeIfAbsent() if it's not. (see https://bugs.openjdk.java.net/browse/JDK-8161372)
-        MemtableIndex target = (current != null)
-                               ? current
-                               : liveMemtableIndexMap.computeIfAbsent(mt, memtable -> new MemtableIndex(index));
+        MemtableIndex target = initializeMemtableIndex(mt);
 
         long start = Clock.Global.nanoTime();
 
@@ -73,6 +82,18 @@ public class MemtableIndexManager
         if (index.termType().isNonFrozenCollection())
         {
             Iterator<ByteBuffer> bufferIterator = index.termType().valuesOf(row, FBUtilities.nowInSeconds());
+            if (bufferIterator != null)
+            {
+                while (bufferIterator.hasNext())
+                {
+                    ByteBuffer value = bufferIterator.next();
+                    bytes += target.index(key, row.clustering(), value);
+                }
+            }
+        }
+        else if (index.termType().isFrozenCollection() && index.termType().indexTargetType() != IndexTarget.Type.FULL)
+        {
+            Iterator<ByteBuffer> bufferIterator = index.termType().valuesOfFrozenCollection(row, FBUtilities.nowInSeconds());
             if (bufferIterator != null)
             {
                 while (bufferIterator.hasNext())
@@ -98,9 +119,9 @@ public class MemtableIndexManager
             return index(key, newRow, memtable);
         }
 
+        // Updates should only be able to happen on memtables that were already created and that are still live.
         MemtableIndex target = liveMemtableIndexMap.get(memtable);
-        if (target == null)
-            return 0;
+        assert target != null : "Memtable for " + memtable.metadata().getTableName() + " not found";
 
         ByteBuffer oldValue = index.termType().valueOf(key, oldRow, FBUtilities.nowInSeconds());
         ByteBuffer newValue = index.termType().valueOf(key, newRow, FBUtilities.nowInSeconds());
@@ -125,56 +146,28 @@ public class MemtableIndexManager
     }
 
     @Nullable
-    public MemtableIndex getPendingMemtableIndex(LifecycleNewTracker tracker)
+    public MemtableIndex getPendingMemtableIndex(ILifecycleTransaction txn)
     {
         return liveMemtableIndexMap.keySet().stream()
-                                   .filter(m -> tracker.equals(m.getFlushTransaction()))
+                                   .filter(m -> txn.equals(m.getFlushTransaction()))
                                    .findFirst()
                                    .map(liveMemtableIndexMap::get)
                                    .orElse(null);
     }
 
-    public KeyRangeIterator searchMemtableIndexes(QueryContext queryContext, Expression e, AbstractBounds<PartitionPosition> keyRange)
-    {
-        Collection<MemtableIndex> memtableIndexes = liveMemtableIndexMap.values();
-
-        if (memtableIndexes.isEmpty())
-        {
-            return KeyRangeIterator.empty();
-        }
-
-        KeyRangeIterator.Builder builder = KeyRangeUnionIterator.builder(memtableIndexes.size());
-
-        for (MemtableIndex memtableIndex : memtableIndexes)
-        {
-            builder.add(memtableIndex.search(queryContext, e, keyRange));
-        }
-
-        return builder.build();
-    }
-
-    public KeyRangeIterator limitToTopResults(QueryContext context, List<PrimaryKey> source, Expression e)
-    {
-        Collection<MemtableIndex> memtables = liveMemtableIndexMap.values();
-
-        if (memtables.isEmpty())
-        {
-            return KeyRangeIterator.empty();
-        }
-
-        KeyRangeUnionIterator.Builder builder = KeyRangeUnionIterator.builder(memtables.size());
-
-        for (MemtableIndex index : memtables)
-        {
-            builder.add(index.limitToTopResults(source, e, context.vectorContext().limit()));
-        }
-
-        return builder.build();
-    }
-
     public long liveMemtableWriteCount()
     {
         return liveMemtableIndexMap.values().stream().mapToLong(MemtableIndex::writeCount).sum();
+    }
+
+    public Collection<MemtableIndex> getLiveMemtableIndexesSnapshot()
+    {
+        Collection<MemtableIndex> memtableIndexes = liveMemtableIndexMap.values();
+        if (memtableIndexes.isEmpty())
+            return Collections.emptyList();
+
+        // Copy the values. Otherwise, we'll only have a view of the map's values which is subject to change.
+        return new ArrayList<>(memtableIndexes);
     }
 
     public long estimatedMemIndexMemoryUsed()

@@ -19,11 +19,11 @@ package org.apache.cassandra.index.sai.metrics;
 
 import javax.management.InstanceNotFoundException;
 
+import com.datastax.driver.core.ResultSet;
+
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.ExpectedException;
-
-import com.datastax.driver.core.ResultSet;
 
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
@@ -98,10 +98,5 @@ public class QueryMetricsTest extends AbstractMetricsTest
         // If we drop the last index on the table we should no longer see the table-level state metrics:
         dropIndex(String.format("DROP INDEX %s." + index, keyspace));
         assertThatThrownBy(() -> getTableQueryMetrics(keyspace, table, "TotalQueriesCompleted")).hasCauseInstanceOf(InstanceNotFoundException.class);
-    }
-
-    private long getTableQueryMetrics(String keyspace, String table, String metricsName)
-    {
-        return (long) getMetricValue(objectNameNoIndex(metricsName, keyspace, table, TableQueryMetrics.TABLE_QUERY_METRIC_TYPE));
     }
 }

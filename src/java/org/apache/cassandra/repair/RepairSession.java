@@ -35,7 +35,7 @@ import javax.annotation.Nullable;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.Lists;
-import com.google.common.util.concurrent.*;
+import com.google.common.util.concurrent.FutureCallback;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -48,7 +48,9 @@ import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.exceptions.RepairException;
-import org.apache.cassandra.gms.*;
+import org.apache.cassandra.gms.EndpointState;
+import org.apache.cassandra.gms.IEndpointStateChangeSubscriber;
+import org.apache.cassandra.gms.IFailureDetectionEventListener;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.repair.consistent.ConsistentSession;
@@ -59,6 +61,7 @@ import org.apache.cassandra.repair.messages.ValidationResponse;
 import org.apache.cassandra.repair.state.SessionState;
 import org.apache.cassandra.schema.SystemDistributedKeyspace;
 import org.apache.cassandra.schema.TableId;
+import org.apache.cassandra.service.consensus.migration.ConsensusTableMigration;
 import org.apache.cassandra.streaming.PreviewKind;
 import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.utils.FBUtilities;
@@ -118,9 +121,15 @@ public class RepairSession extends AsyncFuture<RepairSessionResult> implements I
 
     /** Range to repair */
     public final boolean isIncremental;
+    public final boolean allReplicas;
     public final PreviewKind previewKind;
+    // TODO (expected): introduce forceRepairData and ignore repairData for Accord tables
+    public final boolean repairData;
     public final boolean repairPaxos;
-    public final boolean paxosOnly;
+    public final boolean repairAccord;
+    public final boolean dontPurgeTombstones;
+    public final boolean excludedDeadNodes;
+    public final boolean permitNoQuorum;
 
     private final AtomicBoolean isFailed = new AtomicBoolean(false);
 
@@ -140,41 +149,51 @@ public class RepairSession extends AsyncFuture<RepairSessionResult> implements I
 
     /**
      * Create new repair session.
-     * @param parentRepairSession the parent sessions id
-     * @param commonRange ranges to repair
-     * @param keyspace name of keyspace
-     * @param parallelismDegree specifies the degree of parallelism when calculating the merkle trees
-     * @param pullRepair true if the repair should be one way (from remote host to this host and only applicable between two hosts--see RepairOption)
-     * @param repairPaxos true if incomplete paxos operations should be completed as part of repair
-     * @param paxosOnly true if we should only complete paxos operations, not run a normal repair
-     * @param cfnames names of columnfamilies
+     *
+     * @param parentRepairSession  the parent sessions id
+     * @param commonRange          ranges to repair
+     * @param excludedDeadNodes    Was the repair started for --force and were dead nodes excluded as a result
+     * @param keyspace             name of keyspace
+     * @param parallelismDegree    specifies the degree of parallelism when calculating the merkle trees
+     * @param pullRepair           true if the repair should be one way (from remote host to this host and only applicable between two hosts--see RepairOption)
+     * @param repairPaxos          true if incomplete paxos operations should be completed as part of repair
+     * @param cfnames              names of columnfamilies
      */
     public RepairSession(SharedContext ctx,
                          Scheduler validationScheduler,
                          TimeUUID parentRepairSession,
                          CommonRange commonRange,
+                         boolean excludedDeadNodes,
                          String keyspace,
                          RepairParallelism parallelismDegree,
+                         boolean allReplicas,
                          boolean isIncremental,
                          boolean pullRepair,
                          PreviewKind previewKind,
                          boolean optimiseStreams,
+                         boolean repairData,
                          boolean repairPaxos,
-                         boolean paxosOnly,
+                         boolean dontPurgeTombstones,
+                         boolean repairAccord, boolean permitNoQuorum,
                          String... cfnames)
     {
         this.ctx = ctx;
         this.validationScheduler = validationScheduler;
+        this.repairData = repairData;
         this.repairPaxos = repairPaxos;
-        this.paxosOnly = paxosOnly;
+        this.repairAccord = repairAccord;
+        this.permitNoQuorum = permitNoQuorum;
         assert cfnames.length > 0 : "Repairing no column families seems pointless, doesn't it";
-        this.state = new SessionState(ctx.clock(), parentRepairSession, keyspace, cfnames, commonRange);
+        this.state = new SessionState(ctx, parentRepairSession, keyspace, cfnames, commonRange);
         this.parallelismDegree = parallelismDegree;
         this.isIncremental = isIncremental;
         this.previewKind = previewKind;
         this.pullRepair = pullRepair;
+        this.allReplicas = allReplicas && !commonRange.hasSkippedReplicas;
         this.optimiseStreams = optimiseStreams;
+        this.dontPurgeTombstones = dontPurgeTombstones;
         this.taskExecutor = new SafeExecutor(createExecutor(ctx));
+        this.excludedDeadNodes = excludedDeadNodes;
     }
 
     @VisibleForTesting
@@ -297,7 +316,7 @@ public class RepairSession extends AsyncFuture<RepairSessionResult> implements I
         logger.info("{} parentSessionId = {}: new session: will sync {} on range {} for {}.{}",
                     previewKind.logPrefix(getId()), state.parentRepairSession, repairedNodes(), state.commonRange, state.keyspace, Arrays.toString(state.cfnames));
         Tracing.traceRepair("Syncing range {}", state.commonRange);
-        if (!previewKind.isPreview() && !paxosOnly)
+        if (!previewKind.isPreview() && repairData)
         {
             SystemDistributedKeyspace.startRepairs(getId(), state.parentRepairSession, state.keyspace, state.cfnames, state.commonRange);
         }
@@ -339,6 +358,8 @@ public class RepairSession extends AsyncFuture<RepairSessionResult> implements I
         for (String cfname : state.cfnames)
         {
             RepairJob job = new RepairJob(this, cfname);
+            // Repairs can drive forward progress for consensus migration so always check
+            job.addCallback(ConsensusTableMigration.completedRepairJobHandler);
             state.register(job.state);
             executor.execute(job);
             jobs.add(job);
@@ -400,12 +421,21 @@ public class RepairSession extends AsyncFuture<RepairSessionResult> implements I
         terminate(reason);
         taskExecutor.shutdown();
     }
+
+    @Override
     public void onRemove(InetAddressAndPort endpoint)
     {
         convict(endpoint, Double.MAX_VALUE);
     }
 
+    @Override
     public void onRestart(InetAddressAndPort endpoint, EndpointState epState)
+    {
+        convict(endpoint, Double.MAX_VALUE);
+    }
+
+    @Override
+    public void onDead(InetAddressAndPort endpoint, EndpointState state)
     {
         convict(endpoint, Double.MAX_VALUE);
     }
@@ -447,6 +477,11 @@ public class RepairSession extends AsyncFuture<RepairSessionResult> implements I
                 }
             }
         }
+    }
+
+    public boolean accordOnly()
+    {
+        return repairData && repairAccord && !repairPaxos;
     }
 
     private boolean includesTables(Set<TableId> tableIds)
@@ -491,5 +526,11 @@ public class RepairSession extends AsyncFuture<RepairSessionResult> implements I
         {
             delegate.shutdown();
         }
+    }
+
+    @VisibleForTesting
+    public int syncingCount()
+    {
+        return syncingTasks.size();
     }
 }

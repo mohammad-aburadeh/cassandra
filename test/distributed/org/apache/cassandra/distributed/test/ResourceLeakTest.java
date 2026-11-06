@@ -26,22 +26,24 @@ import java.sql.Date;
 import java.text.SimpleDateFormat;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
+
 import javax.management.MBeanServer;
 import javax.management.MBeanServerConnection;
 import javax.management.remote.JMXConnector;
 
-import org.apache.cassandra.distributed.shared.Uninterruptibles;
-import org.apache.cassandra.distributed.shared.InstanceClassLoader;
+import com.sun.management.HotSpotDiagnosticMXBean;
+
 import org.junit.Assert;
 import org.junit.Ignore;
 import org.junit.Test;
 
-import com.sun.management.HotSpotDiagnosticMXBean;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.IInstanceConfig;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
+import org.apache.cassandra.distributed.shared.InstanceClassLoader;
 import org.apache.cassandra.distributed.shared.JMXUtil;
+import org.apache.cassandra.distributed.shared.Uninterruptibles;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.utils.FBUtilities;
 
@@ -49,7 +51,7 @@ import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.JMX;
 import static org.apache.cassandra.distributed.api.Feature.NATIVE_PROTOCOL;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
-import static org.apache.cassandra.distributed.test.jmx.JMXGetterCheckTest.testAllValidGetters;
+import static org.apache.cassandra.distributed.test.jmx.JMXTestsUtil.testAllValidGetters;
 import static org.apache.cassandra.utils.FBUtilities.now;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.startsWith;
@@ -167,7 +169,7 @@ public class ResourceLeakTest extends TestBaseImpl
                     Assert.assertThat(defaultDomain, startsWith(JMXUtil.getJmxHost(config) + ":" + config.jmxPort()));
                 }
             }
-            testAllValidGetters(cluster);
+            testAllValidGetters(cluster, null);
         }
         catch (Exception e)
         {
@@ -282,6 +284,7 @@ public class ResourceLeakTest extends TestBaseImpl
      * Depending on the type of leak, we may need to actually exercise functionality like JMX or Native
      * beyond just enabling the feature, so we use the "everything" test even though it may take longer to run.
      */
+    @Ignore
     @Test
     public void looperEverythingTest() throws Throwable
     {

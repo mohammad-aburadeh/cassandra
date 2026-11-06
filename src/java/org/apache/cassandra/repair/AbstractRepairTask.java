@@ -32,6 +32,7 @@ import org.apache.cassandra.concurrent.ExecutorPlus;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.repair.RepairCoordinator.NeighborsAndRanges;
 import org.apache.cassandra.repair.messages.RepairOption;
 import org.apache.cassandra.utils.TimeUUID;
 import org.apache.cassandra.utils.concurrent.Future;
@@ -45,13 +46,15 @@ public abstract class AbstractRepairTask implements RepairTask
     protected final InetAddressAndPort broadcastAddressAndPort;
     protected final RepairOption options;
     protected final String keyspace;
+    protected final NeighborsAndRanges neighborsAndRanges;
 
-    protected AbstractRepairTask(RepairCoordinator coordinator)
+    protected AbstractRepairTask(RepairCoordinator coordinator, NeighborsAndRanges neighborsAndRanges)
     {
         this.coordinator = Objects.requireNonNull(coordinator);
         this.broadcastAddressAndPort = coordinator.ctx.broadcastAddressAndPort();
         this.options = Objects.requireNonNull(coordinator.state.options);
         this.keyspace = Objects.requireNonNull(coordinator.state.keyspace);
+        this.neighborsAndRanges = neighborsAndRanges;
     }
 
     private List<RepairSession> submitRepairSessions(TimeUUID parentSession,
@@ -59,6 +62,7 @@ public abstract class AbstractRepairTask implements RepairTask
                                                      ExecutorPlus executor,
                                                      Scheduler validationScheduler,
                                                      List<CommonRange> commonRanges,
+                                                     boolean excludedDeadNodes,
                                                      String... cfnames)
     {
         List<RepairSession> futures = new ArrayList<>(options.getRanges().size());
@@ -68,14 +72,19 @@ public abstract class AbstractRepairTask implements RepairTask
             logger.info("Starting RepairSession for {}", commonRange);
             RepairSession session = coordinator.ctx.repair().submitRepairSession(parentSession,
                                                                                  commonRange,
+                                                                                 excludedDeadNodes,
                                                                                  keyspace,
                                                                                  options.getParallelism(),
+                                                                                 neighborsAndRanges.includesAllReplicas,
                                                                                  isIncremental,
                                                                                  options.isPullRepair(),
                                                                                  options.getPreviewKind(),
                                                                                  options.optimiseStreams(),
+                                                                                 options.repairData(),
                                                                                  options.repairPaxos(),
-                                                                                 options.paxosOnly(),
+                                                                                 options.dontPurgeTombstones(),
+                                                                                 options.repairAccord(),
+                                                                                 options.permitNoQuorum(),
                                                                                  executor,
                                                                                  validationScheduler,
                                                                                  cfnames);
@@ -92,9 +101,10 @@ public abstract class AbstractRepairTask implements RepairTask
                                                         ExecutorPlus executor,
                                                         Scheduler validationScheduler,
                                                         List<CommonRange> commonRanges,
+                                                        boolean excludedDeadNodes,
                                                         String... cfnames)
     {
-        List<RepairSession> allSessions = submitRepairSessions(parentSession, isIncremental, executor, validationScheduler, commonRanges, cfnames);
+        List<RepairSession> allSessions = submitRepairSessions(parentSession, isIncremental, executor, validationScheduler, commonRanges, excludedDeadNodes, cfnames);
         List<Collection<Range<Token>>> ranges = Lists.transform(allSessions, RepairSession::ranges);
         Future<List<RepairSessionResult>> f = FutureCombiner.successfulOf(allSessions);
         return f.map(results -> {

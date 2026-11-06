@@ -27,10 +27,14 @@ import java.util.function.Consumer;
 import com.google.common.collect.HashMultimap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Multimap;
+
+import org.jboss.byteman.contrib.bmunit.BMRule;
+import org.jboss.byteman.contrib.bmunit.BMUnitRunner;
 import org.junit.AfterClass;
 import org.junit.BeforeClass;
 import org.junit.Test;
 import org.junit.runner.RunWith;
+import org.mockito.Mockito;
 
 import org.apache.cassandra.config.DataStorageSpec;
 import org.apache.cassandra.db.ConsistencyLevel;
@@ -46,9 +50,6 @@ import org.apache.cassandra.service.disk.usage.DiskUsageBroadcaster;
 import org.apache.cassandra.service.disk.usage.DiskUsageMonitor;
 import org.apache.cassandra.service.disk.usage.DiskUsageState;
 import org.apache.cassandra.utils.FBUtilities;
-import org.jboss.byteman.contrib.bmunit.BMRule;
-import org.jboss.byteman.contrib.bmunit.BMUnitRunner;
-import org.mockito.Mockito;
 
 import static org.apache.cassandra.service.disk.usage.DiskUsageState.FULL;
 import static org.apache.cassandra.service.disk.usage.DiskUsageState.NOT_AVAILABLE;
@@ -125,8 +126,9 @@ public class GuardrailDiskUsageTest extends GuardrailTester
         // We want to test with very big number, Long.MAX_VALUE is not allowed so it was easy to use Intger.MAX_VALUE
         assertConfigFails(x -> x.setDataDiskUsageMaxDiskSize(Integer.MAX_VALUE + "GiB"), message);
 
-        // warn threshold smaller than lower bound
-        assertConfigFails(x -> x.setDataDiskUsagePercentageThreshold(0, 80), "0 is not allowed");
+        // a warn threshold of zero warns on any disk usage above zero, it does not disable the guardrail
+        assertConfigValid(x -> x.setDataDiskUsagePercentageThreshold(0, 80));
+        assertEquals(0, guardrails().getDataDiskUsagePercentageWarnThreshold());
 
         // fail threshold bigger than upper bound
         assertConfigFails(x -> x.setDataDiskUsagePercentageThreshold(1, 110), "maximum allowed value is 100");

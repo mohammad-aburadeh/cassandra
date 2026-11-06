@@ -20,21 +20,22 @@ package org.apache.cassandra.db;
 import java.nio.ByteBuffer;
 import java.util.Arrays;
 import java.util.Comparator;
-import java.util.List;
-import java.util.Objects;
 
 import com.google.common.base.Joiner;
-import com.google.common.collect.ImmutableList;
 
+import org.apache.cassandra.db.marshal.AbstractType;
+import org.apache.cassandra.db.marshal.ByteBufferAccessor;
 import org.apache.cassandra.db.marshal.ValueAccessor;
 import org.apache.cassandra.db.rows.Row;
-import org.apache.cassandra.db.marshal.AbstractType;
-import org.apache.cassandra.serializers.MarshalException;
-
+import org.apache.cassandra.io.sstable.ClusteringDescriptor;
 import org.apache.cassandra.io.sstable.IndexInfo;
+import org.apache.cassandra.serializers.MarshalException;
+import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 import org.apache.cassandra.utils.bytecomparable.ByteSource;
+import org.apache.cassandra.utils.vint.VIntCoding;
 
+import static org.apache.cassandra.db.marshal.AbstractType.EMPTY_ABSTRACT_TYPE_ARRAY;
 import static org.apache.cassandra.utils.bytecomparable.ByteSource.EXCLUDED;
 import static org.apache.cassandra.utils.bytecomparable.ByteSource.NEXT_COMPONENT;
 import static org.apache.cassandra.utils.bytecomparable.ByteSource.NEXT_COMPONENT_EMPTY;
@@ -51,7 +52,7 @@ import static org.apache.cassandra.utils.bytecomparable.ByteSource.TERMINATOR;
  */
 public class ClusteringComparator implements Comparator<Clusterable>
 {
-    private final List<AbstractType<?>> clusteringTypes;
+    private final AbstractType<?>[] clusteringTypes;
 
     private final Comparator<IndexInfo> indexComparator;
     private final Comparator<IndexInfo> indexReverseComparator;
@@ -62,20 +63,15 @@ public class ClusteringComparator implements Comparator<Clusterable>
 
     public ClusteringComparator(AbstractType<?>... clusteringTypes)
     {
-        this(ImmutableList.copyOf(clusteringTypes));
-    }
-
-    public ClusteringComparator(Iterable<AbstractType<?>> clusteringTypes)
-    {
-        // copy the list to ensure despatch is monomorphic
-        this.clusteringTypes = ImmutableList.copyOf(clusteringTypes);
+        // No defensive copy: callers must not retain/mutate the array after construction
+        this.clusteringTypes = clusteringTypes.length == 0 ? EMPTY_ABSTRACT_TYPE_ARRAY : clusteringTypes;
 
         this.indexComparator = (o1, o2) -> ClusteringComparator.this.compare((ClusteringPrefix<?>) o1.lastName,
                                                                              (ClusteringPrefix<?>) o2.lastName);
         this.indexReverseComparator = (o1, o2) -> ClusteringComparator.this.compare((ClusteringPrefix<?>) o1.firstName,
                                                                                     (ClusteringPrefix<?>) o2.firstName);
         this.reverseComparator = (c1, c2) -> ClusteringComparator.this.compare(c2, c1);
-        for (AbstractType<?> type : clusteringTypes)
+        for (AbstractType<?> type : this.clusteringTypes)
             type.checkComparable(); // this should already be enforced by TableMetadata.Builder.addColumn, but we check again for other constructors
     }
 
@@ -84,14 +80,17 @@ public class ClusteringComparator implements Comparator<Clusterable>
      */
     public int size()
     {
-        return clusteringTypes.size();
+        return clusteringTypes.length;
     }
 
     /**
      * The "subtypes" of this clustering comparator, that is the types of the clustering
      * columns for the table this is a comparator of.
+     *
+     * @return the internal array directly (no copy), shared with every consumer of this comparator
+     * as it is read on the serialization hot path; it must not be mutated.
      */
-    public List<AbstractType<?>> subtypes()
+    public AbstractType<?>[] subtypes()
     {
         return clusteringTypes;
     }
@@ -101,7 +100,7 @@ public class ClusteringComparator implements Comparator<Clusterable>
      */
     public AbstractType<?> subtype(int i)
     {
-        return clusteringTypes.get(i);
+        return clusteringTypes[i];
     }
 
     /**
@@ -156,6 +155,118 @@ public class ClusteringComparator implements Comparator<Clusterable>
         return s1 < s2 ? c1.kind().comparedToClustering : -c2.kind().comparedToClustering;
     }
 
+    public static int compare(ClusteringDescriptor c1, ClusteringDescriptor c2)
+    {
+        final int c1Size = c1.clusteringColumnsBound();
+        final int c2Size = c2.clusteringColumnsBound();
+        final int minColumns = Math.min(c1Size, c2Size);
+
+        final int cmp = compare(c1.clusteringTypes(), c1.clusteringBuffer(), c2.clusteringBuffer(), minColumns);
+        if (cmp != 0)
+            return cmp;
+
+        final ClusteringPrefix.Kind c1Kind = c1.clusteringKind();
+        final ClusteringPrefix.Kind c2Kind = c2.clusteringKind();
+        if (c1Size == c2Size)
+        {
+            return ClusteringPrefix.Kind.compare(c1Kind, c2Kind);
+        }
+
+        return c1Size < c2Size ? c1Kind.comparedToClustering : -c2Kind.comparedToClustering;
+    }
+
+    public static int compare(AbstractType<?>[] types, ByteBuffer c1, ByteBuffer c2) {
+        return compare(types, c1, c2, types.length);
+    }
+
+    // 2-bit per-component flag in the wire clustering block: 0b00 valued, 0b01 empty, 0b10 null.
+    private static final int CLUSTERING_VALUE_FLAG_NULL = 0b10;
+
+    private static int compare(AbstractType<?>[] types, ByteBuffer c1, ByteBuffer c2, int size)
+    {
+        long clusteringBlock1 = 0;
+        long clusteringBlock2 = 0;
+        final int position1 = c1.position();
+        final int position2 = c2.position();
+        final int limit1 = c1.limit();
+        final int limit2 = c2.limit();
+        try
+        {
+            for (int clusteringIndex = 0; clusteringIndex < size; clusteringIndex++)
+            {
+                if (clusteringIndex % 32 == 0)
+                {
+                    clusteringBlock1 = VIntCoding.readUnsignedVInt(c1);
+                    clusteringBlock2 = VIntCoding.readUnsignedVInt(c2);
+                }
+
+                AbstractType<?> type = types[clusteringIndex];
+
+                byte v1Flags = (byte) (clusteringBlock1 & 0b11);
+                byte v2Flags = (byte) (clusteringBlock2 & 0b11);
+
+                // both values are present
+                if ((v1Flags|v2Flags) == 0)
+                {
+                    boolean isByteOrderComparable = type.isByteOrderComparable;
+                    int vlen1,vlen2;
+                    if (type.isValueLengthFixed())
+                    {
+                        vlen1 = vlen2 = type.valueLengthIfFixed();
+                    }
+                    else
+                    {
+                        vlen1 = VIntCoding.readUnsignedVInt32(c1);
+                        vlen2 = VIntCoding.readUnsignedVInt32(c2);
+                    }
+                    int v1Limit = c1.position() + vlen1;
+                    if (v1Limit > limit1)
+                        throw new IllegalArgumentException("Value limit exceeds buffer limit.");
+                    c1.limit(v1Limit);
+                    int v2Limit = c2.position() + vlen2;
+                    if (v2Limit > limit2)
+                        throw new IllegalArgumentException("Value limit exceeds buffer limit.");
+                    c2.limit(v2Limit);
+                    int cmp = isByteOrderComparable ?
+                                ByteBufferUtil.compareUnsigned(c1, c2) :
+                                type.compareCustom(c1, ByteBufferAccessor.instance, c2, ByteBufferAccessor.instance);
+                    if (cmp != 0)
+                        return cmp;
+                    c1.position(v1Limit);
+                    c2.position(v2Limit);
+                    c1.limit(limit1);
+                    c2.limit(limit2);
+                }
+                // present > not present
+                else
+                {
+                    // null (0b10) is smaller than empty (0b01) which is smaller than valued (0b00);
+                    // compare swapped arguments to reverse the order
+                    int cmp = Long.compare(v2Flags, v1Flags);
+                    if (cmp != 0)
+                    {
+                        // Nulls are excluded because null ordering is type-independent:
+                        // compareComponent handles a null before it consults the type. Empty
+                        // against valued is not — every base type sorts empty first, so a
+                        // reversed type sorts it last, and the flag-derived order must flip.
+                        if ((v1Flags & CLUSTERING_VALUE_FLAG_NULL) == 0 && (v2Flags & CLUSTERING_VALUE_FLAG_NULL) == 0 && type.isReversed())
+                            cmp = -cmp;
+                        return cmp;
+                    }
+                    // null/empty == null/empty, continue...
+                }
+                clusteringBlock1 = clusteringBlock1 >>> 2;
+                clusteringBlock2 = clusteringBlock2 >>> 2;
+            }
+        }
+        finally
+        {
+            c1.position(position1).limit(limit1);
+            c2.position(position2).limit(limit2);
+        }
+        return 0;
+    }
+
     public <V1, V2> int compare(Clustering<V1> c1, Clustering<V2> c2)
     {
         return compare(c1, c2, size());
@@ -188,7 +299,7 @@ public class ClusteringComparator implements Comparator<Clusterable>
         if (v2 == null)
             return 1;
 
-        return clusteringTypes.get(i).compare(v1, accessor1, v2, accessor2);
+        return clusteringTypes[i].compare(v1, accessor1, v2, accessor2);
     }
 
     public <V1, V2> int compareComponent(int i, ClusteringPrefix<V1> v1, ClusteringPrefix<V2> v2)
@@ -549,12 +660,12 @@ public class ClusteringComparator implements Comparator<Clusterable>
             return false;
 
         ClusteringComparator that = (ClusteringComparator)o;
-        return this.clusteringTypes.equals(that.clusteringTypes);
+        return Arrays.equals(this.clusteringTypes, that.clusteringTypes);
     }
 
     @Override
     public int hashCode()
     {
-        return Objects.hashCode(clusteringTypes);
+        return Arrays.hashCode(clusteringTypes);
     }
 }

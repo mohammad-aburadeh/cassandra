@@ -20,6 +20,9 @@ package org.apache.cassandra.cql3;
 import java.nio.ByteBuffer;
 import java.util.List;
 
+import org.apache.commons.lang3.builder.ToStringBuilder;
+import org.apache.commons.lang3.builder.ToStringStyle;
+
 import org.apache.cassandra.cql3.functions.Function;
 import org.apache.cassandra.cql3.terms.Term;
 import org.apache.cassandra.db.ExpirationDateOverflowHandling;
@@ -30,8 +33,6 @@ import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.serializers.MarshalException;
 import org.apache.cassandra.utils.ByteBufferUtil;
-import org.apache.commons.lang3.builder.ToStringBuilder;
-import org.apache.commons.lang3.builder.ToStringStyle;
 
 /**
  * Utility class for the Parser to gather attributes for modification
@@ -47,12 +48,14 @@ public class Attributes
      */
     public static final int MAX_TTL = 20 * 365 * 24 * 60 * 60; // 20 years in seconds
 
+    private static final Attributes NONE = new Attributes(null, null);
+
     private final Term timestamp;
     private final Term timeToLive;
 
     public static Attributes none()
     {
-        return new Attributes(null, null);
+        return NONE;
     }
 
     private Attributes(Term timestamp, Term timeToLive)
@@ -79,12 +82,12 @@ public class Attributes
         return timeToLive != null;
     }
 
-    public long getTimestamp(long now, QueryOptions options) throws InvalidRequestException
+    public long getTimestamp(long now, FunctionContext context) throws InvalidRequestException
     {
         if (timestamp == null)
             return now;
 
-        ByteBuffer tval = timestamp.bindAndGet(options);
+        ByteBuffer tval = timestamp.bindAndGet(context);
         if (tval == null)
             throw new InvalidRequestException("Invalid null value of timestamp");
 
@@ -103,7 +106,7 @@ public class Attributes
         return LongType.instance.compose(tval);
     }
 
-    public int getTimeToLive(QueryOptions options, TableMetadata metadata) throws InvalidRequestException
+    public int getTimeToLive(FunctionContext context, TableMetadata metadata) throws InvalidRequestException
     {
         if (timeToLive == null)
         {
@@ -111,7 +114,7 @@ public class Attributes
             return metadata.params.defaultTimeToLive;
         }
 
-        ByteBuffer tval = timeToLive.bindAndGet(options);
+        ByteBuffer tval = timeToLive.bindAndGet(context);
         if (tval == null)
             return 0;
 
@@ -150,9 +153,9 @@ public class Attributes
     public void collectMarkerSpecification(VariableSpecifications boundNames)
     {
         if (timestamp != null)
-            timestamp.collectMarkerSpecification(boundNames);
+            timestamp.collectMarkerSpecification(boundNames, this);
         if (timeToLive != null)
-            timeToLive.collectMarkerSpecification(boundNames);
+            timeToLive.collectMarkerSpecification(boundNames, this);
     }
 
     public static class Raw

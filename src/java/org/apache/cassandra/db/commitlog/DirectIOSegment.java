@@ -24,9 +24,10 @@ import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 
 import com.google.common.annotations.VisibleForTesting;
-
 import com.sun.nio.file.ExtendedOpenOption;
+
 import net.openhft.chronicle.core.util.ThrowingFunction;
+
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.io.FSWriteError;
 import org.apache.cassandra.io.compress.BufferType;
@@ -34,6 +35,7 @@ import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.io.util.SimpleCachedBufferPool;
 import org.apache.cassandra.utils.ByteBufferUtil;
+
 import sun.nio.ch.DirectBuffer;
 
 /*
@@ -177,7 +179,12 @@ public class DirectIOSegment extends CommitLogSegment
         public DirectIOSegment build()
         {
             return new DirectIOSegment(segmentManager,
-                                       path -> FileChannel.open(path, StandardOpenOption.WRITE, StandardOpenOption.READ, StandardOpenOption.CREATE, ExtendedOpenOption.DIRECT),
+                                       path -> FileChannel.open(path,
+                                                                StandardOpenOption.WRITE,
+                                                                StandardOpenOption.READ,
+                                                                StandardOpenOption.CREATE,
+                                                                StandardOpenOption.DSYNC,
+                                                                ExtendedOpenOption.DIRECT),
                                        fsBlockSize);
         }
 

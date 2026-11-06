@@ -28,13 +28,11 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Predicate;
 
+import com.codahale.metrics.Gauge;
+import com.codahale.metrics.Meter;
+import com.codahale.metrics.Timer;
 import com.google.common.annotations.VisibleForTesting;
 
-import com.codahale.metrics.Gauge;
-import com.codahale.metrics.Histogram;
-import com.codahale.metrics.Meter;
-import com.codahale.metrics.Reservoir;
-import com.codahale.metrics.Timer;
 import org.apache.cassandra.auth.AuthenticatedUser;
 import org.apache.cassandra.auth.IAuthenticator;
 import org.apache.cassandra.auth.IAuthenticator.AuthenticationMode;
@@ -112,7 +110,7 @@ public final class ClientMetrics
     /**
      * @deprecated by {@link #markAuthSuccess(AuthenticationMode)}
      */
-    @Deprecated(since="5.1", forRemoval = true)
+    @Deprecated(since="6.0", forRemoval = true)
     public void markAuthSuccess()
     {
         markAuthSuccess(null);
@@ -129,7 +127,7 @@ public final class ClientMetrics
     /**
      * @deprecated by {@link #markAuthFailure(AuthenticationMode)}
      */
-    @Deprecated(since="5.1", forRemoval = true)
+    @Deprecated(since="6.0", forRemoval = true)
     public void markAuthFailure()
     {
         markAuthFailure(null);
@@ -199,9 +197,9 @@ public final class ClientMetrics
         registerGauge("ClientsByProtocolVersion", "clientsByProtocolVersion", this::recentClientStats);
         registerGauge("RequestsSize", ClientResourceLimits::getCurrentGlobalUsage);
 
-        Reservoir ipUsageReservoir = ClientResourceLimits.ipUsageReservoir();
+        CassandraReservoir ipUsageReservoir = ClientResourceLimits.ipUsageReservoir();
         Metrics.register(factory.createMetricName("RequestsSizeByIpDistribution"),
-                         new Histogram(ipUsageReservoir)
+                         new OverrideHistogram(ipUsageReservoir)
         {
              public long getCount()
              {

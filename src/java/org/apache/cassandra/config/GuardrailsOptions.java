@@ -18,16 +18,25 @@
 
 package org.apache.cassandra.config;
 
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
+import java.util.regex.Pattern;
+
 import javax.annotation.Nullable;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.Sets;
+import com.vdurmont.semver4j.Semver;
+
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import org.apache.cassandra.cql3.statements.schema.KeyspaceAttributes;
 import org.apache.cassandra.cql3.statements.schema.TableAttributes;
 import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.guardrails.CustomGuardrailConfig;
@@ -37,6 +46,7 @@ import org.apache.cassandra.db.guardrails.ValueGenerator;
 import org.apache.cassandra.db.guardrails.ValueValidator;
 import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.service.disk.usage.DiskUsageMonitor;
+import org.apache.cassandra.utils.LocalizeString;
 
 import static java.lang.String.format;
 import static java.util.stream.Collectors.toSet;
@@ -72,17 +82,28 @@ public class GuardrailsOptions implements GuardrailsConfig
         config.table_properties_warned = validateTableProperties(config.table_properties_warned, "table_properties_warned");
         config.table_properties_ignored = validateTableProperties(config.table_properties_ignored, "table_properties_ignored");
         config.table_properties_disallowed = validateTableProperties(config.table_properties_disallowed, "table_properties_disallowed");
+        config.keyspace_properties_warned = validateKeyspaceProperties(config.keyspace_properties_warned, "keyspace_properties_warned");
+        config.keyspace_properties_ignored = validateKeyspaceProperties(config.keyspace_properties_ignored, "keyspace_properties_ignored");
+        config.keyspace_properties_disallowed = validateKeyspaceProperties(config.keyspace_properties_disallowed, "keyspace_properties_disallowed");
         validateMaxIntThreshold(config.page_size_warn_threshold, config.page_size_fail_threshold, "page_size");
+        validateSizeThreshold(config.page_size_in_bytes_warn_threshold, config.page_size_in_bytes_fail_threshold, "page_size_in_bytes");
         validateMaxIntThreshold(config.partition_keys_in_select_warn_threshold, config.partition_keys_in_select_fail_threshold, "partition_keys_in_select");
         validateMaxIntThreshold(config.in_select_cartesian_product_warn_threshold, config.in_select_cartesian_product_fail_threshold, "in_select_cartesian_product");
         config.read_consistency_levels_warned = validateConsistencyLevels(config.read_consistency_levels_warned, "read_consistency_levels_warned");
         config.read_consistency_levels_disallowed = validateConsistencyLevels(config.read_consistency_levels_disallowed, "read_consistency_levels_disallowed");
         config.write_consistency_levels_warned = validateConsistencyLevels(config.write_consistency_levels_warned, "write_consistency_levels_warned");
         config.write_consistency_levels_disallowed = validateConsistencyLevels(config.write_consistency_levels_disallowed, "write_consistency_levels_disallowed");
-        validateSizeThreshold(config.partition_size_warn_threshold, config.partition_size_fail_threshold, false, "partition_size");
-        validateMaxLongThreshold(config.partition_tombstones_warn_threshold, config.partition_tombstones_fail_threshold, "partition_tombstones", false);
-        validateSizeThreshold(config.column_value_size_warn_threshold, config.column_value_size_fail_threshold, false, "column_value_size");
-        validateSizeThreshold(config.collection_size_warn_threshold, config.collection_size_fail_threshold, false, "collection_size");
+        validateSizeThreshold(config.partition_size_warn_threshold, config.partition_size_fail_threshold, "partition_size");
+        validateMaxLongThreshold(config.partition_tombstones_warn_threshold, config.partition_tombstones_fail_threshold, "partition_tombstones");
+        validateSizeThreshold(config.column_value_size_warn_threshold, config.column_value_size_fail_threshold, "column_value_size");
+        validateSizeThreshold(config.collection_size_warn_threshold, config.collection_size_fail_threshold, "collection_size");
+        validateSizeThreshold(config.collection_map_size_warn_threshold, config.collection_map_size_fail_threshold, "collection_map_size");
+        validateSizeThreshold(config.collection_set_size_warn_threshold, config.collection_set_size_fail_threshold, "collection_set_size");
+        validateSizeThreshold(config.collection_list_size_warn_threshold, config.collection_list_size_fail_threshold, "collection_list_size");
+        validateSizeThreshold(config.column_ascii_value_size_warn_threshold, config.column_ascii_value_size_fail_threshold, "column_acii_value_size");
+        validateSizeThreshold(config.column_blob_value_size_warn_threshold, config.column_blob_value_size_fail_threshold, "column_blob_value_size");
+        validateSizeThreshold(config.column_text_and_varchar_value_size_warn_threshold, config.column_text_and_varchar_value_size_fail_threshold, "column_text_value_size");
+        validateSizeThreshold(config.column_varchar_value_size_warn_threshold, config.column_varchar_value_size_fail_threshold, "column_varchar_value_size");
         validateMaxIntThreshold(config.items_per_collection_warn_threshold, config.items_per_collection_fail_threshold, "items_per_collection");
         validateMaxIntThreshold(config.fields_per_udt_warn_threshold, config.fields_per_udt_fail_threshold, "fields_per_udt");
         validateMaxIntThreshold(config.vector_dimensions_warn_threshold, config.vector_dimensions_fail_threshold, "vector_dimensions");
@@ -90,13 +111,15 @@ public class GuardrailsOptions implements GuardrailsConfig
         validateDataDiskUsageMaxDiskSize(config.data_disk_usage_max_disk_size);
         validateMinRFThreshold(config.minimum_replication_factor_warn_threshold, config.minimum_replication_factor_fail_threshold);
         validateMaxRFThreshold(config.maximum_replication_factor_warn_threshold, config.maximum_replication_factor_fail_threshold);
+        validateMinCmsSizeThreshold(config.minimum_cms_size_fail_threshold, "minimum_cms_size_fail_threshold");
         validateTimestampThreshold(config.maximum_timestamp_warn_threshold, config.maximum_timestamp_fail_threshold, "maximum_timestamp");
         validateTimestampThreshold(config.minimum_timestamp_warn_threshold, config.minimum_timestamp_fail_threshold, "minimum_timestamp");
-        validateMaxLongThreshold(config.sai_sstable_indexes_per_query_warn_threshold,
-                                 config.sai_sstable_indexes_per_query_fail_threshold,
-                                 "sai_sstable_indexes_per_query",
-                                 false);
-        validatePasswordValidator(config.password_validator);
+        validateMaxLongThreshold(config.sai_sstable_indexes_per_query_warn_threshold, config.sai_sstable_indexes_per_query_fail_threshold, "sai_sstable_indexes_per_query");
+        validatePasswordPolicy(config.password_policy);
+        validateRoleNamePolicy(config.role_name_policy);
+        validateAndSanitizeClientDriverVersions(config.minimum_client_driver_versions_warned, "minimum_client_driver_versions_warned");
+        validateAndSanitizeClientDriverVersions(config.minimum_client_driver_versions_disallowed, "minimum_client_driver_versions_disallowed");
+        validateMaxIntThreshold(config.zstd_compression_level_warn_threshold, config.zstd_compression_level_fail_threshold, "zstd_compression_level");
     }
 
     @Override
@@ -172,6 +195,48 @@ public class GuardrailsOptions implements GuardrailsConfig
                                   fail,
                                   () -> config.columns_per_table_fail_threshold,
                                   x -> config.columns_per_table_fail_threshold = x);
+    }
+
+    @Override
+    public Set<String> getKeyspacePropertiesWarned()
+    {
+        return config.keyspace_properties_warned;
+    }
+
+    public void setKeyspacePropertiesWarned(Set<String> properties)
+    {
+        updatePropertyWithLogging("keyspace_properties_warned",
+                                  validateKeyspaceProperties(properties, "keyspace_properties_warned"),
+                                  () -> config.keyspace_properties_warned,
+                                  x -> config.keyspace_properties_warned = x);
+    }
+
+    @Override
+    public Set<String> getKeyspacePropertiesIgnored()
+    {
+        return config.keyspace_properties_ignored;
+    }
+
+    public void setKeyspacePropertiesIgnored(Set<String> properties)
+    {
+        updatePropertyWithLogging("keyspace_properties_ignored",
+                                  validateKeyspaceProperties(properties, "keyspace_properties_ignored"),
+                                  () -> config.keyspace_properties_ignored,
+                                  x -> config.keyspace_properties_ignored = x);
+    }
+
+    @Override
+    public Set<String> getKeyspacePropertiesDisallowed()
+    {
+        return config.keyspace_properties_disallowed;
+    }
+
+    public void setKeyspacePropertiesDisallowed(Set<String> properties)
+    {
+        updatePropertyWithLogging("keyspace_properties_disallowed",
+                                  validateKeyspaceProperties(properties, "keyspace_properties_disallowed"),
+                                  () -> config.keyspace_properties_disallowed,
+                                  x -> config.keyspace_properties_disallowed = x);
     }
 
     @Override
@@ -272,6 +337,33 @@ public class GuardrailsOptions implements GuardrailsConfig
                                   fail,
                                   () -> config.page_size_fail_threshold,
                                   x -> config.page_size_fail_threshold = x);
+    }
+
+    @Override
+    @Nullable
+    public DataStorageSpec.LongBytesBound getPageSizeInBytesWarnThreshold()
+    {
+        return config.page_size_in_bytes_warn_threshold;
+    }
+
+    @Override
+    @Nullable
+    public DataStorageSpec.LongBytesBound getPageSizeInBytesFailThreshold()
+    {
+        return config.page_size_in_bytes_fail_threshold;
+    }
+
+    public void setPageSizeInBytesThreshold(@Nullable DataStorageSpec.LongBytesBound warn, @Nullable DataStorageSpec.LongBytesBound fail)
+    {
+        validateSizeThreshold(warn, fail, "page_size_in_bytes");
+        updatePropertyWithLogging("page_size_in_bytes_warn_threshold",
+                                  warn,
+                                  () -> config.page_size_in_bytes_warn_threshold,
+                                  x -> config.page_size_in_bytes_warn_threshold = x);
+        updatePropertyWithLogging("page_size_in_bytes_fail_threshold",
+                                  fail,
+                                  () -> config.page_size_in_bytes_fail_threshold,
+                                  x -> config.page_size_in_bytes_fail_threshold = x);
     }
 
     @Override
@@ -580,7 +672,7 @@ public class GuardrailsOptions implements GuardrailsConfig
 
     public void setPartitionSizeThreshold(@Nullable DataStorageSpec.LongBytesBound warn, @Nullable DataStorageSpec.LongBytesBound fail)
     {
-        validateSizeThreshold(warn, fail, false, "partition_size");
+        validateSizeThreshold(warn, fail, "partition_size");
         updatePropertyWithLogging("partition_size_warn_threshold",
                                   warn,
                                   () -> config.partition_size_warn_threshold,
@@ -605,7 +697,7 @@ public class GuardrailsOptions implements GuardrailsConfig
 
     public void setPartitionTombstonesThreshold(long warn, long fail)
     {
-        validateMaxLongThreshold(warn, fail, "partition_tombstones", false);
+        validateMaxLongThreshold(warn, fail, "partition_tombstones");
         updatePropertyWithLogging("partition_tombstones_warn_threshold",
                                   warn,
                                   () -> config.partition_tombstones_warn_threshold,
@@ -630,9 +722,51 @@ public class GuardrailsOptions implements GuardrailsConfig
         return config.column_value_size_fail_threshold;
     }
 
+    @Override
+    @Nullable
+    public DataStorageSpec.LongBytesBound getColumnAsciiValueSizeWarnThreshold()
+    {
+        return config.column_ascii_value_size_warn_threshold;
+    }
+
+    @Override
+    @Nullable
+    public DataStorageSpec.LongBytesBound getColumnAsciiValueSizeFailThreshold()
+    {
+        return config.column_ascii_value_size_fail_threshold;
+    }
+
+    @Override
+    @Nullable
+    public DataStorageSpec.LongBytesBound getColumnBlobValueSizeWarnThreshold()
+    {
+        return config.column_blob_value_size_warn_threshold;
+    }
+
+    @Override
+    @Nullable
+    public DataStorageSpec.LongBytesBound getColumnBlobValueSizeFailThreshold()
+    {
+        return config.column_blob_value_size_fail_threshold;
+    }
+
+    @Override
+    @Nullable
+    public DataStorageSpec.LongBytesBound getColumnTextAndVarcharValueSizeWarnThreshold()
+    {
+        return config.column_text_and_varchar_value_size_warn_threshold;
+    }
+
+    @Override
+    @Nullable
+    public DataStorageSpec.LongBytesBound getColumnTextAndVarcharValueSizeFailThreshold()
+    {
+        return config.column_text_and_varchar_value_size_fail_threshold;
+    }
+
     public void setColumnValueSizeThreshold(@Nullable DataStorageSpec.LongBytesBound warn, @Nullable DataStorageSpec.LongBytesBound fail)
     {
-        validateSizeThreshold(warn, fail, false, "column_value_size");
+        validateSizeThreshold(warn, fail, "column_value_size");
         updatePropertyWithLogging("column_value_size_warn_threshold",
                                   warn,
                                   () -> config.column_value_size_warn_threshold,
@@ -641,6 +775,45 @@ public class GuardrailsOptions implements GuardrailsConfig
                                   fail,
                                   () -> config.column_value_size_fail_threshold,
                                   x -> config.column_value_size_fail_threshold = x);
+    }
+
+    public void setColumnAsciiValueSizeThreshold(@Nullable DataStorageSpec.LongBytesBound warn, @Nullable DataStorageSpec.LongBytesBound fail)
+    {
+        validateSizeThreshold(warn, fail, "column_ascii_value_size");
+        updatePropertyWithLogging("column_ascii_value_size_warn_threshold",
+                                  warn,
+                                  () -> config.column_ascii_value_size_warn_threshold,
+                                  x -> config.column_ascii_value_size_warn_threshold = x);
+        updatePropertyWithLogging("column_ascii_value_size_fail_threshold",
+                                  fail,
+                                  () -> config.column_ascii_value_size_fail_threshold,
+                                  x -> config.column_ascii_value_size_fail_threshold = x);
+    }
+
+    public void setColumnBlobValueSizeThreshold(@Nullable DataStorageSpec.LongBytesBound warn, @Nullable DataStorageSpec.LongBytesBound fail)
+    {
+        validateSizeThreshold(warn, fail, "column_blob_value_size");
+        updatePropertyWithLogging("column_blob_value_size_warn_threshold",
+                                  warn,
+                                  () -> config.column_blob_value_size_warn_threshold,
+                                  x -> config.column_blob_value_size_warn_threshold = x);
+        updatePropertyWithLogging("column_blob_value_size_fail_threshold",
+                                  fail,
+                                  () -> config.column_blob_value_size_fail_threshold,
+                                  x -> config.column_blob_value_size_fail_threshold = x);
+    }
+
+    public void setColumnTextAndVarcharValueSizeThreshold(@Nullable DataStorageSpec.LongBytesBound warn, @Nullable DataStorageSpec.LongBytesBound fail)
+    {
+        validateSizeThreshold(warn, fail, "column_text_value_size");
+        updatePropertyWithLogging("column_text_and_varchar_value_size_warn_threshold",
+                                  warn,
+                                  () -> config.column_text_and_varchar_value_size_warn_threshold,
+                                  x -> config.column_text_and_varchar_value_size_warn_threshold = x);
+        updatePropertyWithLogging("column_text_and_varchar_value_size_fail_threshold",
+                                  fail,
+                                  () -> config.column_text_and_varchar_value_size_fail_threshold,
+                                  x -> config.column_text_and_varchar_value_size_fail_threshold = x);
     }
 
     @Override
@@ -657,9 +830,51 @@ public class GuardrailsOptions implements GuardrailsConfig
         return config.collection_size_fail_threshold;
     }
 
+    @Override
+    @Nullable
+    public DataStorageSpec.LongBytesBound getCollectionMapSizeWarnThreshold()
+    {
+        return config.collection_map_size_warn_threshold;
+    }
+
+    @Override
+    @Nullable
+    public DataStorageSpec.LongBytesBound getCollectionMapSizeFailThreshold()
+    {
+        return config.collection_map_size_fail_threshold;
+    }
+
+    @Override
+    @Nullable
+    public DataStorageSpec.LongBytesBound getCollectionSetSizeWarnThreshold()
+    {
+        return config.collection_set_size_warn_threshold;
+    }
+
+    @Override
+    @Nullable
+    public DataStorageSpec.LongBytesBound getCollectionSetSizeFailThreshold()
+    {
+        return config.collection_set_size_fail_threshold;
+    }
+
+    @Override
+    @Nullable
+    public DataStorageSpec.LongBytesBound getCollectionListSizeWarnThreshold()
+    {
+        return config.collection_list_size_warn_threshold;
+    }
+
+    @Override
+    @Nullable
+    public DataStorageSpec.LongBytesBound getCollectionListSizeFailThreshold()
+    {
+        return config.collection_list_size_fail_threshold;
+    }
+
     public void setCollectionSizeThreshold(@Nullable DataStorageSpec.LongBytesBound warn, @Nullable DataStorageSpec.LongBytesBound fail)
     {
-        validateSizeThreshold(warn, fail, false, "collection_size");
+        validateSizeThreshold(warn, fail, "collection_size");
         updatePropertyWithLogging("collection_size_warn_threshold",
                                   warn,
                                   () -> config.collection_size_warn_threshold,
@@ -668,6 +883,45 @@ public class GuardrailsOptions implements GuardrailsConfig
                                   fail,
                                   () -> config.collection_size_fail_threshold,
                                   x -> config.collection_size_fail_threshold = x);
+    }
+
+    public void setCollectionMapSizeThreshold(@Nullable DataStorageSpec.LongBytesBound warn, @Nullable DataStorageSpec.LongBytesBound fail)
+    {
+        validateSizeThreshold(warn, fail, "collection_map_size");
+        updatePropertyWithLogging("collection_map_size_warn_threshold",
+                                  warn,
+                                  () -> config.collection_map_size_warn_threshold,
+                                  x -> config.collection_map_size_warn_threshold = x);
+        updatePropertyWithLogging("collection_map_size_fail_threshold",
+                                  fail,
+                                  () -> config.collection_map_size_fail_threshold,
+                                  x -> config.collection_map_size_fail_threshold = x);
+    }
+
+    public void setCollectionSetSizeThreshold(@Nullable DataStorageSpec.LongBytesBound warn, @Nullable DataStorageSpec.LongBytesBound fail)
+    {
+        validateSizeThreshold(warn, fail, "collection_set_size");
+        updatePropertyWithLogging("collection_set_size_warn_threshold",
+                                  warn,
+                                  () -> config.collection_set_size_warn_threshold,
+                                  x -> config.collection_set_size_warn_threshold = x);
+        updatePropertyWithLogging("collection_set_size_fail_threshold",
+                                  fail,
+                                  () -> config.collection_set_size_fail_threshold,
+                                  x -> config.collection_set_size_fail_threshold = x);
+    }
+
+    public void setCollectionListSizeThreshold(@Nullable DataStorageSpec.LongBytesBound warn, @Nullable DataStorageSpec.LongBytesBound fail)
+    {
+        validateSizeThreshold(warn, fail, "collection_list_size");
+        updatePropertyWithLogging("collection_list_size_warn_threshold",
+                                  warn,
+                                  () -> config.collection_list_size_warn_threshold,
+                                  x -> config.collection_list_size_warn_threshold = x);
+        updatePropertyWithLogging("collection_list_size_fail_threshold",
+                                  fail,
+                                  () -> config.collection_list_size_fail_threshold,
+                                  x -> config.collection_list_size_fail_threshold = x);
     }
 
     @Override
@@ -770,6 +1024,21 @@ public class GuardrailsOptions implements GuardrailsConfig
     }
 
     @Override
+    public boolean getDataDiskUsageKeyspaceWideProtectionEnabled()
+    {
+        return config.data_disk_usage_keyspace_wide_protection_enabled;
+    }
+
+    @Override
+    public void setDataDiskUsageKeyspaceWideProtectionEnabled(boolean enabled)
+    {
+        updatePropertyWithLogging("data_disk_usage_keyspace_wide_protection_enabled",
+                                  enabled,
+                                  () -> config.data_disk_usage_keyspace_wide_protection_enabled,
+                                  x -> config.data_disk_usage_keyspace_wide_protection_enabled = x);
+    }
+
+    @Override
     public DataStorageSpec.LongBytesBound getDataDiskUsageMaxDiskSize()
     {
         return config.data_disk_usage_max_disk_size;
@@ -810,6 +1079,21 @@ public class GuardrailsOptions implements GuardrailsConfig
     }
 
     @Override
+    public int getMinimumCmsSizeFailThreshold()
+    {
+        return config.minimum_cms_size_fail_threshold;
+    }
+
+    public void setMinimumCmsSizeFailThreshold(int fail)
+    {
+        validateMinCmsSizeThreshold(fail, "minimum_cms_size_fail_threshold");
+        updatePropertyWithLogging("minimum_cms_size_fail_threshold",
+                                  fail,
+                                  () -> config.minimum_cms_size_fail_threshold,
+                                  x -> config.minimum_cms_size_fail_threshold = x);
+    }
+
+    @Override
     public int getMaximumReplicationFactorWarnThreshold()
     {
         return config.maximum_replication_factor_warn_threshold;
@@ -822,9 +1106,15 @@ public class GuardrailsOptions implements GuardrailsConfig
     }
 
     @Override
-    public CustomGuardrailConfig getPasswordValidatorConfig()
+    public CustomGuardrailConfig getPasswordPolicyConfig()
     {
-        return config.password_validator;
+        return config.password_policy;
+    }
+
+    @Override
+    public CustomGuardrailConfig getRoleNamePolicyConfig()
+    {
+        return config.role_name_policy;
     }
 
     public void setMaximumReplicationFactorThreshold(int warn, int fail)
@@ -1001,7 +1291,7 @@ public class GuardrailsOptions implements GuardrailsConfig
     @Override
     public void setSaiStringTermSizeThreshold(@Nullable DataStorageSpec.LongBytesBound warn, @Nullable DataStorageSpec.LongBytesBound fail)
     {
-        validateSizeThreshold(warn, fail, false, "sai_string_term_size");
+        validateSizeThreshold(warn, fail, "sai_string_term_size");
         updatePropertyWithLogging("sai_string_term_size_warn_threshold",
                                   warn,
                                   () -> config.sai_string_term_size_warn_threshold,
@@ -1010,6 +1300,34 @@ public class GuardrailsOptions implements GuardrailsConfig
                                   fail,
                                   () -> config.sai_string_term_size_fail_threshold,
                                   x -> config.sai_string_term_size_fail_threshold = x);
+    }
+
+    @Override
+    @Nullable
+    public DataStorageSpec.LongBytesBound getSaiBlobTermSizeWarnThreshold()
+    {
+        return config.sai_blob_term_size_warn_threshold;
+    }
+
+    @Override
+    @Nullable
+    public DataStorageSpec.LongBytesBound getSaiBlobTermSizeFailThreshold()
+    {
+        return config.sai_blob_term_size_fail_threshold;
+    }
+
+    @Override
+    public void setSaiBlobTermSizeThreshold(@Nullable DataStorageSpec.LongBytesBound warn, @Nullable DataStorageSpec.LongBytesBound fail)
+    {
+        validateSizeThreshold(warn, fail, "sai_blob_term_size");
+        updatePropertyWithLogging("sai_blob_term_size_warn_threshold",
+                                  warn,
+                                  () -> config.sai_blob_term_size_warn_threshold,
+                                  x -> config.sai_blob_term_size_warn_threshold = x);
+        updatePropertyWithLogging("sai_blob_term_size_fail_threshold",
+                                  fail,
+                                  () -> config.sai_blob_term_size_fail_threshold,
+                                  x -> config.sai_blob_term_size_fail_threshold = x);
     }
 
     @Override
@@ -1029,7 +1347,7 @@ public class GuardrailsOptions implements GuardrailsConfig
     @Override
     public void setSaiFrozenTermSizeThreshold(@Nullable DataStorageSpec.LongBytesBound warn, @Nullable DataStorageSpec.LongBytesBound fail)
     {
-        validateSizeThreshold(warn, fail, false, "sai_frozen_term_size");
+        validateSizeThreshold(warn, fail, "sai_frozen_term_size");
         updatePropertyWithLogging("sai_frozen_term_size_warn_threshold",
                                   warn,
                                   () -> config.sai_frozen_term_size_warn_threshold,
@@ -1057,7 +1375,7 @@ public class GuardrailsOptions implements GuardrailsConfig
     @Override
     public void setSaiVectorTermSizeThreshold(@Nullable DataStorageSpec.LongBytesBound warn, @Nullable DataStorageSpec.LongBytesBound fail)
     {
-        validateSizeThreshold(warn, fail, false, "sai_vector_term_size");
+        validateSizeThreshold(warn, fail, "sai_vector_term_size");
         updatePropertyWithLogging("sai_vector_term_size_warn_threshold",
                                   warn,
                                   () -> config.sai_vector_term_size_warn_threshold,
@@ -1098,6 +1416,120 @@ public class GuardrailsOptions implements GuardrailsConfig
                                   x -> config.vector_type_enabled = x);
     }
 
+    @Override
+    public void setUnsetTrainingMinFrequencyWarned(boolean enabled)
+    {
+        updatePropertyWithLogging("unset_training_min_frequency_warned",
+                                  enabled,
+                                  () -> config.unset_training_min_frequency_warned,
+                                  x -> config.unset_training_min_frequency_warned = x);
+    }
+
+    @Override
+    public boolean getUnsetTrainingMinFrequencyWarned()
+    {
+        return config.unset_training_min_frequency_warned;
+    }
+
+    @Override
+    public void setUnsetTrainingMinFrequencyEnabled(boolean enabled)
+    {
+        updatePropertyWithLogging("unset_training_min_frequency_enabled",
+                                  enabled,
+                                  () -> config.unset_training_min_frequency_enabled,
+                                  x -> config.unset_training_min_frequency_enabled = x);
+    }
+
+    @Override
+    public boolean getUnsetTrainingMinFrequencyEnabled()
+    {
+        return config.unset_training_min_frequency_enabled;
+    }
+
+    @Override
+    public Map<String, String> getMinimumClientDriverVersionsWarned()
+    {
+        return config.minimum_client_driver_versions_warned;
+    }
+
+    @Override
+    public Map<String, String> getMinimumClientDriverVersionsDisallowed()
+    {
+        return config.minimum_client_driver_versions_disallowed;
+    }
+
+    @Override
+    public int getZstdCompressionLevelWarnThreshold()
+    {
+        return config.zstd_compression_level_warn_threshold;
+    }
+
+    @Override
+    public int getZstdCompressionLevelFailThreshold()
+    {
+        return config.zstd_compression_level_fail_threshold;
+    }
+
+    @Override
+    public void setZstdCompressionLevelThreshold(int warn, int fail)
+    {
+        validateMaxIntThreshold(warn, fail, "zstd_compression_level");
+        updatePropertyWithLogging("zstd_compression_level_warn_threshold",
+                                  warn,
+                                  () -> config.zstd_compression_level_warn_threshold,
+                                  x -> config.zstd_compression_level_warn_threshold = x);
+        updatePropertyWithLogging("zstd_compression_level_fail_threshold",
+                                  fail,
+                                  () -> config.zstd_compression_level_fail_threshold,
+                                  x -> config.zstd_compression_level_fail_threshold = x);
+    }
+
+    public void setMinimumClientDriverVersionsWarned(Map<String, String> versions)
+    {
+        updatePropertyWithLogging("minimum_client_driver_versions_warned",
+                                  versions,
+                                  () -> config.minimum_client_driver_versions_warned,
+                                  x -> config.minimum_client_driver_versions_warned = x);
+    }
+
+    public void setMinimumClientDriverVersionsDisallowed(Map<String, String> versions)
+    {
+        updatePropertyWithLogging("minimum_client_driver_versions_disallowed",
+                                  versions,
+                                  () -> config.minimum_client_driver_versions_disallowed,
+                                  x -> config.minimum_client_driver_versions_disallowed = x);
+    }
+
+    @Override
+    public boolean getPreparedStatementsRequireParametersWarned()
+    {
+        return config.prepared_statements_require_parameters_warned;
+    }
+
+    @Override
+    public boolean getPreparedStatementsRequireParametersEnabled()
+    {
+        return config.prepared_statements_require_parameters_enabled;
+    }
+
+    @Override
+    public void setPreparedStatementsRequireParametersWarned(boolean warned)
+    {
+        updatePropertyWithLogging("prepared_statements_require_parameters_warned",
+                                  warned,
+                                  () -> config.prepared_statements_require_parameters_warned,
+                                  x -> config.prepared_statements_require_parameters_warned = x);
+    }
+
+    @Override
+    public void setPreparedStatementsRequireParametersEnabled(boolean enabled)
+    {
+        updatePropertyWithLogging("prepared_statements_require_parameters_enabled",
+                                  enabled,
+                                  () -> config.prepared_statements_require_parameters_enabled,
+                                  x -> config.prepared_statements_require_parameters_enabled = x);
+    }
+
     private static <T> void updatePropertyWithLogging(String propertyName, T newValue, Supplier<T> getter, Consumer<T> setter)
     {
         T oldValue = getter.get();
@@ -1110,11 +1542,6 @@ public class GuardrailsOptions implements GuardrailsConfig
 
     private static void validatePositiveNumeric(long value, long maxValue, String name)
     {
-        validatePositiveNumeric(value, maxValue, name, false);
-    }
-
-    private static void validatePositiveNumeric(long value, long maxValue, String name, boolean allowZero)
-    {
         if (value == -1)
             return;
 
@@ -1122,11 +1549,8 @@ public class GuardrailsOptions implements GuardrailsConfig
             throw new IllegalArgumentException(format("Invalid value %d for %s: maximum allowed value is %d",
                                                       value, name, maxValue));
 
-        if (!allowZero && value == 0)
-            throw new IllegalArgumentException(format("Invalid value for %s: 0 is not allowed; " +
-                                                      "if attempting to disable use -1", name));
-
-        // We allow -1 as a general "disabling" flag. But reject anything lower to avoid mistakes.
+        // Zero is a valid threshold, meaning "any value above zero triggers the guardrail". 
+        // We allow -1 as a general "disabling" flag, but reject anything lower to avoid mistakes.
         if (value < 0)
             throw new IllegalArgumentException(format("Invalid value %d for %s: negative values are not allowed, " +
                                                       "outside of -1 which disables the guardrail", value, name));
@@ -1151,10 +1575,10 @@ public class GuardrailsOptions implements GuardrailsConfig
         validateWarnLowerThanFail(warn, fail, name);
     }
 
-    private static void validateMaxLongThreshold(long warn, long fail, String name, boolean allowZero)
+    private static void validateMaxLongThreshold(long warn, long fail, String name)
     {
-        validatePositiveNumeric(warn, Long.MAX_VALUE, name + "_warn_threshold", allowZero);
-        validatePositiveNumeric(fail, Long.MAX_VALUE, name + "_fail_threshold", allowZero);
+        validatePositiveNumeric(warn, Long.MAX_VALUE, name + "_warn_threshold");
+        validatePositiveNumeric(fail, Long.MAX_VALUE, name + "_fail_threshold");
         validateWarnLowerThanFail(warn, fail, name);
     }
 
@@ -1185,6 +1609,17 @@ public class GuardrailsOptions implements GuardrailsConfig
                                                       fail, DatabaseDescriptor.getDefaultKeyspaceRF()));
     }
 
+    private static void validateMinCmsSizeThreshold(int value, String name)
+    {
+        if (value == -1)
+            return;
+
+        if (value < 3)
+            throw new IllegalArgumentException(format("Invalid value %d for %s: minimum allowed value is 3, " +
+                                                      "as CMS requires at least 3 replicas to maintain quorum safely. " +
+                                                      "Use -1 to disable this guardrail", value, name));
+    }
+
     public static void validateTimestampThreshold(DurationSpec.LongMicrosecondsBound warn,
                                                   DurationSpec.LongMicrosecondsBound fail,
                                                   String name)
@@ -1194,7 +1629,7 @@ public class GuardrailsOptions implements GuardrailsConfig
         // the fail threshold.
         validateMaxLongThreshold(warn == null ? -1 : warn.toMicroseconds(),
                                  fail == null ? -1 : fail.toMicroseconds(),
-                                 name, true);
+                                 name);
     }
 
     private static void validateWarnLowerThanFail(long warn, long fail, String name)
@@ -1217,21 +1652,13 @@ public class GuardrailsOptions implements GuardrailsConfig
                                                       "than the fail threshold %d", warn, name, fail));
     }
 
-    private static void validateSize(DataStorageSpec.LongBytesBound size, boolean allowZero, String name)
+    /**
+     * A {@code null} size disables a size threshold, and a size of zero bytes is a valid threshold meaning "any
+     * value above zero bytes triggers the guardrail", so the only thing left to check is the relative order of the
+     * two thresholds. {@link DataStorageSpec} already rejects negative sizes when parsing.
+     */
+    private static void validateSizeThreshold(DataStorageSpec.LongBytesBound warn, DataStorageSpec.LongBytesBound fail, String name)
     {
-        if (size == null)
-            return;
-
-        if (!allowZero && size.toBytes() == 0)
-            throw new IllegalArgumentException(format("Invalid value for %s: 0 is not allowed; " +
-                                                      "if attempting to disable use an empty value",
-                                                      name));
-    }
-
-    private static void validateSizeThreshold(DataStorageSpec.LongBytesBound warn, DataStorageSpec.LongBytesBound fail, boolean allowZero, String name)
-    {
-        validateSize(warn, allowZero, name + "_warn_threshold");
-        validateSize(fail, allowZero, name + "_fail_threshold");
         validateWarnLowerThanFail(warn, fail, name);
     }
 
@@ -1255,10 +1682,40 @@ public class GuardrailsOptions implements GuardrailsConfig
         Set<String> diff = Sets.difference(lowerCaseProperties, TableAttributes.allKeywords());
 
         if (!diff.isEmpty())
-            throw new IllegalArgumentException(format("Invalid value for %s: '%s' do not parse as valid table properties",
-                                                      name, diff));
+            throw new IllegalArgumentException(invalidValueMessage(name, diff, "table"));
 
         return lowerCaseProperties;
+    }
+
+    private static Set<String> validateKeyspaceProperties(Set<String> properties, String name)
+    {
+        if (properties == null)
+            throw new IllegalArgumentException(format("Invalid value for %s: null is not allowed", name));
+
+        Set<String> lowerCaseProperties = properties.stream().map(LocalizeString::toLowerCaseLocalized).collect(toSet());
+
+        for (String requiredKeyword : KeyspaceAttributes.requiredKeywords())
+        {
+            if (lowerCaseProperties.contains(requiredKeyword))
+                throw new IllegalArgumentException(format("Invalid value for %s: '%s' is a required keyspace property", name, requiredKeyword));
+        }
+
+        Set<String> diff = Sets.difference(lowerCaseProperties, KeyspaceAttributes.allKeywords());
+
+        if (!diff.isEmpty())
+            throw new IllegalArgumentException(invalidValueMessage(name, diff, "keyspace"));
+
+        return lowerCaseProperties;
+    }
+
+    public static String invalidValueMessage(String name, Set<String> invalidProperties, String type)
+    {
+        if (invalidProperties.size() == 1)
+            return format("Invalid value for %s: '%s' does not parse as valid %s property.",
+                          name, invalidProperties, type);
+
+        return format("Invalid values for %s: '%s' do not parse as valid %s properties",
+                      name, invalidProperties, type);
     }
 
     private static Set<ConsistencyLevel> validateConsistencyLevels(Set<ConsistencyLevel> consistencyLevels, String name)
@@ -1274,7 +1731,10 @@ public class GuardrailsOptions implements GuardrailsConfig
         if (maxDiskSize == null)
             return;
 
-        validateSize(maxDiskSize, false, "data_disk_usage_max_disk_size");
+        // Unlike a guardrail threshold, this is the disk size the percentage thresholds are calculated against, so zero is meaningless
+        if (maxDiskSize.toBytes() == 0)
+            throw new IllegalArgumentException("Invalid value for data_disk_usage_max_disk_size: 0 is not allowed; " +
+                                               "if attempting to disable use an empty value");
 
         long diskSize = DiskUsageMonitor.totalDiskSpace();
 
@@ -1292,8 +1752,66 @@ public class GuardrailsOptions implements GuardrailsConfig
      *
      * @param config configuration to use for generator and validator
      */
-    private static void validatePasswordValidator(CustomGuardrailConfig config)
+    private static void validatePasswordPolicy(CustomGuardrailConfig config)
     {
-        ValueGenerator.getGenerator("password", config).generate(ValueValidator.getValidator("password", config));
+        ValueGenerator.getGenerator("password_policy", config).generate(ValueValidator.getValidator("password_policy", config), Map.of());
+    }
+
+    private static void validateRoleNamePolicy(CustomGuardrailConfig config)
+    {
+        ValueGenerator.getGenerator("role_name_policy", config).generate(ValueValidator.getValidator("role_name_policy", config), Map.of());
+    }
+
+    @VisibleForTesting
+    public static void validateAndSanitizeClientDriverVersions(Map<String, String> map, String guardrailName)
+    {
+        if (map == null || map.isEmpty())
+            return;
+
+        List<String> invalidEntries = new ArrayList<>();
+
+        for (Map.Entry<String, String> entry : map.entrySet())
+        {
+            String sanitized = sanitizeVersion(entry.getValue());
+            if (!isValidVersion(sanitized))
+                invalidEntries.add(entry.getKey());
+        }
+
+        if (!invalidEntries.isEmpty())
+            throw new IllegalArgumentException("Invalid version entries for " + guardrailName + " guardrail, they do not follow semver: " + invalidEntries);
+
+        map.replaceAll((driver, version) -> sanitizeVersion(version));
+    }
+
+    public static boolean isValidVersion(String version)
+    {
+        if (version == null)
+            return false;
+
+        // try to construct it
+        try
+        {
+            new Semver(version);
+        }
+        catch (Throwable t)
+        {
+            return false;
+        }
+
+        return true;
+    }
+
+    private static final Pattern VERSION_SANITATION_PATTERN = Pattern.compile("^[vV]");
+
+    public static String sanitizeVersion(String driverVersion)
+    {
+        String sanitizedVersionId = driverVersion == null ? null : driverVersion.trim();
+        if (sanitizedVersionId != null)
+            sanitizedVersionId = VERSION_SANITATION_PATTERN.matcher(sanitizedVersionId).replaceFirst("");
+
+        if (sanitizedVersionId == null || sanitizedVersionId.isBlank())
+            return null;
+
+        return sanitizedVersionId;
     }
 }

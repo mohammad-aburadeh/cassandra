@@ -21,28 +21,43 @@ package org.apache.cassandra.db.commitlog;
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.nio.file.AccessDeniedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.*;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Random;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Function;
 
 import com.google.common.util.concurrent.Uninterruptibles;
-import org.apache.cassandra.ServerTestUtils;
-import org.apache.cassandra.io.util.File;
-import org.apache.cassandra.io.util.FileReader;
+
+import org.junit.After;
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.BeforeClass;
 import org.junit.Test;
+import org.mockito.MockedStatic;
 
+import org.apache.cassandra.ServerTestUtils;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.RowUpdateBuilder;
 import org.apache.cassandra.db.commitlog.CommitLogSegment.CDCState;
+import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.exceptions.CDCWriteException;
+import org.apache.cassandra.io.FSWriteError;
+import org.apache.cassandra.io.util.File;
+import org.apache.cassandra.io.util.FileReader;
+import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.TableMetadata;
+
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.mockStatic;
 
 public class CommitLogSegmentManagerCDCTest extends CQLTester
 {
@@ -54,7 +69,11 @@ public class CommitLogSegmentManagerCDCTest extends CQLTester
     {
         ServerTestUtils.daemonInitialization();
         DatabaseDescriptor.setCDCEnabled(true);
-        DatabaseDescriptor.setCDCTotalSpaceInMiB(1024);
+        // The bulk writes are sized to commitLogSegmentSize/3, so the suite's disk footprint scales
+        // with the segment size; shrink it to the 1 MiB floor. Cap the default CDC space too: bulkWrite
+        // writes ~2x the CDC limit, so this bounds how much the non-blocking cases flush to disk.
+        DatabaseDescriptor.setCommitLogSegmentSize(1);
+        DatabaseDescriptor.setCDCTotalSpaceInMiB(100);
         CQLTester.setUpClass();
     }
 
@@ -66,6 +85,148 @@ public class CommitLogSegmentManagerCDCTest extends CQLTester
         CommitLog.instance.stopUnsafe(true);
         CommitLog.instance.start();
         ((CommitLogSegmentManagerCDC)CommitLog.instance.segmentManager).updateCDCTotalSize();
+    }
+
+    @After
+    public void afterTest() throws Throwable
+    {
+        // Reclaim the SSTables this test wrote so data/ doesn't grow across methods; CQLTester#afterTest
+        // only clears schema-tracking state. Do NOT stop/delete the commit log here: super.afterTest()
+        // resets the CMS, whose schema re-application runs asynchronously on the TCM log follower, and
+        // deleting segments underneath it makes CDC hard-linking fail ("hard link to file that does not
+        // exist"). beforeTest() restarts the commit log for the next test instead.
+        Keyspace ks = Schema.instance.getKeyspaceInstance(keyspace());
+        if (ks != null)
+        {
+            for (ColumnFamilyStore cfs : ks.getColumnFamilyStores())
+                cfs.truncateBlockingWithoutSnapshot();
+            LifecycleTransaction.waitForDeletions();
+        }
+        super.afterTest();
+    }
+
+    @Test
+    public void testConcurrentCDCLinkDeletion() throws IOException
+    {
+        assertConcurrentCDCDeletion(false);
+    }
+
+    @Test
+    public void testConcurrentCDCIndexDeletion() throws IOException
+    {
+        assertConcurrentCDCDeletion(true);
+    }
+
+    private void assertConcurrentCDCDeletion(boolean deleteIndex) throws IOException
+    {
+        Path link = writeOldestCDCFile(CommitLogDescriptor::fileName);
+        Path index = writeOldestCDCFile(CommitLogDescriptor::cdcIndexFileName);
+        Path target = deleteIndex ? index : link;
+        AtomicBoolean deletedByConsumer = new AtomicBoolean();
+
+        // Emulate a concurrent delete: the first Files.delete(target) call deletes the file and then calls
+        // delete again, so the code under test finds the file already deleted by someone else (e.g. a CDC consumer)
+        try (MockedStatic<Files> files = mockStatic(Files.class, invocation -> {
+            if ("delete".equals(invocation.getMethod().getName())
+                && target.equals(invocation.getArgument(0))
+                && deletedByConsumer.compareAndSet(false, true))
+            {
+                invocation.callRealMethod();
+            }
+            return invocation.callRealMethod();
+        }))
+        {
+            CommitLogSegmentManagerCDC manager = (CommitLogSegmentManagerCDC) CommitLog.instance.segmentManager;
+            manager.deleteOldLinkedCDCCommitLogSegment(1);
+
+            Assert.assertTrue("Consumer deletion was not exercised", deletedByConsumer.get());
+            Assert.assertFalse(Files.exists(link));
+            Assert.assertFalse(Files.exists(index));
+        }
+        finally
+        {
+            Files.deleteIfExists(link);
+            Files.deleteIfExists(index);
+        }
+    }
+
+    @Test
+    public void testCDCDeletionPropagatesIOFailure() throws IOException
+    {
+        Path link = writeOldestCDCFile(CommitLogDescriptor::fileName);
+        AccessDeniedException denied = new AccessDeniedException(link.toString());
+
+        try (MockedStatic<Files> files = mockStatic(Files.class, invocation -> {
+            if ("delete".equals(invocation.getMethod().getName()) && link.equals(invocation.getArgument(0)))
+                throw denied;
+            return invocation.callRealMethod();
+        }))
+        {
+            CommitLogSegmentManagerCDC manager = (CommitLogSegmentManagerCDC) CommitLog.instance.segmentManager;
+
+            assertThatThrownBy(() -> manager.deleteOldLinkedCDCCommitLogSegment(1))
+            .isInstanceOf(FSWriteError.class)
+            .hasCause(denied);
+
+            Assert.assertTrue(Files.exists(link));
+        }
+        finally
+        {
+            Files.deleteIfExists(link);
+        }
+    }
+
+    // Writes a 1-byte cdc_raw file for segment id 1, which sorts before any real segment,
+    // so deleteOldLinkedCDCCommitLogSegment deletes it first
+    private static Path writeOldestCDCFile(Function<CommitLogDescriptor, String> fileName) throws IOException
+    {
+        CommitLogDescriptor descriptor = new CommitLogDescriptor(1, null, DatabaseDescriptor.getEncryptionContext());
+        Path path = new File(DatabaseDescriptor.getCDCLogLocation(), fileName.apply(descriptor)).toPath();
+        Files.write(path, new byte[]{ 1 });
+        return path;
+    }
+
+    @Test
+    public void testStopUnsafeRacingWithArchiveAndDiscard() throws Exception
+    {
+        File directory = new File(Files.createTempDirectory("commitlog-discard-race"));
+        AtomicBoolean archived = new AtomicBoolean();
+        AtomicInteger discards = new AtomicInteger();
+        CommitLogSegmentManagerStandard manager = new CommitLogSegmentManagerStandard(CommitLog.instance, directory.path())
+        {
+            @Override
+            public void discard(CommitLogSegment segment, boolean delete)
+            {
+                discards.incrementAndGet();
+                if (archived.compareAndSet(false, true))
+                    archiveAndDiscard(segment);
+                super.discard(segment, delete);
+            }
+        };
+
+        manager.start();
+        CommitLogSegment segment = manager.allocatingFrom();
+        try
+        {
+            manager.stopUnsafe(true);
+
+            Assert.assertTrue("Competing cleanup was not exercised", archived.get());
+            Assert.assertEquals(1, discards.get());
+            Assert.assertFalse(segment.logFile.exists());
+            Assert.assertTrue(manager.getActiveSegments().isEmpty());
+        }
+        finally
+        {
+            manager.shutdown();
+            try
+            {
+                Assert.assertTrue(manager.awaitTermination(1, TimeUnit.MINUTES));
+            }
+            finally
+            {
+                directory.deleteRecursive();
+            }
+        }
     }
 
     @Test
@@ -453,10 +614,14 @@ public class CommitLogSegmentManagerCDCTest extends CQLTester
     {
         TableMetadata ccfm = Keyspace.open(keyspace()).getColumnFamilyStore(tableName).metadata();
         boolean blockWrites = DatabaseDescriptor.getCDCBlockWrites();
-        // Spin to make sure we hit CDC capacity
+        // Write enough to overflow the configured CDC limit so we reliably hit capacity. Derive the
+        // count from the CDC size and mutation size. Blocking mode stops
+        // early on the first CDCWriteException; non-blocking mode writes the whole run, recycling
+        // older segments (2x the fill count keeps it exercising recycling without over-writing).
+        int writes = 2 * (int) (DatabaseDescriptor.getCDCTotalSpace() / mutationSize);
         try
         {
-            for (int i = 0; i < 1000; i++)
+            for (int i = 0; i < writes; i++)
             {
                 new RowUpdateBuilder(ccfm, 0, i)
                 .add("data", randomizeBuffer(mutationSize))

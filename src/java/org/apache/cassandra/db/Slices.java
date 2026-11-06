@@ -19,7 +19,14 @@ package org.apache.cassandra.db;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
-import java.util.*;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.Iterator;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Objects;
+import java.util.Set;
 import java.util.stream.Collectors;
 
 import com.google.common.base.Preconditions;
@@ -27,11 +34,13 @@ import com.google.common.collect.Iterators;
 
 import org.apache.cassandra.cql3.Operator;
 import org.apache.cassandra.db.filter.RowFilter;
-import org.apache.cassandra.schema.ColumnMetadata;
-import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
+import org.apache.cassandra.schema.ColumnMetadata;
+import org.apache.cassandra.schema.TableMetadata;
+
+import static org.apache.cassandra.db.marshal.AbstractType.EMPTY_ABSTRACT_TYPE_ARRAY;
 
 /**
  * Represents the selection of multiple range of rows within a partition.
@@ -297,9 +306,9 @@ public abstract class Slices implements Iterable<Slice>
             if (size == 0)
                 return;
 
-            List<AbstractType<?>> types = slices == ALL
-                                        ? Collections.emptyList()
-                                        : ((ArrayBackedSlices)slices).comparator.subtypes();
+            AbstractType<?>[] types = slices == ALL
+                                      ? EMPTY_ABSTRACT_TYPE_ARRAY
+                                      : ((ArrayBackedSlices) slices).comparator.subtypes();
 
             for (Slice slice : slices)
                 Slice.serializer.serialize(slice, out, version, types);
@@ -312,9 +321,9 @@ public abstract class Slices implements Iterable<Slice>
             if (slices.size() == 0)
                 return size;
 
-            List<AbstractType<?>> types = slices instanceof SelectAllSlices
-                                        ? Collections.emptyList()
-                                        : ((ArrayBackedSlices)slices).comparator.subtypes();
+            AbstractType<?>[] types = slices instanceof SelectAllSlices
+                                      ? EMPTY_ABSTRACT_TYPE_ARRAY
+                                      : ((ArrayBackedSlices) slices).comparator.subtypes();
 
             for (Slice slice : slices)
                 size += Slice.serializer.serializedSize(slice, version, types);

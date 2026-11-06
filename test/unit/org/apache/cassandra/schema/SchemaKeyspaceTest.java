@@ -24,6 +24,8 @@ import java.util.HashSet;
 import java.util.Set;
 
 import com.google.common.collect.ImmutableMap;
+
+import org.jboss.byteman.contrib.bmunit.BMUnitRunner;
 import org.junit.Assert;
 import org.junit.Assume;
 import org.junit.BeforeClass;
@@ -31,6 +33,7 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 
 import org.apache.cassandra.SchemaLoader;
+import org.apache.cassandra.Util;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.cql3.UntypedResultSet;
@@ -44,7 +47,6 @@ import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.service.reads.repair.ReadRepairStrategy;
 import org.apache.cassandra.utils.FBUtilities;
-import org.jboss.byteman.contrib.bmunit.BMUnitRunner;
 
 import static org.apache.cassandra.cql3.QueryProcessor.executeOnceInternal;
 import static org.junit.Assert.assertEquals;
@@ -129,7 +131,7 @@ public class SchemaKeyspaceTest
 
         SchemaTestUtil.announceTableDrop(keyspaceName, tableName);
 
-        assertFalse(cfs.listSnapshots().isEmpty());
+        assertFalse(Util.listSnapshots(cfs).isEmpty());
     }
 
     @Test
@@ -147,7 +149,7 @@ public class SchemaKeyspaceTest
 
         SchemaTestUtil.announceTableDrop(keyspaceName, tableName);
 
-        assertTrue(cfs.listSnapshots().isEmpty());
+        assertTrue(Util.listSnapshots(cfs).isEmpty());
     }
 
     private static void updateTable(String keyspace, TableMetadata oldTable, TableMetadata newTable)

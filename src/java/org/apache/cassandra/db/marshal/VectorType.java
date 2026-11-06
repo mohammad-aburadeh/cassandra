@@ -37,6 +37,7 @@ import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.serializers.MarshalException;
 import org.apache.cassandra.serializers.TypeSerializer;
 import org.apache.cassandra.transport.ProtocolVersion;
+import org.apache.cassandra.utils.ByteArrayUtil;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.JsonUtils;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
@@ -81,20 +82,16 @@ public final class VectorType<T> extends MultiElementType<List<T>>
     public final AbstractType<T> elementType;
     public final int dimension;
     private final TypeSerializer<T> elementSerializer;
-    private final int valueLengthIfFixed;
     private final VectorSerializer serializer;
 
     private VectorType(AbstractType<T> elementType, int dimension)
     {
-        super(ComparisonType.CUSTOM);
+        super(ComparisonType.CUSTOM, valueLengthIfFixed(elementType, dimension));
         if (dimension <= 0)
             throw new InvalidRequestException(String.format("vectors may only have positive dimensions; given %d", dimension));
         this.elementType = elementType;
         this.dimension = dimension;
         this.elementSerializer = elementType.getSerializer();
-        this.valueLengthIfFixed = elementType.isValueLengthFixed() ?
-                                  elementType.valueLengthIfFixed() * dimension :
-                                  super.valueLengthIfFixed();
         this.serializer = elementType.isValueLengthFixed() ?
                           new FixedLengthSerializer() :
                           new VariableLengthSerializer();
@@ -125,22 +122,16 @@ public final class VectorType<T> extends MultiElementType<List<T>>
         return getSerializer().compareCustom(left, accessorL, right, accessorR);
     }
 
-    @Override
-    public int valueLengthIfFixed()
+    private static int valueLengthIfFixed(AbstractType<?> elementType, int dimension)
     {
-        return valueLengthIfFixed;
+        int elementLength = elementType.valueLengthIfFixed();
+        return elementLength >= 0 ? elementLength * dimension : elementLength;
     }
 
     @Override
     public VectorSerializer getSerializer()
     {
         return serializer;
-    }
-
-    @Override
-    public List<ByteBuffer> unpack(ByteBuffer buffer)
-    {
-        return unpack(buffer, ByteBufferAccessor.instance);
     }
 
     public <V> List<V> unpack(V buffer, ValueAccessor<V> accessor)
@@ -193,11 +184,6 @@ public final class VectorType<T> extends MultiElementType<List<T>>
         return buffer;
     }
 
-    public ByteBuffer pack(List<ByteBuffer> elements)
-    {
-        return pack(elements, ByteBufferAccessor.instance);
-    }
-
     public <V> V pack(List<V> elements, ValueAccessor<V> accessor)
     {
         return getSerializer().pack(elements, accessor);
@@ -206,19 +192,30 @@ public final class VectorType<T> extends MultiElementType<List<T>>
     @Override
     public List<ByteBuffer> filterSortAndValidateElements(List<ByteBuffer> buffers)
     {
+        return filterSortAndValidateElements(buffers, ByteBufferUtil.UNSET_BYTE_BUFFER, ByteBufferAccessor.instance);
+    }
+
+    @Override
+    public List<byte[]> filterSortAndValidateElementsFromArrays(List<byte[]> buffers)
+    {
+        return filterSortAndValidateElements(buffers, ByteArrayUtil.UNSET_BYTE_ARRAY, ByteArrayAccessor.instance);
+    }
+
+    public <V> List<V> filterSortAndValidateElements(List<V> buffers, V unsetValue, ValueAccessor<V> valueAccessor)
+    {
         // We only filter and validate for this type.
         if (buffers == null)
             return null;
 
-        for (ByteBuffer buffer: buffers)
+        for (V buffer : buffers)
         {
-            if (buffer == null || elementType.isNull(buffer))
+            if (buffer == null || elementType.isNull(buffer, valueAccessor))
                 throw new MarshalException("null is not supported inside vectors");
 
-            if (buffer == ByteBufferUtil.UNSET_BYTE_BUFFER )
+            if (buffer == unsetValue)
                 throw new InvalidRequestException("unset is not supported inside vectors");
 
-            elementType.validate(buffer);
+            elementType.validate(buffer, valueAccessor);
         }
         return buffers;
     }

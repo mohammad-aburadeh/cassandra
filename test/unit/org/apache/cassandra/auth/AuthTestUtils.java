@@ -18,8 +18,6 @@
 
 package org.apache.cassandra.auth;
 
-import java.util.List;
-import java.util.Map;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.InetAddress;
@@ -30,10 +28,15 @@ import java.security.cert.CertificateException;
 import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
 import java.util.Collection;
+import java.util.List;
+import java.util.Map;
 import java.util.concurrent.Callable;
 import java.util.concurrent.TimeoutException;
 
 import com.google.common.base.Charsets;
+import com.google.common.collect.ImmutableMap;
+
+import org.apache.commons.lang3.RandomStringUtils;
 
 import org.apache.cassandra.auth.jmx.AuthorizationProxy;
 import org.apache.cassandra.config.DatabaseDescriptor;
@@ -44,6 +47,7 @@ import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.cql3.statements.AlterRoleStatement;
 import org.apache.cassandra.cql3.statements.AuthenticationStatement;
+import org.apache.cassandra.cql3.statements.AuthorizationStatement;
 import org.apache.cassandra.cql3.statements.BatchStatement;
 import org.apache.cassandra.cql3.statements.CreateRoleStatement;
 import org.apache.cassandra.cql3.statements.DropRoleStatement;
@@ -188,16 +192,14 @@ public class AuthTestUtils
 
     public static class LocalCassandraCIDRAuthorizer extends CassandraCIDRAuthorizer
     {
-        CIDRAuthorizerMode cidrAuthorizerMode;
-
         public LocalCassandraCIDRAuthorizer()
         {
-            cidrAuthorizerMode = CIDRAuthorizerMode.ENFORCE;
+            this(CIDRAuthorizerMode.ENFORCE);
         }
 
         public LocalCassandraCIDRAuthorizer(CIDRAuthorizerMode mode)
         {
-            cidrAuthorizerMode = mode;
+            super(ImmutableMap.of(CIDR_AUTHORIZER_MODE_PARAM, mode.name()));
         }
 
         @Override
@@ -205,12 +207,6 @@ public class AuthTestUtils
         {
             cidrPermissionsManager = new LocalCIDRPermissionsManager();
             cidrGroupsMappingManager = new LocalCIDRGroupsMappingManager();
-        }
-
-        @Override
-        protected boolean isMonitorMode()
-        {
-            return cidrAuthorizerMode == CIDRAuthorizerMode.MONITOR;
         }
 
         CIDRPermissionsCache getCidrPermissionsCache()
@@ -316,14 +312,19 @@ public class AuthTestUtils
         return roleOptions;
     }
 
-    private static ClientState getClientState()
+    public static ClientState getClientState(String role)
     {
         ClientState state = ClientState.forInternalCalls();
-        state.login(new AuthenticatedUser(CassandraRoleManager.DEFAULT_SUPERUSER_NAME));
+        state.login(new AuthenticatedUser(role));
         return state;
     }
 
-    public static AuthenticationStatement authWithoutInvalidate(String query, Object... args)
+    public static ClientState getClientState()
+    {
+        return getClientState(PasswordDefaultRoleInitializer.DEFAULT_SUPERUSER_NAME);
+    }
+
+    public static AuthenticationStatement authWithoutInvalidate(String query, ClientState clientState, Object... args)
     {
         CQLStatement statement = QueryProcessor.parseStatement(String.format(query, args)).prepare(ClientState.forInternalCalls());
         assert statement instanceof CreateRoleStatement
@@ -331,14 +332,25 @@ public class AuthTestUtils
                || statement instanceof DropRoleStatement;
         AuthenticationStatement authStmt = (AuthenticationStatement) statement;
 
-        authStmt.execute(getClientState());
+        authStmt.authorize(clientState);
+        authStmt.execute(clientState);
 
         return authStmt;
     }
 
+    public static AuthenticationStatement authWithoutInvalidate(String query, Object... args)
+    {
+        return authWithoutInvalidate(query, getClientState(), args);
+    }
+
     public static AuthenticationStatement auth(String query, Object... args)
     {
-        AuthenticationStatement authStmt = authWithoutInvalidate(query, args);
+        return auth(query, getClientState(), args);
+    }
+
+    public static AuthenticationStatement auth(String query, ClientState clientState, Object... args)
+    {
+        AuthenticationStatement authStmt = authWithoutInvalidate(query, clientState, args);
 
         // invalidate roles cache so that any changes to the underlying roles are picked up
         Roles.cache.invalidate();
@@ -434,5 +446,27 @@ public class AuthTestUtils
                .pollInterval(250, MILLISECONDS)
                .atMost(10, SECONDS)
                .until(CassandraRoleManager::hasExistingRoles);
+    }
+
+    static void authorize(String query, Object... args)
+    {
+        CQLStatement statement = QueryProcessor.parseStatement(String.format(query, args)).prepare(ClientState.forInternalCalls());
+        assert statement instanceof AuthorizationStatement;
+        AuthorizationStatement authStmt = (AuthorizationStatement) statement;
+
+        // invalidate roles cache so that any changes to the underlying roles are picked up
+        AuthenticatedUser.permissionsCache.invalidate();
+        authStmt.execute(getClientState());
+    }
+
+    static String createName()
+    {
+        return RandomStringUtils.randomAlphabetic(8).toLowerCase();
+    }
+
+    public static void setupSuperUser()
+    {
+        QueryProcessor.executeInternal(String.format("INSERT INTO %s.%s (role, is_superuser, can_login, salted_hash) VALUES ('%s', true, true, '%s')",
+                                                     AUTH_KEYSPACE_NAME, AuthKeyspace.ROLES, PasswordDefaultRoleInitializer.DEFAULT_SUPERUSER_NAME, "xxx"));
     }
 }

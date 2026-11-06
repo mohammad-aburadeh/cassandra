@@ -24,7 +24,10 @@ import java.net.InetSocketAddress;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -32,6 +35,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.function.BiConsumer;
@@ -43,13 +47,21 @@ import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 import com.google.common.annotations.VisibleForTesting;
-import com.google.common.collect.ImmutableList;
+import com.google.common.base.Strings;
 import com.google.common.util.concurrent.Futures;
+
+import org.agrona.collections.IntArrayList;
+import org.assertj.core.api.Assertions;
 import org.junit.Assert;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import accord.primitives.TxnId;
+import accord.topology.EpochReady;
+
+import org.apache.cassandra.db.virtual.AccordDebugKeyspace;
 import org.apache.cassandra.dht.Token;
+import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.Feature;
 import org.apache.cassandra.distributed.api.ICluster;
@@ -58,6 +70,8 @@ import org.apache.cassandra.distributed.api.IInstanceConfig;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.api.IMessageFilters;
 import org.apache.cassandra.distributed.api.NodeToolResult;
+import org.apache.cassandra.distributed.api.Row;
+import org.apache.cassandra.distributed.api.SimpleQueryResult;
 import org.apache.cassandra.distributed.impl.AbstractCluster;
 import org.apache.cassandra.distributed.impl.InstanceConfig;
 import org.apache.cassandra.distributed.impl.TestChangeListener;
@@ -66,21 +80,28 @@ import org.apache.cassandra.gms.ApplicationState;
 import org.apache.cassandra.gms.VersionedValue;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.locator.SimpleSeedProvider;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.net.RequestCallback;
 import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.schema.KeyspaceMetadata;
+import org.apache.cassandra.schema.Schema;
+import org.apache.cassandra.schema.SchemaConstants;
+import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.service.StorageService;
+import org.apache.cassandra.service.accord.AccordService;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.tcm.Commit;
 import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.tcm.Transformation;
-import org.apache.cassandra.tcm.log.Entry;
+import org.apache.cassandra.tcm.compatibility.TokenRingUtils;
 import org.apache.cassandra.tcm.membership.NodeId;
 import org.apache.cassandra.tcm.ownership.ReplicaGroups;
+import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.Isolated;
+import org.apache.cassandra.utils.Shared;
 import org.apache.cassandra.utils.concurrent.AsyncPromise;
 import org.apache.cassandra.utils.concurrent.CountDownLatch;
 
@@ -89,7 +110,8 @@ import static org.apache.cassandra.config.CassandraRelevantProperties.BOOTSTRAP_
 import static org.apache.cassandra.config.CassandraRelevantProperties.BROADCAST_INTERVAL_MS;
 import static org.apache.cassandra.config.CassandraRelevantProperties.REPLACE_ADDRESS_FIRST_BOOT;
 import static org.apache.cassandra.config.CassandraRelevantProperties.RING_DELAY;
-import static org.apache.cassandra.distributed.impl.DistributedTestSnitch.toCassandraInetAddressAndPort;
+import static org.apache.cassandra.distributed.impl.TestEndpointCache.fromCassandraInetAddressAndPort;
+import static org.apache.cassandra.distributed.impl.TestEndpointCache.toCassandraInetAddressAndPort;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
@@ -169,6 +191,47 @@ public class ClusterUtils
     public static <I extends IInstance> void stopAll(ICluster<I> cluster)
     {
         cluster.stream().forEach(ClusterUtils::stopUnchecked);
+    }
+
+    /**
+     * Restart an instance in a blocking manner.
+     *
+     * @param instance the instance to restart
+     */
+    public static void restartUnchecked(IInstance instance)
+    {
+        logger.info("Stopping instance {} to restart it", instance);
+        stopUnchecked(instance);
+        logger.info("Instance {} stopped, trying to start it now", instance);
+        instance.startup();
+        logger.info("Instance {} startup was success", instance);
+    }
+
+    /**
+     * Create a new instance and add it to the cluster, without starting it.
+     *
+     * @param cluster to add to
+     * @param fn function to add to the config before starting
+     * @param <I> instance type
+     * @return the instance added
+     */
+    public static <I extends IInstance> I addInstance(AbstractCluster<I> cluster, Consumer<IInstanceConfig> fn)
+    {
+        I inst = cluster.stream().filter(i -> !i.isShutdown()).findFirst().get();
+        return addInstance(cluster, inst.config(), fn);
+    }
+
+    /**
+     * Create a new instance and add it to the cluster, without starting it.
+     *
+     * @param cluster to add to
+     * @param <I> instance type
+     * @return the instance added
+     */
+    public static <I extends IInstance> I addInstance(AbstractCluster<I> cluster)
+    {
+        I inst = cluster.stream().filter(i -> !i.isShutdown()).findFirst().get();
+        return addInstance(cluster, inst.config(), c -> {});
     }
 
     /**
@@ -278,11 +341,26 @@ public class ClusterUtils
                                                               I toReplace,
                                                               BiConsumer<I, WithProperties> fn)
     {
-        IInstanceConfig toReplaceConf = toReplace.config();
-        I inst = addInstance(cluster, toReplaceConf, c -> c.set("auto_bootstrap", true)
-                                                           .set("progress_barrier_min_consistency_level", ConsistencyLevel.ONE));
-        return startHostReplacement(toReplace, inst, fn);
+        return replaceHostAndStart(cluster, toReplace, fn, ignore -> {});
+    }
 
+    public static <I extends IInstance> I replaceHostAndStart(AbstractCluster<I> cluster,
+                                                              I toReplace,
+                                                              BiConsumer<I, WithProperties> fn,
+                                                              Consumer<IInstanceConfig> configFn)
+    {
+        IInstanceConfig toReplaceConf = toReplace.config();
+        I inst = addInstance(cluster, toReplaceConf, c -> {
+            c.set("auto_bootstrap", true)
+             .set("progress_barrier_min_consistency_level", ConsistencyLevel.ONE);
+            configFn.accept(c);
+        });
+        return startHostReplacement(toReplace, inst, fn);
+    }
+
+    public static <I extends IInstance> I startHostReplacement(I toReplace, I inst)
+    {
+        return startHostReplacement(toReplace, inst, (i1, i2) -> {});
     }
 
     /**
@@ -370,8 +448,8 @@ public class ClusterUtils
         for (KeyspaceMetadata keyspace : metadata.schema.getKeyspaces())
         {
             List[] placements = new List[2];
-            placements[0] = metadata.placements.get(keyspace.params.replication).reads.toReplicaStringList();
-            placements[1] = metadata.placements.get(keyspace.params.replication).writes.toReplicaStringList();
+            placements[0] = metadata.placement(keyspace.params.replication).reads.toReplicaStringList();
+            placements[1] = metadata.placement(keyspace.params.replication).writes.toReplicaStringList();
             byKeyspace.put(keyspace.name, placements);
         }
         return byKeyspace;
@@ -391,10 +469,10 @@ public class ClusterUtils
             StringBuilder builder = new StringBuilder();
             builder.append("'keyspace' { 'name':").append(keyspace.name).append("', ");
             builder.append("'reads':['");
-            ReplicaGroups placement = metadata.placements.get(keyspace.params.replication).reads;
+            ReplicaGroups placement = metadata.placement(keyspace.params.replication).reads;
             builder.append(byEndpoint ? placement.toStringByEndpoint() : placement.toString());
             builder.append("'], 'writes':['");
-            placement = metadata.placements.get(keyspace.params.replication).writes;
+            placement = metadata.placement(keyspace.params.replication).writes;
             builder.append(byEndpoint ? placement.toStringByEndpoint() : placement.toString());
             builder.append("']}");
             keyspaces.add(builder.toString());
@@ -448,9 +526,14 @@ public class ClusterUtils
         instance.runOnInstance(() -> ClusterMetadataService.instance().log().clearFilters());
     }
 
+    public static Callable<Void> pauseBeforeEnacting(IInvokableInstance instance, long epoch)
+    {
+        return pauseBeforeEnacting(instance, Epoch.create(epoch), 30, TimeUnit.SECONDS);
+    }
+
     public static Callable<Void> pauseBeforeEnacting(IInvokableInstance instance, Epoch epoch)
     {
-        return pauseBeforeEnacting(instance, epoch, 10, TimeUnit.SECONDS);
+        return pauseBeforeEnacting(instance, epoch, 30, TimeUnit.SECONDS);
     }
 
     protected static Callable<Void> pauseBeforeEnacting(IInvokableInstance instance,
@@ -461,15 +544,21 @@ public class ClusterUtils
         return instance.callOnInstance(() -> {
             TestChangeListener listener = TestChangeListener.instance;
             AsyncPromise<?> promise = new AsyncPromise<>();
-            listener.pauseBefore(epoch, () -> promise.setSuccess(null));
+            listener.pauseBefore(epoch, () -> {
+                logger.info("Notifying waiter of pausing for pauseBeforeEnacting epoch {}", epoch);
+                promise.setSuccess(null);
+            });
             return () -> {
                 try
                 {
+                    logger.info("EpochPause Waiting before enacting epoch {}", epoch);
                     promise.get(wait, waitUnit);
+                    logger.info("EpochPause stopped waiting before enacting epoch {}", epoch);
                     return null;
                 }
                 catch (Throwable e)
                 {
+                    logger.info("EpochPause Timed out waiting for before enacting epoch {}", epoch);
                     throw new RuntimeException(e);
                 }
             };
@@ -489,15 +578,21 @@ public class ClusterUtils
         return instance.callOnInstance(() -> {
             TestChangeListener listener = TestChangeListener.instance;
             AsyncPromise<?> promise = new AsyncPromise<>();
-            listener.pauseAfter(epoch, () -> promise.setSuccess(null));
+            listener.pauseAfter(epoch, () -> {
+                logger.info("Notifying waiter of pausing for pauseAfterEnacting epoch {}", epoch);
+                promise.setSuccess(null);
+            });
             return () -> {
                 try
                 {
+                    logger.info("EpochPause Waiting after enacting epoch {}", epoch);
                     promise.get(wait, waitUnit);
+                    logger.info("EpochPause done waiting after enacting epoch {}", epoch);
                     return null;
                 }
                 catch (Throwable e)
                 {
+                    logger.info("EpochPause Timed out waiting for after enacting epoch {}", epoch);
                     throw new RuntimeException(e);
                 }
             };
@@ -513,6 +608,7 @@ public class ClusterUtils
             return () -> {
                 try
                 {
+                    logger.info("EpochPause Waiting before commit");
                     return promise.get(30, TimeUnit.SECONDS).getEpoch();
                 }
                 catch (Throwable e)
@@ -571,6 +667,11 @@ public class ClusterUtils
         instance.runOnInstance(() -> TestChangeListener.instance.unpause());
     }
 
+    public static void clearAndUnpause(IInvokableInstance instance)
+    {
+        instance.runOnInstance(() -> TestChangeListener.instance.clearAndUnpause());
+    }
+
     public static boolean isMigrating(IInvokableInstance instance)
     {
         return instance.callOnInstance(() -> ClusterMetadataService.instance().isMigrating());
@@ -595,22 +696,36 @@ public class ClusterUtils
         public String toString()
         {
             return "Version{" +
-                   "node=" + node +
-                   ", epoch=" + epoch +
-                   '}';
+                    "node=" + node +
+                    ", epoch=" + epoch +
+                    '}';
         }
     }
 
-    public static void waitForCMSToQuiesce(ICluster<IInvokableInstance> cluster, int[] cmsNodes)
+    public static void waitForCMSToQuiesce(ICluster<IInvokableInstance> cluster, int... cmsNodes)
     {
         // first step; find the largest epoch
         waitForCMSToQuiesce(cluster, maxEpoch(cluster, cmsNodes));
     }
 
-    private static Epoch maxEpoch(ICluster<IInvokableInstance> cluster, int[] cmsNodes)
+    public static Epoch maxEpoch(ICluster<IInvokableInstance> cluster)
     {
+        IntArrayList up = new IntArrayList();
+        for (var inst : cluster)
+        {
+            if (inst.isShutdown()) continue;
+            up.add(inst.config().num());
+        }
+        return maxEpoch(cluster, up.toIntArray());
+    }
+
+    public static Epoch maxEpoch(ICluster<IInvokableInstance> cluster, int... nodes)
+    {
+        if (nodes == null || nodes.length == 0)
+            return maxEpoch(cluster);
+
         Epoch max = null;
-        for (int id : cmsNodes)
+        for (int id : nodes)
         {
             IInvokableInstance inst = cluster.get(id);
             if (inst.isShutdown()) continue;
@@ -619,11 +734,16 @@ public class ClusterUtils
                 max = version;
         }
         if (max == null)
-            throw new AssertionError("Unable to find max epoch from " + cmsNodes);
+            throw new AssertionError("Unable to find max epoch from " + Arrays.toString(nodes));
         return max;
     }
 
     public static void waitForCMSToQuiesce(ICluster<IInvokableInstance> cluster, Epoch awaitedEpoch, int...ignored)
+    {
+        waitForCMSToQuiesce(cluster, awaitedEpoch, false, ignored);
+    }
+
+    public static void waitForCMSToQuiesce(ICluster<IInvokableInstance> cluster, Epoch awaitedEpoch, boolean fetchLogWhenBehind, int...ignored)
     {
         List<ClusterMetadataVersion> notMatching = new ArrayList<>();
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
@@ -640,9 +760,12 @@ public class ClusterUtils
                 if (skip)
                     continue;
 
-                if (cluster.get(j).isShutdown())
+                IInvokableInstance inst = cluster.get(j);
+                if (inst.isShutdown())
                     continue;
-                Epoch version = getClusterMetadataVersion(cluster.get(j));
+                Epoch version = getClusterMetadataVersion(inst);
+                if (fetchLogWhenBehind && version.getEpoch() < awaitedEpoch.getEpoch())
+                    version = fetchLogFromCMS(inst, awaitedEpoch);
                 if (version.getEpoch() < awaitedEpoch.getEpoch())
                     notMatching.add(new ClusterMetadataVersion(j, version));
             }
@@ -652,6 +775,17 @@ public class ClusterUtils
             sleepUninterruptibly(10, TimeUnit.MILLISECONDS);
         }
         throw new AssertionError(String.format("Some instances have not reached schema agreement with the leader. Awaited %s; diverging nodes: %s. ", awaitedEpoch, notMatching));
+    }
+
+    public static Epoch fetchLogFromCMS(IInvokableInstance inst, Epoch awaitedEpoch)
+    {
+        return fetchLogFromCMS(inst, awaitedEpoch.getEpoch());
+    }
+
+    public static Epoch fetchLogFromCMS(IInvokableInstance inst, long awaitedEpoch)
+    {
+        long latest = inst.callOnInstance(() -> ClusterMetadataService.instance().fetchLogFromCMS(Epoch.create(awaitedEpoch)).epoch.getEpoch());
+        return Epoch.create(latest);
     }
 
     public static Epoch getCurrentEpoch(IInvokableInstance inst)
@@ -675,7 +809,7 @@ public class ClusterUtils
     public static Map<String, Epoch> getPeerEpochs(IInvokableInstance requester)
     {
         Map<String, Long> map = requester.callOnInstance(() -> {
-            ImmutableList<InetAddressAndPort> peers = ClusterMetadata.current().directory.allAddresses();
+            Set<InetAddressAndPort> peers = ClusterMetadata.current().directory.allAddresses();
             CountDownLatch latch = CountDownLatch.newCountDownLatch(peers.size());
             Map<String, Long> epochs = new ConcurrentHashMap<>(peers.size());
             peers.forEach(peer -> {
@@ -690,8 +824,8 @@ public class ClusterUtils
             return epochs;
         });
         return map.entrySet()
-                  .stream()
-                  .collect(Collectors.toMap(Map.Entry::getKey, e -> decode(e.getValue())));
+                .stream()
+                .collect(Collectors.toMap(Map.Entry::getKey, e -> decode(e.getValue())));
     }
 
     public static Set<String> getCMSMembers(IInvokableInstance inst)
@@ -702,6 +836,21 @@ public class ClusterUtils
                                                         .map(InetSocketAddress::getAddress)
                                                         .map(Object::toString)
                                                         .collect(Collectors.toSet()));
+    }
+
+    public static Set<NodeId> getCMSMemberIds(IInvokableInstance inst)
+    {
+        Set<Integer> idsAsInts = inst.callOnInstance(() -> ClusterMetadata.current()
+                                                        .fullCMSMemberIds()
+                                                        .stream()
+                                                        .map(NodeId::id)
+                                                        .collect(Collectors.toSet()));
+        return idsAsInts.stream().map(NodeId::new).collect(Collectors.toSet());
+    }
+
+    public static Set<InetSocketAddress> getCMSMemberAddresses(IInvokableInstance inst)
+    {
+        return inst.callOnInstance(() -> new HashSet<>(ClusterMetadata.current().fullCMSMembers()));
     }
 
     public static boolean decommission(IInvokableInstance leaving)
@@ -739,6 +888,12 @@ public class ClusterUtils
                 return null;
             }
         });
+    }
+
+    public static InetSocketAddress getEndpoint(IInvokableInstance target, NodeId id)
+    {
+        String idString = Integer.toString(id.id());
+        return  target.callOnInstance(() -> fromCassandraInetAddressAndPort(ClusterMetadata.current().directory.endpoint(NodeId.fromString(idString))));
     }
 
     public static boolean cancelInProgressSequences(IInvokableInstance executor)
@@ -805,10 +960,9 @@ public class ClusterUtils
         List<RingInstanceDetails> match = ring.stream()
                                               .filter(d -> d.address.equals(targetAddress))
                                               .collect(Collectors.toList());
-        assertThat(match)
-        .isNotEmpty()
-        .as("State was expected to be %s but was not", state)
-        .anyMatch(r -> r.state.equals(state));
+        assertThat(match).isNotEmpty()
+                         .as("State was expected to be %s but was not", state)
+                         .anyMatch(r -> r.state.equals(state));
         return ring;
     }
 
@@ -840,7 +994,19 @@ public class ClusterUtils
             }
             sleepUninterruptibly(1, TimeUnit.SECONDS);
         }
-        throw new AssertionError(errorMessage + "\n" + ring);
+        throw new AssertionError(errorMessage + "\nsrc=" + src + "\nring=" + ring);
+    }
+
+    /**
+     * Wait for the target to be in the ring as seen by the source instances
+     * @param cluster to check on
+     * @param nodes in the cluster to check
+     * @param expectedInRing instance to wait for
+     */
+    public static void awaitRingJoin(Cluster cluster, int[] nodes, IInvokableInstance expectedInRing)
+    {
+        for (IInvokableInstance inst : cluster.get(nodes))
+            awaitRingJoin(inst, expectedInRing);
     }
 
     /**
@@ -884,8 +1050,8 @@ public class ClusterUtils
     public static List<RingInstanceDetails> awaitRingHealthy(IInstance src)
     {
         return awaitRing(src, "Timeout waiting for ring to become healthy",
-                         ring ->
-                         ring.stream().allMatch(ClusterUtils::isRingInstanceDetailsHealthy));
+                ring ->
+                        ring.stream().allMatch(ClusterUtils::isRingInstanceDetailsHealthy));
     }
 
     /**
@@ -952,8 +1118,8 @@ public class ClusterUtils
     public static List<RingInstanceDetails> assertRingIs(IInstance instance, Collection<? extends IInstance> expectedInRing)
     {
         Set<String> expectedRingAddresses = expectedInRing.stream()
-                                                         .map(i -> i.config().broadcastAddress().getAddress().getHostAddress())
-                                                         .collect(Collectors.toSet());
+                                                          .map(i -> i.config().broadcastAddress().getAddress().getHostAddress())
+                                                          .collect(Collectors.toSet());
         return assertRingIs(instance, expectedRingAddresses);
     }
 
@@ -970,8 +1136,8 @@ public class ClusterUtils
         List<RingInstanceDetails> ring = ring(instance);
         Set<String> ringAddresses = ring.stream().map(d -> d.address).collect(Collectors.toSet());
         assertThat(ringAddresses)
-        .as("Ring addreses did not match for instance %s", instance)
-        .isEqualTo(expectedRingAddresses);
+                .as("Ring addreses did not match for instance %s", instance)
+                .isEqualTo(expectedRingAddresses);
         return ring;
     }
 
@@ -1086,9 +1252,9 @@ public class ClusterUtils
         for (int i = 0; i < 100; i++)
         {
             matches = cluster.stream().map(ClusterUtils::gossipInfo)
-                             .map(gi -> Objects.requireNonNull(gi.get(getBroadcastAddressString(expectedInGossip))))
-                             .map(m -> m.get(key.name()))
-                             .collect(Collectors.toSet());
+                                      .map(gi -> Objects.requireNonNull(gi.get(getBroadcastAddressString(expectedInGossip))))
+                                      .map(m -> m.get(key.name()))
+                                      .collect(Collectors.toSet());
             if (matches.isEmpty() || matches.size() == 1)
                 return;
             sleepUninterruptibly(1, TimeUnit.SECONDS);
@@ -1206,11 +1372,7 @@ public class ClusterUtils
      */
     public static File getCommitLogDirectory(IInstance instance)
     {
-        IInstanceConfig conf = instance.config();
-        // this isn't safe as it assumes the implementation of InstanceConfig
-        // might need to get smarter... some day...
-        String d = (String) conf.get("commitlog_directory");
-        return new File(d);
+        return getDirectory(instance, "commitlog_directory");
     }
 
     /**
@@ -1221,11 +1383,7 @@ public class ClusterUtils
      */
     public static File getHintsDirectory(IInstance instance)
     {
-        IInstanceConfig conf = instance.config();
-        // this isn't safe as it assumes the implementation of InstanceConfig
-        // might need to get smarter... some day...
-        String d = (String) conf.get("hints_directory");
-        return new File(d);
+        return getDirectory(instance, "hints_directory");
     }
 
     /**
@@ -1236,10 +1394,32 @@ public class ClusterUtils
      */
     public static File getSavedCachesDirectory(IInstance instance)
     {
+        return getDirectory(instance, "saved_caches_directory");
+    }
+
+    /**
+     * Get the journal directory for the given instance.
+     * This directory is used by the Accord consensus protocol to store its journal files.
+     *
+     * @param instance to get the journal directory for
+     * @return journal directory
+     */
+    public static File getJournalDirectory(IInstance instance)
+    {
+        return getDirectory(instance, "accord.journal_directory");
+    }
+
+    public static File getCdcRawDirectory(IInstance instance)
+    {
+        return getDirectory(instance, "cdc_raw_directory");
+    }
+
+    private static File getDirectory(IInstance instance, String key)
+    {
         IInstanceConfig conf = instance.config();
         // this isn't safe as it assumes the implementation of InstanceConfig
         // might need to get smarter... some day...
-        String d = (String) conf.get("saved_caches_directory");
+        String d = (String) conf.get(key);
         return new File(d);
     }
 
@@ -1256,7 +1436,25 @@ public class ClusterUtils
         out.add(getCommitLogDirectory(instance));
         out.add(getHintsDirectory(instance));
         out.add(getSavedCachesDirectory(instance));
+        out.add(getJournalDirectory(instance));
+        out.add(getCdcRawDirectory(instance));
         return out;
+    }
+
+    /**
+     * Stops the instance then deletes all directories, effectively resets the instance to a clean state.
+     *
+     * @param inst the instance to clean up
+     */
+    public static void cleanup(IInvokableInstance inst)
+    {
+        stopUnchecked(inst);
+        for (var f : getDirectories(inst))
+        {
+            if (f.exists())
+                f.deleteRecursive();
+        }
+        inst.startup();
     }
 
     /**
@@ -1268,6 +1466,15 @@ public class ClusterUtils
     public static String getPartitionerName(IInstance instance)
     {
         return (String) instance.config().get("partitioner");
+    }
+
+
+    public static void updateSeed(IInstance instance, String...address)
+    {
+        IInstanceConfig conf = instance.config();
+        conf.set("seed_provider",
+                 new IInstanceConfig.ParameterizedClass(SimpleSeedProvider.class.getName(),
+                                                        Collections.singletonMap("seeds", String.join(",", address))));
     }
 
     /**
@@ -1305,12 +1512,14 @@ public class ClusterUtils
         // are a risk
         if (!conf.broadcastAddress().equals(previous))
         {
-            conf.networkTopology().put(conf.broadcastAddress(), NetworkTopology.dcAndRack(conf.localDatacenter(), conf.localRack()));
+            NetworkTopology topology = conf.networkTopology();
+            NetworkTopology.DcAndRack location = NetworkTopology.dcAndRack(topology.localDC(previous), topology.localRack(previous));
+            topology.put(conf.broadcastAddress(), location);
             try
             {
                 Field field = NetworkTopology.class.getDeclaredField("map");
                 field.setAccessible(true);
-                Map<InetSocketAddress, NetworkTopology.DcAndRack> map = (Map<InetSocketAddress, NetworkTopology.DcAndRack>) field.get(conf.networkTopology());
+                Map<InetSocketAddress, NetworkTopology.DcAndRack> map = (Map<InetSocketAddress, NetworkTopology.DcAndRack>) field.get(topology);
                 map.remove(previous);
             }
             catch (NoSuchFieldException | IllegalAccessException e)
@@ -1343,7 +1552,7 @@ public class ClusterUtils
     public static InetSocketAddress getNativeInetSocketAddress(IInstance target)
     {
         return new InetSocketAddress(target.config().broadcastAddress().getAddress(),
-                                     getIntConfig(target.config(), "native_transport_port", 9042));
+                getIntConfig(target.config(), "native_transport_port", 9042));
     }
 
     /**
@@ -1446,5 +1655,148 @@ public class ClusterUtils
     {
         System.setSecurityManager(new PreventSystemExit());
     }
-}
 
+    public static void awaitInPeers(Cluster cluster, int[] nodes, IInstance expectedInPeers)
+    {
+        for (IInvokableInstance inst : cluster.get(nodes))
+        {
+            if (inst.config().num() == expectedInPeers.config().num()) continue; // ignore self as self is not in peers
+            awaitInPeers(inst, expectedInPeers);
+        }
+    }
+
+    public static void awaitInPeers(IInstance instance, IInstance expectedInPeers)
+    {
+        for (int i = 0; i < 100; i++)
+        {
+            if (isInPeers(instance, expectedInPeers))
+                return;
+            sleepUninterruptibly(1, TimeUnit.SECONDS);
+        }
+        throw new AssertionError("Unable to find " + expectedInPeers.config().broadcastAddress() + " in peers");
+    }
+
+    public static boolean isInPeers(IInstance instance, IInstance expectedInPeers)
+    {
+        SimpleQueryResult qr = instance.executeInternalWithResult("select tokens, data_center, rack from system.peers WHERE peer=?", expectedInPeers.config().broadcastAddress().getAddress());
+        if (!qr.hasNext()) return false;
+        Row row = qr.next();
+        // peer is known, but is it fully defined?
+        Collection<String> tokens = row.get("tokens");
+        String dc = row.getString("data_center");
+        String rack = row.getString("rack");
+        return tokens != null && !tokens.isEmpty() && !Strings.isNullOrEmpty(dc) && !Strings.isNullOrEmpty(rack);
+    }
+
+    public static StorageService.Mode mode(IInvokableInstance inst)
+    {
+        String name = inst.callOnInstance(() -> StorageService.instance.operationMode().name());
+        return StorageService.Mode.valueOf(name);
+    }
+
+    public static void assertModeJoined(IInvokableInstance inst)
+    {
+        Assertions.assertThat(mode(inst))
+                .describedAs("Unexpected StorageService operation mode")
+                .isEqualTo(StorageService.Mode.NORMAL);
+    }
+
+    public static <T extends IInstance> LinkedHashMap<String, SimpleQueryResult> queryTxnState(AbstractCluster<T> cluster, TxnId txnId, int... nodes)
+    {
+        String cql = String.format("SELECT * FROM %s.%s WHERE txn_id=?", SchemaConstants.VIRTUAL_ACCORD_DEBUG, AccordDebugKeyspace.TXN_BLOCKED_BY);
+        LinkedHashMap<String, SimpleQueryResult> map = new LinkedHashMap<>();
+        Iterable<T> it = nodes.length == 0 ? cluster : cluster.get(nodes);
+        for (T i : it)
+        {
+            if (i.isShutdown())
+                continue;
+            SimpleQueryResult result = i.executeInternalWithResult(cql, txnId.toString());
+            map.put(i.toString(), result);
+        }
+        return map;
+    }
+
+    public static <T extends IInstance> String queryTxnStateAsString(AbstractCluster<T> cluster, TxnId txnId, int... nodes)
+    {
+        StringBuilder sb = new StringBuilder();
+        queryTxnStateAsString(sb, cluster, txnId, nodes);
+        return sb.toString();
+    }
+
+    public static <T extends IInstance> void queryTxnStateAsString(StringBuilder sb, AbstractCluster<T> cluster, TxnId txnId, int... nodes)
+    {
+        LinkedHashMap<String, SimpleQueryResult> map = queryTxnState(cluster, txnId, nodes);
+        for (var e : map.entrySet())
+        {
+            sb.append(e.getKey()).append(":\n");
+            SimpleQueryResult result = e.getValue();
+            if (!result.names().isEmpty())
+                sb.append(result.names()).append('\n');
+            while (result.hasNext())
+            {
+                var row = result.next();
+                sb.append(Arrays.asList(row.toObjectArray())).append('\n');
+            }
+        }
+    }
+
+    public static TableId tableId(Cluster cluster, String ks, String table)
+    {
+        String str = cluster.getFirstRunningInstance().callOnInstance(() -> Schema.instance.getKeyspaceInstance(ks).getColumnFamilyStore(table).getTableId().toString());
+        return TableId.fromString(str);
+    }
+
+    public static void awaitAccordEpochReady(Cluster cluster, long epoch)
+    {
+        cluster.forEach(i -> {
+            if (i.isShutdown()) return;
+            i.runOnInstance(() -> {
+                try
+                {
+                    AccordService.instance().epochReady(Epoch.create(epoch), EpochReady::reads).get();
+                }
+                catch (InterruptedException | ExecutionException e)
+                {
+                    throw new RuntimeException(e);
+                }
+            });
+        });
+    }
+
+    @Shared
+    public static class Range implements Serializable
+    {
+        public final String left, right;
+
+        public Range(String left, String right)
+        {
+            this.left = left;
+            this.right = right;
+        }
+
+        public Range(long left, long right)
+        {
+            this(Long.toString(left), Long.toString(right));
+        }
+
+        public long left()
+        {
+            return Long.parseLong(left);
+        }
+
+        public long right()
+        {
+            return Long.parseLong(right);
+        }
+    }
+
+    public static List<Range> getPrimaryRanges(IInvokableInstance instance, String keyspace)
+    {
+        return instance.callOnInstance(() -> {
+            var ranges = TokenRingUtils.getPrimaryRangesForEndpoint(keyspace, FBUtilities.getBroadcastAddressAndPort());
+            return ranges.stream()
+                    .flatMap(r -> r.unwrap().stream().map(r2 -> new Range(r2.left.toString(), r2.right.toString())))
+                    .collect(Collectors.toList());
+        });
+    }
+}

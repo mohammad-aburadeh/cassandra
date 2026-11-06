@@ -21,6 +21,7 @@ package org.apache.cassandra.distributed.test.log;
 import java.net.UnknownHostException;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.EnumSet;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Random;
@@ -33,17 +34,19 @@ import com.google.common.collect.Sets;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.SettableFuture;
 
-
 import org.apache.cassandra.ServerTestUtils.ResettableClusterMetadataService;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.cql3.statements.schema.CreateKeyspaceStatement;
 import org.apache.cassandra.cql3.statements.schema.KeyspaceAttributes;
+import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.dht.ByteOrderedPartitioner;
 import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.net.ConnectionType;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.net.Verb;
@@ -51,16 +54,22 @@ import org.apache.cassandra.schema.DistributedSchema;
 import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.KeyspaceParams;
 import org.apache.cassandra.schema.Keyspaces;
+import org.apache.cassandra.schema.MemtableParams;
 import org.apache.cassandra.schema.ReplicationParams;
-import org.apache.cassandra.schema.Schema;
+import org.apache.cassandra.schema.SchemaConstants;
+import org.apache.cassandra.schema.SchemaTestUtil;
 import org.apache.cassandra.schema.SchemaTransformation;
 import org.apache.cassandra.service.ClientState;
+import org.apache.cassandra.service.accord.topology.AccordNodeInfos;
+import org.apache.cassandra.service.consensus.migration.ConsensusMigrationState;
 import org.apache.cassandra.tcm.AtomicLongBackedProcessor;
+import org.apache.cassandra.tcm.CMSMembership;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.tcm.Commit;
 import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.tcm.MetadataSnapshots;
+import org.apache.cassandra.tcm.RegistrationStatus;
 import org.apache.cassandra.tcm.Transformation;
 import org.apache.cassandra.tcm.log.LocalLog;
 import org.apache.cassandra.tcm.membership.Directory;
@@ -76,9 +85,9 @@ import org.apache.cassandra.tcm.ownership.VersionedEndpoints;
 import org.apache.cassandra.tcm.sequences.BootstrapAndJoin;
 import org.apache.cassandra.tcm.sequences.BootstrapAndReplace;
 import org.apache.cassandra.tcm.sequences.InProgressSequences;
+import org.apache.cassandra.tcm.sequences.LeaveStreams;
 import org.apache.cassandra.tcm.sequences.LockedRanges;
 import org.apache.cassandra.tcm.sequences.Move;
-import org.apache.cassandra.tcm.sequences.LeaveStreams;
 import org.apache.cassandra.tcm.sequences.ReconfigureCMS;
 import org.apache.cassandra.tcm.sequences.UnbootstrapAndLeave;
 import org.apache.cassandra.tcm.transformations.AlterSchema;
@@ -87,12 +96,18 @@ import org.apache.cassandra.tcm.transformations.PrepareLeave;
 import org.apache.cassandra.tcm.transformations.PrepareMove;
 import org.apache.cassandra.tcm.transformations.PrepareReplace;
 import org.apache.cassandra.tcm.transformations.Register;
+import org.apache.cassandra.tcm.transformations.Unregister;
 import org.apache.cassandra.tcm.transformations.cms.AdvanceCMSReconfiguration;
 import org.apache.cassandra.tcm.transformations.cms.PrepareCMSReconfiguration;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.Throwables;
 
+import static org.apache.cassandra.schema.SchemaTestUtil.submit;
+import static org.apache.cassandra.tcm.membership.NodeState.BOOTSTRAPPING;
+import static org.apache.cassandra.tcm.membership.NodeState.BOOT_REPLACING;
+import static org.apache.cassandra.tcm.membership.NodeState.LEFT;
+import static org.apache.cassandra.tcm.membership.NodeState.REGISTERED;
 import static org.junit.Assert.assertEquals;
 
 public class ClusterMetadataTestHelper
@@ -136,7 +151,7 @@ public class ClusterMetadataTestHelper
                                                                                         Commit.Replicator.NO_OP,
                                                                                         true);
         log.readyUnchecked();
-        log.bootstrap(FBUtilities.getBroadcastAddressAndPort());
+        log.unsafeBootstrapForTesting(FBUtilities.getBroadcastAddressAndPort());
         QueryProcessor.registerStatementInvalidatingListener();
         service.mark();
         return service;
@@ -144,40 +159,57 @@ public class ClusterMetadataTestHelper
 
     public static ClusterMetadata minimalForTesting(Epoch epoch, IPartitioner partitioner)
     {
-        return new ClusterMetadata(epoch, Murmur3Partitioner.instance,
+        return new ClusterMetadata(epoch,
+                                   Murmur3Partitioner.instance,
                                    DistributedSchema.empty(),
                                    Directory.EMPTY,
                                    new TokenMap(partitioner),
                                    DataPlacements.empty(),
+                                   AccordNodeInfos.EMPTY,
                                    LockedRanges.EMPTY,
                                    InProgressSequences.EMPTY,
-                                   ImmutableMap.of());
+                                   ConsensusMigrationState.EMPTY,
+                                   ImmutableMap.of(),
+                                   CMSMembership.EMPTY);
     }
 
     public static ClusterMetadata minimalForTesting(IPartitioner partitioner)
     {
-        return new ClusterMetadata(Epoch.EMPTY,
-                                   partitioner,
-                                   null,
-                                   null,
-                                   null,
-                                   DataPlacements.empty(),
-                                   null,
-                                   null,
-                                   ImmutableMap.of());
+        return minimalForTesting(Epoch.EMPTY, partitioner);
+    }
+
+    public static ClusterMetadata minimalForTesting(Epoch e, Keyspaces keyspaces, CMSMembership cms)
+    {
+        return minimalForTesting(e, Murmur3Partitioner.instance, new DistributedSchema(keyspaces), cms);
     }
 
     public static ClusterMetadata minimalForTesting(Keyspaces keyspaces)
     {
-        return new ClusterMetadata(Epoch.EMPTY,
+        return minimalForTesting(Murmur3Partitioner.instance).transformer()
+                                                             .with(new DistributedSchema(keyspaces))
+                                                             .build()
+               .metadata.forceEpoch(Epoch.EMPTY);
+    }
+
+    public static ClusterMetadata minimalForTesting(Epoch epoch, IPartitioner partitioner, DistributedSchema schema)
+    {
+        return minimalForTesting(epoch, partitioner, schema, CMSMembership.EMPTY);
+    }
+
+    public static ClusterMetadata minimalForTesting(Epoch epoch, IPartitioner partitioner, DistributedSchema schema, CMSMembership cms)
+    {
+        return new ClusterMetadata(epoch,
                                    Murmur3Partitioner.instance,
-                                   new DistributedSchema(keyspaces),
-                                   null,
-                                   null,
+                                   schema,
+                                   Directory.EMPTY,
+                                   new TokenMap(partitioner),
                                    DataPlacements.empty(),
-                                   null,
-                                   null,
-                                   ImmutableMap.of());
+                                   AccordNodeInfos.EMPTY,
+                                   LockedRanges.EMPTY,
+                                   InProgressSequences.EMPTY,
+                                   ConsensusMigrationState.EMPTY,
+                                   ImmutableMap.of(),
+                                   cms);
     }
 
     public static ClusterMetadataService syncInstanceForTest()
@@ -203,7 +235,7 @@ public class ClusterMetadataTestHelper
         CreateKeyspaceStatement createKeyspaceStatement = new CreateKeyspaceStatement(name, attributes, false);
         try
         {
-            commit(new AlterSchema(createKeyspaceStatement, Schema.instance));
+            commit(new AlterSchema(createKeyspaceStatement));
         }
         catch (Throwable e)
         {
@@ -216,11 +248,35 @@ public class ClusterMetadataTestHelper
         CreateKeyspaceStatement createKeyspaceStatement = (CreateKeyspaceStatement) QueryProcessor.parseStatement(statement).prepare(ClientState.forInternalCalls());
         try
         {
-            commit(new AlterSchema(createKeyspaceStatement, Schema.instance));
+            commit(new AlterSchema(createKeyspaceStatement));
         }
         catch (Throwable e)
         {
             throw new RuntimeException(e);
+        }
+    }
+
+    public static void setMemtable(String ks, String table, String memtable)
+    {
+        setMemtable(ks, table, MemtableParams.get(memtable));
+    }
+
+    public static void setMemtable(String ks, String table, MemtableParams memtable)
+    {
+        if (SchemaConstants.isLocalSystemKeyspace(ks))
+        {
+            ColumnFamilyStore store = Keyspace.open(ks).getColumnFamilyStore(table);
+            store.reload(store.metadata().unbuild().memtable(memtable).build());
+        }
+        else
+        {
+            submit(cms -> {
+                var km = cms.schema.getKeyspaceMetadata(ks);
+                var update = km.withSwapped(km.tables.withSwapped(km.tables.getNullable(table).unbuild()
+                                                                     .memtable(memtable)
+                                                                     .build()));
+                return cms.schema.getKeyspaces().withAddedOrUpdated(update);
+            });
         }
     }
 
@@ -282,11 +338,24 @@ public class ClusterMetadataTestHelper
         return register(addr(nodeIdx), dc, rack);
     }
 
+    public static NodeId register(InetAddressAndPort endpoint, Location location)
+    {
+        return register(endpoint, location.datacenter, location.rack);
+    }
+
     public static NodeId register(InetAddressAndPort endpoint, String dc, String rack)
+    {
+        return register(endpoint, dc, rack, NodeVersion.CURRENT);
+    }
+
+    public static NodeId register(InetAddressAndPort endpoint, String dc, String rack, NodeVersion version)
     {
         try
         {
-            return commit(new Register(addr(endpoint), new Location(dc, rack), NodeVersion.CURRENT)).directory.peerId(endpoint);
+            NodeId id = commit(new Register(addr(endpoint), new Location(dc, rack), version)).directory.peerId(endpoint);
+            if (endpoint.equals(FBUtilities.getBroadcastAddressAndPort()))
+                RegistrationStatus.instance.onRegistration();
+            return id;
         }
         catch (Throwable e)
         {
@@ -385,6 +454,25 @@ public class ClusterMetadataTestHelper
                    .finishLeave();
 
             assert  ClusterMetadata.current().inProgressSequences.get(nodeId) == null;
+        }
+        catch (Throwable e)
+        {
+            throw new RuntimeException(e);
+        }
+    }
+
+    public static void unregister(InetAddressAndPort endpoint)
+    {
+        unregister(nodeId(endpoint));
+    }
+
+    public static void unregister(NodeId nodeId)
+    {
+        try
+        {
+            commit(new Unregister(nodeId,
+                                  EnumSet.of(REGISTERED, BOOTSTRAPPING, BOOT_REPLACING, LEFT),
+                                  ClusterMetadataService.instance().placementProvider()));
         }
         catch (Throwable e)
         {
@@ -769,9 +857,14 @@ public class ClusterMetadataTestHelper
 
     public static void addEndpoint(int i)
     {
+        addEndpoint(i, NodeVersion.CURRENT);
+    }
+
+    public static void addEndpoint(int i, NodeVersion nodeVersion)
+    {
         try
         {
-            addEndpoint(InetAddressAndPort.getByName("127.0.0." + i), new Murmur3Partitioner.LongToken(i));
+            addEndpoint(InetAddressAndPort.getByName("127.0.0." + i), new Murmur3Partitioner.LongToken(i), nodeVersion);
         }
         catch (UnknownHostException e)
         {
@@ -781,12 +874,22 @@ public class ClusterMetadataTestHelper
 
     public static void addEndpoint(InetAddressAndPort endpoint, Token t)
     {
-        addEndpoint(endpoint, t, "dc1", "rack1");
+        addEndpoint(endpoint, t, NodeVersion.CURRENT);
+    }
+
+    public static void addEndpoint(InetAddressAndPort endpoint, Token t, NodeVersion nodeVersion)
+    {
+        addEndpoint(endpoint, t, "dc1", "rack1", nodeVersion);
     }
 
     public static void addEndpoint(InetAddressAndPort endpoint, Collection<Token> tokens)
     {
         addEndpoint(endpoint, tokens, "dc1", "rack1");
+    }
+
+    public static void addEndpoint(InetAddressAndPort endpoint, Collection<Token> tokens, Location location)
+    {
+        addEndpoint(endpoint, tokens, location.datacenter, location.rack);
     }
 
     public static void addEndpoint(InetAddressAndPort endpoint, Token t, Location location)
@@ -796,15 +899,28 @@ public class ClusterMetadataTestHelper
 
     public static void addEndpoint(InetAddressAndPort endpoint, Token t, String dc, String rack)
     {
-        addEndpoint(endpoint, Collections.singleton(t), dc, rack);
+        addEndpoint(endpoint, Collections.singleton(t), dc, rack, NodeVersion.CURRENT);
+    }
+
+    public static void addEndpoint(InetAddressAndPort endpoint, Token t, String dc, String rack, NodeVersion nodeVersion)
+    {
+        addEndpoint(endpoint, Collections.singleton(t), dc, rack, nodeVersion);
     }
 
     public static void addEndpoint(InetAddressAndPort endpoint, Collection<Token> t, String dc, String rack)
     {
+        addEndpoint(endpoint, t, dc, rack, NodeVersion.CURRENT);
+    }
+
+    public static void addEndpoint(InetAddressAndPort endpoint, Collection<Token> t, String dc, String rack,
+                                   NodeVersion nodeVersion)
+    {
         try
         {
             Location l = new Location(dc, rack);
-            commit(new Register(addr(endpoint), l, NodeVersion.CURRENT));
+            commit(new Register(addr(endpoint), l, nodeVersion));
+            if (endpoint.equals(FBUtilities.getBroadcastAddressAndPort()))
+                RegistrationStatus.instance.onRegistration();
             lazyJoin(endpoint, new HashSet<>(t)).prepareJoin()
                                                 .startJoin()
                                                 .midJoin()
@@ -834,12 +950,13 @@ public class ClusterMetadataTestHelper
             metadata = ClusterMetadataService.instance().commit(next);
         }
     }
+
     public static void addOrUpdateKeyspace(KeyspaceMetadata keyspace)
     {
         try
         {
-            SchemaTransformation transformation = (cm) -> cm.schema.getKeyspaces().withAddedOrUpdated(keyspace);
-            commit(new AlterSchema(transformation, Schema.instance));
+            SchemaTransformation transformation = SchemaTestUtil.toTransformation(metadata -> metadata.schema.getKeyspaces().withAddedOrUpdated(keyspace));
+            commit(new AlterSchema(transformation));
         }
         catch (Exception e)
         {
@@ -929,6 +1046,12 @@ public class ClusterMetadataTestHelper
     {
         return prepareLeave(nodeId(idx));
     }
+
+    public static PrepareLeave prepareLeave(int idx, boolean force)
+    {
+        return new PrepareLeave(nodeId(idx), force, new UniformRangePlacement(), LeaveStreams.Kind.UNBOOTSTRAP);
+    }
+
     public static PrepareLeave prepareLeave(NodeId nodeId)
     {
         return new PrepareLeave(nodeId,
@@ -937,10 +1060,15 @@ public class ClusterMetadataTestHelper
                                 LeaveStreams.Kind.UNBOOTSTRAP);
     }
 
+    public static PrepareMove prepareMove(int idx, Token newToken)
+    {
+        return prepareMove(nodeId(idx), newToken);
+    }
+
     public static PrepareMove prepareMove(NodeId id, Token newToken)
     {
         return new PrepareMove(id,
-                               Collections.singleton(Murmur3Partitioner.instance.getRandomToken()),
+                               Collections.singleton(newToken),
                                new UniformRangePlacement(),
                                false);
     }
@@ -956,7 +1084,7 @@ public class ClusterMetadataTestHelper
     public static VersionedEndpoints.ForToken getNaturalReplicasForToken(ClusterMetadata metadata, String keyspace, Token searchPosition)
     {
         KeyspaceMetadata keyspaceMetadata = metadata.schema.getKeyspaces().getNullable(keyspace);
-        return metadata.placements.get(keyspaceMetadata.params.replication).reads.forToken(searchPosition);
+        return metadata.placement(keyspaceMetadata.params.replication).reads.forToken(searchPosition);
     }
 
     public static BootstrapAndJoin getBootstrapPlan(int idx)
@@ -1014,6 +1142,11 @@ public class ClusterMetadataTestHelper
         return (BootstrapAndReplace) metadata.inProgressSequences.get(nodeId);
     }
 
+    public static Move getMovePlan(int peer)
+    {
+        return getMovePlan(addr(peer));
+    }
+
     public static Move getMovePlan(InetAddressAndPort addr)
     {
         return getMovePlan(ClusterMetadata.current().directory.peerId(addr));
@@ -1050,7 +1183,7 @@ public class ClusterMetadataTestHelper
         final SettableFuture<MessageDelivery> future = SettableFuture.create();
         Set<Verb> ignore = Sets.newHashSet(ignored);
         MessagingService.instance().outboundSink.clear();
-        MessagingService.instance().outboundSink.add((Message<?> message, InetAddressAndPort to) ->
+        MessagingService.instance().outboundSink.add((Message<?> message, InetAddressAndPort to, ConnectionType type) ->
                                                      {
                                                          if (!ignore.contains(message.verb()))
                                                              future.set(new MessageDelivery(message, to));

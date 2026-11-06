@@ -38,13 +38,29 @@ public abstract class MultiElementType<T> extends AbstractType<T>
         super(comparisonType);
     }
 
+    protected MultiElementType(ComparisonType comparisonType, int valueLengthIfFixed)
+    {
+        super(comparisonType, valueLengthIfFixed);
+    }
+
     /**
      * Returns the serialized representation of the value composed of the specified elements.
      *
      * @param elements the serialized values of the elements
      * @return the serialized representation of the value composed of the specified elements.
      */
-    public abstract ByteBuffer pack(List<ByteBuffer> elements);
+    public abstract <V> V pack(List<V> elements, ValueAccessor<V> accessor);
+
+    /**
+     * Returns the serialized representation of the value composed of the specified elements.
+     *
+     * @param elements the serialized values of the elements
+     * @return the serialized representation of the value composed of the specified elements.
+     */
+    public ByteBuffer pack(List<ByteBuffer> elements)
+    {
+        return pack(elements, ByteBufferAccessor.instance);
+    }
 
     /**
      * Returns the serialized representation of the elements composing the specified value.
@@ -52,7 +68,23 @@ public abstract class MultiElementType<T> extends AbstractType<T>
      * @param value a serialized value of this type
      * @return the serialized representation of the elements composing the specified value.
      */
-    public abstract List<ByteBuffer> unpack(ByteBuffer value);
+    /**
+     * Returns the serialized representation of the elements composing the specified value.
+     *
+     * @param value a serialized value of this type
+     * @return the serialized representation of the elements composing the specified value.
+     */
+    public abstract <V> List<V> unpack(V value, ValueAccessor<V> accessor);
+
+    public final List<byte[]> unpack(byte[] value)
+    {
+        return unpack(value, ByteArrayAccessor.instance);
+    }
+
+    public final List<ByteBuffer> unpack(ByteBuffer value)
+    {
+        return unpack(value, ByteBufferAccessor.instance);
+    }
 
     /**
      * Checks if this type supports bind markers for its elements when the type value is provided through a literal.
@@ -71,6 +103,8 @@ public abstract class MultiElementType<T> extends AbstractType<T>
      * @return the elements filtered and sorted as they are used for serialization.
      */
     public abstract List<ByteBuffer> filterSortAndValidateElements(List<ByteBuffer> buffers);
+
+    public abstract List<byte[]> filterSortAndValidateElementsFromArrays(List<byte[]> buffers);
 
     /**
      * Compares the multicell value represensted by the column data with the specified elements.
@@ -104,4 +138,3 @@ public abstract class MultiElementType<T> extends AbstractType<T>
         throw new UnsupportedOperationException(this + " does not support retrieving elements by key or index");
     }
 }
-

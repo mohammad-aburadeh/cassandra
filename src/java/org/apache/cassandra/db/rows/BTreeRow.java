@@ -18,7 +18,6 @@
 package org.apache.cassandra.db.rows;
 
 import java.nio.ByteBuffer;
-
 import java.util.AbstractCollection;
 import java.util.Arrays;
 import java.util.Collection;
@@ -28,10 +27,13 @@ import java.util.Iterator;
 import java.util.Map;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
-import java.util.function.Function;
 import java.util.function.Predicate;
 
+import javax.annotation.Nonnull;
+
+import com.google.common.base.Function;
 import com.google.common.collect.Collections2;
+import com.google.common.collect.Iterables;
 import com.google.common.collect.Iterators;
 import com.google.common.primitives.Ints;
 
@@ -40,15 +42,13 @@ import org.apache.cassandra.db.Columns;
 import org.apache.cassandra.db.DeletionPurger;
 import org.apache.cassandra.db.DeletionTime;
 import org.apache.cassandra.db.LivenessInfo;
+import org.apache.cassandra.db.filter.ColumnFilter;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.UTF8Type;
-import org.apache.cassandra.schema.ColumnMetadata;
-import org.apache.cassandra.schema.TableMetadata;
-
-import org.apache.cassandra.db.filter.ColumnFilter;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
+import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.DroppedColumn;
-
+import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.AbstractIterator;
 import org.apache.cassandra.utils.BiLongAccumulator;
 import org.apache.cassandra.utils.BulkIterator;
@@ -58,7 +58,10 @@ import org.apache.cassandra.utils.ObjectSizes;
 import org.apache.cassandra.utils.btree.BTree;
 import org.apache.cassandra.utils.btree.BTreeSearchIterator;
 import org.apache.cassandra.utils.btree.UpdateFunction;
+import org.apache.cassandra.utils.caching.TinyThreadLocalPool;
 import org.apache.cassandra.utils.memory.Cloner;
+
+import static org.apache.cassandra.utils.btree.BTree.STOP_SENTINEL_VALUE;
 
 /**
  * Immutable implementation of a Row object.
@@ -79,13 +82,15 @@ public class BTreeRow extends AbstractRow
     private static final Comparator<ColumnData> COLUMN_COMPARATOR = (cd1, cd2) -> cd1.column.compareTo(cd2.column);
 
 
-    // We need to filter the tombstones of a row on every read (twice in fact: first to remove purgeable tombstone, and then after reconciliation to remove
-    // all tombstone since we don't return them to the client) as well as on compaction. But it's likely that many rows won't have any tombstone at all, so
-    // we want to speed up that case by not having to iterate/copy the row in this case. We could keep a single boolean telling us if we have tombstones,
-    // but that doesn't work for expiring columns. So instead we keep the deletion time for the first thing in the row to be deleted. This allow at any given
-    // time to know if we have any deleted information or not. If we any "true" tombstone (i.e. not an expiring cell), this value will be forced to
-    // Long.MIN_VALUE, but if we don't and have expiring cells, this will the time at which the first expiring cell expires. If we have no tombstones and
-    // no expiring cells, this will be Cell.MAX_DELETION_TIME;
+    // We need to filter the tombstones of a row on every read (twice in fact: first to remove purgeable tombstone,
+    // and then after reconciliation to remove all tombstone since we don't return them to the client) as well as on
+    // compaction. But it's likely that many rows won't have any tombstone at all, so we want to speed up that case
+    // by not having to iterate/copy the row in this case. We could keep a single boolean telling us if we have
+    // tombstones, but that doesn't work for expiring columns. So instead we keep the deletion time for the first
+    // thing in the row to be deleted. This allows at any given time to know if we have any deleted information or not.
+    // If we have any "true" tombstone (i.e. not an expiring cell), this value will be forced to Long.MIN_VALUE,
+    // but if we don't and have expiring cells, this will the time at which the first expiring cell expires. If we
+    // have no tombstones and no expiring cells, this will be Cell.MAX_DELETION_TIME;
     private final long minLocalDeletionTime;
 
     private BTreeRow(Clustering clustering,
@@ -115,10 +120,7 @@ public class BTreeRow extends AbstractRow
     {
         long minDeletionTime = Math.min(minDeletionTime(primaryKeyLivenessInfo), minDeletionTime(deletion.time()));
         if (minDeletionTime != Long.MIN_VALUE)
-        {
-            long result = BTree.<ColumnData>accumulate(btree, (cd, l) -> Math.min(l, minDeletionTime(cd)) , minDeletionTime);
-            minDeletionTime = result;
-        }
+            minDeletionTime = BTree.<ColumnData>accumulate(btree, (cd, l) -> Math.min(l, minDeletionTime(cd)) , minDeletionTime);
 
         return create(clustering, primaryKeyLivenessInfo, deletion, btree, minDeletionTime);
     }
@@ -139,11 +141,17 @@ public class BTreeRow extends AbstractRow
 
     public static BTreeRow singleCellRow(Clustering<?> clustering, Cell<?> cell)
     {
+        return singleCellRow(clustering, LivenessInfo.EMPTY, cell);
+    }
+
+    public static BTreeRow singleCellRow(Clustering<?> clustering, LivenessInfo primaryKeyLivenessInfo, Cell<?> cell)
+    {
+        long minDeletionTime = Math.min(minDeletionTime(primaryKeyLivenessInfo), minDeletionTime(cell));
         if (cell.column().isSimple())
-            return new BTreeRow(clustering, BTree.singleton(cell), minDeletionTime(cell));
+            return new BTreeRow(clustering, primaryKeyLivenessInfo, Deletion.LIVE, BTree.singleton(cell), minDeletionTime);
 
         ComplexColumnData complexData = new ComplexColumnData(cell.column(), new Cell<?>[]{ cell }, DeletionTime.LIVE);
-        return new BTreeRow(clustering, BTree.singleton(complexData), minDeletionTime(cell));
+        return new BTreeRow(clustering, primaryKeyLivenessInfo, Deletion.LIVE, BTree.singleton(complexData), minDeletionTime);
     }
 
     public static BTreeRow emptyDeletedRow(Clustering<?> clustering, Deletion deletion)
@@ -164,7 +172,7 @@ public class BTreeRow extends AbstractRow
 
     private static long minDeletionTime(Cell<?> cell)
     {
-        return cell.isTombstone() ? Long.MIN_VALUE : cell.localDeletionTime();
+        return cell.minDeletionTime();
     }
 
     private static long minDeletionTime(LivenessInfo info)
@@ -192,6 +200,20 @@ public class BTreeRow extends AbstractRow
     private static long minDeletionTime(ColumnData cd)
     {
         return cd.column().isSimple() ? minDeletionTime((Cell<?>) cd) : minDeletionTime((ComplexColumnData)cd);
+    }
+
+    @Override
+    public boolean hasLiveData(long nowInSec, boolean enforceStrictLiveness)
+    {
+        if (primaryKeyLivenessInfo().isLive(nowInSec))
+            return true;
+        else if (enforceStrictLiveness)
+            return false;
+        // Fast path to avoid cell iteration
+        // if there are no deleted cells then we can just check if we have at least one cell
+        if (!hasDeletion(nowInSec))
+            return !BTree.isEmpty(btree);
+        return Iterables.any(cells(), cell -> cell.isLive(nowInSec));
     }
 
     public void apply(Consumer<ColumnData> function)
@@ -264,7 +286,7 @@ public class BTreeRow extends AbstractRow
 
     public Cell<?> getCell(ColumnMetadata c)
     {
-        assert !c.isComplex();
+        assert !c.isComplex(): String.format("Column %s.%s#%s", c.ksName, c.cfName, c.name);
         return (Cell<?>) BTree.<Object>find(btree, ColumnMetadata.asymmetricColumnDataComparator, c);
     }
 
@@ -329,7 +351,6 @@ public class BTreeRow extends AbstractRow
         if (!mayFilterColumns && !mayHaveShadowed && droppedColumns.isEmpty())
             return this;
 
-
         LivenessInfo newInfo = primaryKeyLivenessInfo;
         Deletion newDeletion = deletion;
         if (mayHaveShadowed)
@@ -351,7 +372,8 @@ public class BTreeRow extends AbstractRow
             if (!inclusionTester.test(column))
                 return null;
 
-            DroppedColumn dropped = droppedColumns.get(column.name.bytes);
+            // we check isEmpty here to avoid bytes.hashCode calculation if it is not needed
+            DroppedColumn dropped = droppedColumns.isEmpty() ? null : droppedColumns.get(column.name.bytes);
             if (column.isComplex())
                 return ((ComplexColumnData) cd).filter(filter, mayHaveShadowed ? activeDeletion : DeletionTime.LIVE, dropped, rowLiveness);
 
@@ -399,9 +421,11 @@ public class BTreeRow extends AbstractRow
 
     public boolean hasComplexDeletion()
     {
-        long result = accumulate((cd, v) -> ((ComplexColumnData) cd).complexDeletion().isLive() ? 0 : Cell.MAX_DELETION_TIME,
+        if (minLocalDeletionTime == Cell.MAX_DELETION_TIME || !hasComplex())
+            return false;
+        long result = accumulate((cd, v) -> ((ComplexColumnData) cd).complexDeletion().isLive() ? 0 : STOP_SENTINEL_VALUE,
                                  COLUMN_COMPARATOR, isStatic() ? FIRST_COMPLEX_STATIC : FIRST_COMPLEX_REGULAR, 0L);
-        return result == Cell.MAX_DELETION_TIME;
+        return result == STOP_SENTINEL_VALUE;
     }
 
     public Row markCounterLocalToBeCleared()
@@ -413,6 +437,11 @@ public class BTreeRow extends AbstractRow
     public boolean hasDeletion(long nowInSec)
     {
         return nowInSec >= minLocalDeletionTime;
+    }
+
+    public long minLocalDeletionTime()
+    {
+        return minLocalDeletionTime;
     }
 
     public boolean hasInvalidDeletions()
@@ -428,7 +457,7 @@ public class BTreeRow extends AbstractRow
      * Returns a copy of the row where all timestamps for live data have replaced by {@code newTimestamp} and
      * all deletion timestamp by {@code newTimestamp - 1}.
      *
-     * This exists for the Paxos path, see {@link PartitionUpdate#updateAllTimestamp} for additional details.
+     * This exists for the Paxos path, see {@link PartitionUpdate.Builder#updateAllTimestamp} for additional details.
      */
     public Row updateAllTimestamp(long newTimestamp)
     {
@@ -440,6 +469,18 @@ public class BTreeRow extends AbstractRow
                              : new Deletion(DeletionTime.build(newTimestamp - 1, deletion.time().localDeletionTime()), deletion.isShadowable());
 
         return transformAndFilter(newInfo, newDeletion, (cd) -> cd.updateAllTimestamp(newTimestamp));
+    }
+
+    @Override
+    public Row updateTimesAndPathsForAccord(@Nonnull Function<Cell, CellPath> cellToMaybeNewListPath, long newTimestamp, long newLocalDeletionTime)
+    {
+        LivenessInfo newInfo = primaryKeyLivenessInfo.isEmpty() ? primaryKeyLivenessInfo : primaryKeyLivenessInfo.withUpdatedTimestampAndLocalDeletionTime(newTimestamp, newLocalDeletionTime);
+        // If the deletion is shadowable and the row has a timestamp, we'll forced the deletion timestamp to be less than the row one, so we
+        // should get rid of said deletion.
+        Deletion newDeletion = deletion.isLive() || (deletion.isShadowable() && !primaryKeyLivenessInfo.isEmpty())
+                               ? Deletion.LIVE
+                               : new Deletion(DeletionTime.build(newTimestamp - 1, newLocalDeletionTime), deletion.isShadowable());
+        return transformAndFilter(newInfo, newDeletion, (cd) -> cd.updateTimesAndPathsForAccord(cellToMaybeNewListPath, newTimestamp, newLocalDeletionTime));
     }
 
     public Row withRowDeletion(DeletionTime newDeletion)
@@ -513,8 +554,8 @@ public class BTreeRow extends AbstractRow
     @Override
     public Row clone(Cloner cloner)
     {
-        Object[] tree = BTree.<ColumnData, ColumnData>transform(btree, c -> c.clone(cloner));
-        return BTreeRow.create(cloner.clone(clustering), primaryKeyLivenessInfo, deletion, tree);
+        Object[] tree = BTree.<ColumnData, Cloner,ColumnData>transform(btree, ColumnData::clone, cloner);
+        return BTreeRow.create(cloner.clone(clustering), primaryKeyLivenessInfo, deletion, tree, minLocalDeletionTime);
     }
 
     public int dataSize()
@@ -527,13 +568,25 @@ public class BTreeRow extends AbstractRow
     }
 
     @Override
+    public int liveDataSize(long nowInSec)
+    {
+        // Match Filter's replacement of expired row liveness with EMPTY before pager-side counting.
+        LivenessInfo liveLivenessInfo = primaryKeyLivenessInfo.isLive(nowInSec) ? primaryKeyLivenessInfo : LivenessInfo.EMPTY;
+        int dataSize = clustering.dataSize()
+                       + liveLivenessInfo.dataSize()
+                       + deletion.dataSize();
+
+        return Ints.checkedCast(accumulate((cd, v) -> v + cd.liveDataSize(nowInSec), dataSize));
+    }
+
+    @Override
     public long unsharedHeapSize()
     {
         long heapSize = EMPTY_SIZE
                         + clustering.unsharedHeapSize()
                         + primaryKeyLivenessInfo.unsharedHeapSize()
                         + deletion.unsharedHeapSize()
-                        + BTree.sizeOfStructureOnHeap(btree);
+                        + BTree.sizeOnHeapOf(btree);
 
         return accumulate((cd, v) -> v + cd.unsharedHeapSize(), heapSize);
     }
@@ -545,7 +598,7 @@ public class BTreeRow extends AbstractRow
                         + clustering.unsharedHeapSizeExcludingData()
                         + primaryKeyLivenessInfo.unsharedHeapSize()
                         + deletion.unsharedHeapSize()
-                        + BTree.sizeOfStructureOnHeap(btree);
+                        + BTree.sizeOnHeapOf(btree);
 
         return accumulate((cd, v) -> v + cd.unsharedHeapSizeExcludingData(), heapSize);
     }
@@ -558,6 +611,17 @@ public class BTreeRow extends AbstractRow
     public static Row.Builder unsortedBuilder()
     {
         return new Builder(false);
+    }
+
+    private static final TinyThreadLocalPool<Builder> POOL = new TinyThreadLocalPool<>();
+
+    public static Row.Builder pooledUnsortedBuilder() {
+        TinyThreadLocalPool.TinyPool<Builder> pool = POOL.get();
+        Builder builder = pool.poll();
+        if (builder == null)
+            builder = new Builder(false);
+        builder.pool = pool;
+        return builder;
     }
 
     // This is only used by PartitionUpdate.CounterMark but other uses should be avoided as much as possible as it breaks our general
@@ -603,14 +667,30 @@ public class BTreeRow extends AbstractRow
             {
                 if (rowDeletion == existing.deletion())
                 {
-                    updateBtree = BTree.transformAndFilter(updateBtree, reconciler::retain);
+                    // The existing row's deletion shadows part of the update. Filter those cells out of
+                    // the UPDATE (incoming) side, but do NOT record their removal: that data was never
+                    // owned by the memtable, so accounting its removal would drive the allocator's
+                    // ownership negative and crash the next flush (CASSANDRA-21469).
+                    updateBtree = BTree.transformAndFilter(updateBtree, reconciler::removeShadowed);
                 }
                 else
                 {
-                    existingBtree = BTree.transformAndFilter(existingBtree, reconciler::retain);
+                    // The update's deletion shadows part of the existing row. Those cells ARE owned by
+                    // the memtable, so record their removal via retain().
+                    Object[] retained = BTree.transformAndFilter(existingBtree, reconciler::retain);
+                    if (existingBtree != retained)
+                    {
+                        reconcileF.onAllocatedOnHeap(BTree.sizeOnHeapOf(retained) - BTree.sizeOnHeapOf(existingBtree));
+                        existingBtree = retained;
+                    }
                 }
             }
             Object[] tree = BTree.update(existingBtree, updateBtree, ColumnData.comparator, reconciler);
+            // BTree.update and the reconciler only account the column data (cells and column-tree nodes); the row's
+            // own LivenessInfo/Deletion are not. When they change (e.g. a row tombstone supersedes a live row) the
+            // new objects become memtable-owned and the old ones are released, so account that delta here.
+            reconcileF.onAllocatedOnHeap((livenessInfo.unsharedHeapSize() + rowDeletion.unsharedHeapSize())
+                                         - (existing.primaryKeyLivenessInfo().unsharedHeapSize() + existing.deletion().unsharedHeapSize()));
             return new BTreeRow(existing.clustering, livenessInfo, rowDeletion, tree, minDeletionTime(tree, livenessInfo, deletion));
         }
     }
@@ -815,8 +895,11 @@ public class BTreeRow extends AbstractRow
         private final boolean isSorted;
         private BTree.Builder<Cell<?>> cells_;
         private boolean hasComplex = false;
+        private long minCellDeletionTime = Cell.MAX_DELETION_TIME;
 
         // For complex column at index i of 'columns', we store at complexDeletions[i] its complex deletion.
+
+        private TinyThreadLocalPool.TinyPool<Builder> pool;
 
         protected Builder(boolean isSorted)
         {
@@ -842,6 +925,7 @@ public class BTreeRow extends AbstractRow
             cells_ = builder.cells_ == null ? null : builder.cells_.copy();
             isSorted = builder.isSorted;
             hasComplex = builder.hasComplex;
+            minCellDeletionTime = builder.minCellDeletionTime;
         }
 
         @Override
@@ -873,6 +957,12 @@ public class BTreeRow extends AbstractRow
             this.deletion = Deletion.LIVE;
             this.cells_.reuse();
             this.hasComplex = false;
+            this.minCellDeletionTime = Cell.MAX_DELETION_TIME;
+            if (pool != null)
+            {
+                pool.offer(this);
+                pool = null;
+            }
         }
 
         public void addPrimaryKeyLivenessInfo(LivenessInfo info)
@@ -900,12 +990,14 @@ public class BTreeRow extends AbstractRow
 
             getCells().add(cell);
             hasComplex |= cell.column.isComplex();
+            minCellDeletionTime = Math.min(minCellDeletionTime, minDeletionTime(cell));
         }
 
         public void addComplexDeletion(ColumnMetadata column, DeletionTime complexDeletion)
         {
             getCells().add(new ComplexColumnDeletion(column, complexDeletion));
             hasComplex = true;
+            minCellDeletionTime = Math.min(minCellDeletionTime, minDeletionTime(complexDeletion));
         }
 
         public Row build()
@@ -914,14 +1006,33 @@ public class BTreeRow extends AbstractRow
                 getCells().sort();
             // we can avoid resolving if we're sorted and have no complex values
             // (because we'll only have unique simple cells, which are already in their final condition)
-            if (!isSorted | hasComplex)
+            boolean resolved = !isSorted | hasComplex;
+            if (resolved)
                 getCells().resolve(CellResolver.instance);
             Object[] btree = getCells().build();
 
             if (deletion.isShadowedBy(primaryKeyLivenessInfo))
                 deletion = Deletion.LIVE;
 
-            long minDeletionTime = minDeletionTime(btree, primaryKeyLivenessInfo, deletion.time());
+            long minDeletionTime;
+            // Use the incrementally tracked min when it is guaranteed to be exact:
+            //  - !resolved: CellResolver did not run, so no cells were merged or shadowed.
+            //  - minCellDeletionTime == Cell.MAX_DELETION_TIME: no cell or complex deletion contributed
+            //    any deletion info, so reconciliation in CellResolver cannot have made the tracked min
+            //    pessimistic (every cell has localDeletionTime == NO_DELETION_TIME).
+            // Otherwise fall back to the exact O(N) computation, since reconciliation between expiring
+            // cells with equal timestamps may keep a cell whose localDeletionTime is larger than what
+            // we tracked.
+            if (!resolved || minCellDeletionTime == Cell.MAX_DELETION_TIME)
+            {
+                minDeletionTime = Math.min(minCellDeletionTime,
+                                           Math.min(minDeletionTime(primaryKeyLivenessInfo),
+                                                    minDeletionTime(deletion.time())));
+            }
+            else
+            {
+                minDeletionTime = minDeletionTime(btree, primaryKeyLivenessInfo, deletion.time());
+            }
             Row row = BTreeRow.create(clustering, primaryKeyLivenessInfo, deletion, btree, minDeletionTime);
             reset();
             return row;

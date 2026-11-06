@@ -23,9 +23,11 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.NavigableSet;
-import java.util.concurrent.TimeUnit;
 import java.util.Queue;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
+
+import javax.annotation.concurrent.NotThreadSafe;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -33,7 +35,6 @@ import org.slf4j.LoggerFactory;
 import org.apache.cassandra.concurrent.Stage;
 import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.ColumnFamilyStore;
-import org.apache.cassandra.db.Columns;
 import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.DeletionTime;
@@ -46,12 +47,13 @@ import org.apache.cassandra.db.filter.ClusteringIndexNamesFilter;
 import org.apache.cassandra.db.filter.DataLimits;
 import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.partitions.PartitionIterator;
-import org.apache.cassandra.db.partitions.PartitionIterators;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterators;
 import org.apache.cassandra.db.rows.EncodingStats;
+import org.apache.cassandra.db.rows.RangeTombstoneBoundMarker;
 import org.apache.cassandra.db.rows.RangeTombstoneMarker;
 import org.apache.cassandra.db.rows.Row;
+import org.apache.cassandra.db.rows.RowIterator;
 import org.apache.cassandra.db.rows.Rows;
 import org.apache.cassandra.db.rows.Unfiltered;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
@@ -71,6 +73,7 @@ import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.ClientWarn;
 import org.apache.cassandra.service.StorageProxy;
 import org.apache.cassandra.service.reads.repair.NoopReadRepair;
+import org.apache.cassandra.service.reads.repair.PartitionIteratorMergeListener;
 import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.utils.NoSpamLogger;
@@ -90,6 +93,7 @@ import org.apache.cassandra.utils.btree.BTreeSet;
  * @see <a href="https://issues.apache.org/jira/browse/CASSANDRA-15907">CASSANDRA-15907</a>
  * @see <a href="https://issues.apache.org/jira/browse/CASSANDRA-19018">CASSANDRA-19018</a>
  */
+@NotThreadSafe
 public class ReplicaFilteringProtection<E extends Endpoints<E>>
 {
     private static final Logger logger = LoggerFactory.getLogger(ReplicaFilteringProtection.class);
@@ -98,6 +102,7 @@ public class ReplicaFilteringProtection<E extends Endpoints<E>>
     private static final Function<UnfilteredRowIterator, EncodingStats> NULL_TO_NO_STATS =
         rowIterator -> rowIterator == null ? EncodingStats.NO_STATS : rowIterator.stats();
 
+    private final ReadCoordinator coordinator;
     private final Keyspace keyspace;
     private final ReadCommand command;
     private final ConsistencyLevel consistency;
@@ -105,11 +110,13 @@ public class ReplicaFilteringProtection<E extends Endpoints<E>>
     private final E sources;
     private final TableMetrics tableMetrics;
 
+    private final QueryMergeListener mergeListener;
+
     private final int cachedRowsWarnThreshold;
     private final int cachedRowsFailThreshold;
 
-    /** Tracks whether or not we've already hit the warning threshold while evaluating a partition. */
-    private boolean hitWarningThreshold = false;
+    /** Tracks whether or not we've already hit the failure threshold, which makes the warning redundant. */
+    private boolean hitFailureThreshold = false;
 
     private int currentRowsCached = 0; // tracks the current number of cached rows
     private int maxRowsCached = 0; // tracks the high watermark for the number of cached rows
@@ -119,7 +126,14 @@ public class ReplicaFilteringProtection<E extends Endpoints<E>>
      */
     private final List<Queue<PartitionBuilder>> originalPartitions;
 
-    ReplicaFilteringProtection(Keyspace keyspace,
+    /** Whether to consume entire partitions or not in {@link #queryProtectedPartitions}. */
+    private final boolean consumeEntirePartitions;
+
+    /** Tracks the current partitions when not consuming entire partitions in {@link #queryProtectedPartitions}. */
+    private RowIterator currentRowIterator = null;
+
+    ReplicaFilteringProtection(ReadCoordinator coordinator,
+                               Keyspace keyspace,
                                ReadCommand command,
                                ConsistencyLevel consistency,
                                Dispatcher.RequestTime requestTime,
@@ -127,8 +141,10 @@ public class ReplicaFilteringProtection<E extends Endpoints<E>>
                                int cachedRowsWarnThreshold,
                                int cachedRowsFailThreshold)
     {
+        this.coordinator = coordinator;
         this.keyspace = keyspace;
         this.command = command;
+        this.consumeEntirePartitions = command.limits().isUnlimited() || !command.isLimitedToOnePartition() || command.rowFilter().hasStaticExpression();
         this.consistency = consistency;
         this.requestTime = requestTime;
         this.sources = sources;
@@ -143,17 +159,19 @@ public class ReplicaFilteringProtection<E extends Endpoints<E>>
 
         this.cachedRowsWarnThreshold = cachedRowsWarnThreshold;
         this.cachedRowsFailThreshold = cachedRowsFailThreshold;
+
+        mergeListener = new QueryMergeListener();
     }
 
     private UnfilteredPartitionIterator executeReadCommand(ReadCommand cmd, Replica source, ReplicaPlan.Shared<EndpointsForToken, ReplicaPlan.ForTokenRead> replicaPlan)
     {
         @SuppressWarnings("unchecked")
         DataResolver<EndpointsForToken, ReplicaPlan.ForTokenRead> resolver =
-            new DataResolver<>(cmd, replicaPlan, (NoopReadRepair<EndpointsForToken, ReplicaPlan.ForTokenRead>) NoopReadRepair.instance, requestTime);
+            new DataResolver<>(coordinator, cmd, replicaPlan, (NoopReadRepair<EndpointsForToken, ReplicaPlan.ForTokenRead>) NoopReadRepair.instance, requestTime);
 
         ReadCallback<EndpointsForToken, ReplicaPlan.ForTokenRead> handler = new ReadCallback<>(resolver, cmd, replicaPlan, requestTime);
 
-        if (source.isSelf())
+        if (source.isSelf() && coordinator.localReadSupported())
         {
             Stage.READ.maybeExecuteImmediately(new StorageProxy.LocalReadRunnable(cmd, handler, requestTime));
         }
@@ -161,6 +179,7 @@ public class ReplicaFilteringProtection<E extends Endpoints<E>>
         {
             if (source.isTransient())
                 cmd = cmd.copyAsTransientQuery(source);
+            cmd = coordinator.maybeAllowOutOfRangeReads(cmd, consistency);
             MessagingService.instance().sendWithCallback(cmd.createMessage(false, requestTime), source.endpoint(), handler);
         }
 
@@ -168,6 +187,149 @@ public class ReplicaFilteringProtection<E extends Endpoints<E>>
         handler.awaitResults();
         assert resolver.getMessages().size() == 1;
         return resolver.getMessages().get(0).payload.makeIterator(command);
+    }
+
+    private class PartitionMergeListerner implements UnfilteredRowIterators.MergeListener
+    {
+        final DecoratedKey key;
+        final List<PartitionBuilder> builders = new ArrayList<>(sources.size());
+        final RegularAndStaticColumns columns;
+        final EncodingStats stats;
+        final boolean[] silentRowAt;
+        final boolean[] silentColumnAt;
+        Clustering<?> lastClustering;
+        
+        PartitionMergeListerner(DecoratedKey partitionKey, List<UnfilteredRowIterator> versions)
+        {
+            key = partitionKey;
+            columns = PartitionIteratorMergeListener.columns(versions);
+            stats = EncodingStats.merge(versions, NULL_TO_NO_STATS);
+
+            for (int i = 0; i < sources.size(); i++)
+                builders.add(i, new PartitionBuilder(partitionKey, sources.get(i), columns, stats));
+
+            silentRowAt = new boolean[builders.size()];
+            silentColumnAt = new boolean[builders.size()];
+        }
+
+        @Override
+        public void onMergedPartitionLevelDeletion(DeletionTime mergedDeletion, DeletionTime[] versions)
+        {
+            // cache the deletion time versions to be able to regenerate the original row iterator
+            for (int i = 0; i < versions.length; i++)
+                builders.get(i).setDeletionTime(versions[i]);
+        }
+
+        @Override
+        public void onMergedRows(Row merged, Row[] versions)
+        {
+            if (!merged.isStatic())
+                lastClustering = merged.clustering();
+
+            // Cache the row versions to be able to regenerate the original row iterator:
+            for (int i = 0; i < versions.length; i++)
+                builders.get(i).addRow(versions[i]);
+
+            // If all versions are empty, there's no divergence to resolve:
+            if (merged.isEmpty())
+                return;
+
+            Arrays.fill(silentRowAt, false);
+
+            // Mark replicas silent if they provide no data for the row:
+            for (int i = 0; i < versions.length; i++)
+                if (versions[i] == null || (merged.isStatic() && versions[i].isEmpty()))
+                    silentRowAt[i] = true;
+
+            // Even if there are no completely missing rows, replicas may still be silent about individual
+            // columns, so we need to check for divergence at the column level:
+            for (ColumnMetadata column : merged.isStatic() ? columns.statics : columns.regulars)
+            {
+                Arrays.fill(silentColumnAt, false);
+                boolean allSilent = true;
+
+                for (int i = 0; i < versions.length; i++)
+                {
+                    // If the version at this replica is null, we've already marked it as silent:
+                    if (versions[i] != null && versions[i].getColumnData(column) == null)
+                        silentColumnAt[i] = true;
+                    else
+                        allSilent = false;
+                }
+
+                for (int i = 0; i < versions.length; i++)
+                    // Mark the replica silent if it is silent about this column and there is actually 
+                    // divergence between the replicas. (i.e. If all replicas are silent for this 
+                    // column, there is nothing to fetch to complete the row anyway.)
+                    silentRowAt[i] |= silentColumnAt[i] && !allSilent;
+            }
+
+            for (int i = 0; i < silentRowAt.length; i++)
+                if (silentRowAt[i])
+                    builders.get(i).addToFetch(merged);
+        }
+
+        @Override
+        public void onMergedRangeTombstoneMarkers(RangeTombstoneMarker merged, RangeTombstoneMarker[] versions)
+        {
+            // cache the marker versions to be able to regenerate the original row iterator
+            for (int i = 0; i < versions.length; i++)
+                builders.get(i).addRangeTombstoneMarker(versions[i]);
+        }
+
+        @Override
+        public void close() {}
+
+        public void populate()
+        {
+            for (int i = 0; i < sources.size(); i++)
+            {
+                builders.get(i).closeOpenMarker(lastClustering);
+                originalPartitions.get(i).add(builders.get(i));
+            }
+        }
+    }
+
+    private class QueryMergeListener implements UnfilteredPartitionIterators.MergeListener
+    {
+        private PartitionMergeListerner currentListener;
+
+        @Override
+        public void close()
+        {
+            // If we hit the failure threshold before consuming a single partition, record the current rows cached.
+            maxRowsCached = Math.max(currentRowsCached, maxRowsCached);
+            tableMetrics.rfpRowsCachedPerQuery.update(maxRowsCached);
+
+            // The warning threshold is checked here, at the end of the query, so that the warning names the high
+            // watermark for the whole query, and so that one query produces at most one warning.
+            if (!hitFailureThreshold && maxRowsCached > cachedRowsWarnThreshold)
+            {
+                String message = String.format("Replica filtering protection has cached up to %d rows during query %s, " +
+                                               "which is over the warning threshold of %d rows defined by " +
+                                               "'cached_replica_rows_warn_threshold' in cassandra.yaml.",
+                                               maxRowsCached, command.toCQLString(), cachedRowsWarnThreshold);
+
+                ClientWarn.instance.warn(message);
+                oneMinuteLogger.warn(message);
+                Tracing.trace(message);
+            }
+        }
+
+        @Override
+        public UnfilteredRowIterators.MergeListener getRowMergeListener(DecoratedKey partitionKey, List<UnfilteredRowIterator> versions)
+        {
+            if (currentListener == null || !currentListener.key.equals(partitionKey))
+                currentListener = new PartitionMergeListerner(partitionKey, versions);
+
+            return currentListener;
+        }
+
+        public void populate()
+        {
+            if (currentListener != null)
+                currentListener.populate();
+        }
     }
 
     /**
@@ -178,151 +340,33 @@ public class ReplicaFilteringProtection<E extends Endpoints<E>>
      */
     UnfilteredPartitionIterators.MergeListener mergeController()
     {
-        return new UnfilteredPartitionIterators.MergeListener()
-        {
-            @Override
-            public void close()
-            {
-                // If we hit the failure threshold before consuming a single partition, record the current rows cached.
-                tableMetrics.rfpRowsCachedPerQuery.update(Math.max(currentRowsCached, maxRowsCached));
-            }
-
-            @Override
-            public UnfilteredRowIterators.MergeListener getRowMergeListener(DecoratedKey partitionKey, List<UnfilteredRowIterator> versions)
-            {
-                List<PartitionBuilder> builders = new ArrayList<>(sources.size());
-                RegularAndStaticColumns columns = columns(versions);
-                EncodingStats stats = EncodingStats.merge(versions, NULL_TO_NO_STATS);
-
-                for (int i = 0; i < sources.size(); i++)
-                    builders.add(i, new PartitionBuilder(partitionKey, sources.get(i), columns, stats));
-
-                boolean[] silentRowAt = new boolean[builders.size()];
-                boolean[] silentColumnAt = new boolean[builders.size()];
-
-                return new UnfilteredRowIterators.MergeListener()
-                {
-                    @Override
-                    public void onMergedPartitionLevelDeletion(DeletionTime mergedDeletion, DeletionTime[] versions)
-                    {
-                        // cache the deletion time versions to be able to regenerate the original row iterator
-                        for (int i = 0; i < versions.length; i++)
-                            builders.get(i).setDeletionTime(versions[i]);
-                    }
-
-                    @Override
-                    public void onMergedRows(Row merged, Row[] versions)
-                    {
-                        // Cache the row versions to be able to regenerate the original row iterator:
-                        for (int i = 0; i < versions.length; i++)
-                            builders.get(i).addRow(versions[i]);
-
-                        // If all versions are empty, there's no divergence to resolve:
-                        if (merged.isEmpty())
-                            return;
-
-                        Arrays.fill(silentRowAt, false);
-
-                        // Mark replicas silent if they provide no data for the row:
-                        for (int i = 0; i < versions.length; i++)
-                            if (versions[i] == null || (merged.isStatic() && versions[i].isEmpty()))
-                                silentRowAt[i] = true;
-
-                        // Even if there are no completely missing rows, replicas may still be silent about individual
-                        // columns, so we need to check for divergence at the column level:
-                        for (ColumnMetadata column : columns)
-                        {
-                            Arrays.fill(silentColumnAt, false);
-                            boolean allSilent = true;
-
-                            for (int i = 0; i < versions.length; i++)
-                            {
-                                // If the version at this replica is null, we've already marked it as silent:
-                                if (versions[i] != null && versions[i].getColumnData(column) == null)
-                                    silentColumnAt[i] = true;
-                                else
-                                    allSilent = false;
-                            }
-
-                            for (int i = 0; i < versions.length; i++)
-                                // Mark the replica silent if it is silent about this column and there is actually 
-                                // divergence between the replicas. (i.e. If all replicas are silent for this 
-                                // column, there is nothing to fetch to complete the row anyway.)
-                                silentRowAt[i] |= silentColumnAt[i] && !allSilent;
-                        }
-
-                        for (int i = 0; i < silentRowAt.length; i++)
-                            if (silentRowAt[i])
-                                builders.get(i).addToFetch(merged);
-                    }
-
-                    @Override
-                    public void onMergedRangeTombstoneMarkers(RangeTombstoneMarker merged, RangeTombstoneMarker[] versions)
-                    {
-                        // cache the marker versions to be able to regenerate the original row iterator
-                        for (int i = 0; i < versions.length; i++)
-                            builders.get(i).addRangeTombstoneMarker(versions[i]);
-                    }
-
-                    @Override
-                    public void close()
-                    {
-                        for (int i = 0; i < sources.size(); i++)
-                            originalPartitions.get(i).add(builders.get(i));
-                    }
-                };
-            }
-        };
+        return mergeListener;
     }
 
     private void incrementCachedRows()
     {
         currentRowsCached++;
 
+        // The failure threshold is checked on every increment, so that the query aborts as soon as it is crossed.
         if (currentRowsCached == cachedRowsFailThreshold + 1)
         {
-            String message = String.format("Replica filtering protection has cached over %d rows during query %s. " +
-                                           "(See 'cached_replica_rows_fail_threshold' in cassandra.yaml.)",
-                                           cachedRowsFailThreshold, command.toCQLString());
+            hitFailureThreshold = true;
+
+            String message = String.format("Replica filtering protection has cached %d rows during query %s, " +
+                                           "which is over the failure threshold of %d rows defined by " +
+                                           "'cached_replica_rows_fail_threshold' in cassandra.yaml.",
+                                           currentRowsCached, command.toCQLString(), cachedRowsFailThreshold);
 
             logger.error(message);
             Tracing.trace(message);
             throw new OverloadedException(message);
         }
-        else if (currentRowsCached == cachedRowsWarnThreshold + 1 && !hitWarningThreshold)
-        {
-            hitWarningThreshold = true;
-
-            String message = String.format("Replica filtering protection has cached over %d rows during query %s. " +
-                                           "(See 'cached_replica_rows_warn_threshold' in cassandra.yaml.)",
-                                           cachedRowsWarnThreshold, command.toCQLString());
-
-            ClientWarn.instance.warn(message);
-            oneMinuteLogger.warn(message);
-            Tracing.trace(message);
-        }
     }
 
     private void releaseCachedRows(int count)
     {
-        maxRowsCached = Math.max(maxRowsCached, currentRowsCached);
+        maxRowsCached = Math.max(currentRowsCached, maxRowsCached);
         currentRowsCached -= count;
-    }
-
-    private static RegularAndStaticColumns columns(List<UnfilteredRowIterator> versions)
-    {
-        Columns statics = Columns.NONE;
-        Columns regulars = Columns.NONE;
-        for (UnfilteredRowIterator iter : versions)
-        {
-            if (iter == null)
-                continue;
-
-            RegularAndStaticColumns cols = iter.columns();
-            statics = statics.mergeTo(cols.statics);
-            regulars = regulars.mergeTo(cols.regulars);
-        }
-        return new RegularAndStaticColumns(statics, regulars);
     }
 
     /**
@@ -346,16 +390,63 @@ public class ReplicaFilteringProtection<E extends Endpoints<E>>
             }
 
             @Override
-            public void close() { }
+            public void close()
+            {
+                if (currentRowIterator != null)
+                    currentRowIterator.close();
+            }
 
             @Override
             public boolean hasNext()
             {
                 // If there are no cached partition builders for this source, advance the first phase iterator, which
-                // will force the RFP merge listener to load at least the next protected partition.
+                // will force the RFP merge listener to load rows from the next protected partition.
                 if (partitions.isEmpty())
                 {
-                    PartitionIterators.consumeNext(merged);
+                    if (consumeEntirePartitions)
+                    {
+                        if (merged.hasNext())
+                        {
+                            try (RowIterator partition = merged.next())
+                            {
+                                while (partition.hasNext())
+                                    partition.next();
+
+                                mergeListener.populate();
+                            }
+                        }
+                    }
+                    else
+                    {
+                        if (currentRowIterator == null || !currentRowIterator.hasNext())
+                        {
+                            // If there is an iterator, it's done, so just close it.
+                            if (currentRowIterator != null)
+                            {
+                                currentRowIterator.close();
+                                currentRowIterator = null;
+                            }
+
+                            // Take the next filtered partition from the merged partition iterator.
+                            if (merged.hasNext())
+                                currentRowIterator = merged.next();
+                        }
+
+                        if (currentRowIterator != null)
+                        {
+                            // Bound each page by rows and bytes before short-read protection fetches more data.
+                            DataLimits.Counter counter = DataLimits.cqlLimits(command.limits().count())
+                                                                   .withBytesLimit(command.limits().bytes())
+                                                                   .newCounter(command.nowInSec(), true, false, command.metadata().enforceStrictLiveness());
+                            counter.applyToPartition(currentRowIterator.partitionKey(), currentRowIterator.staticRow());
+                            while (!counter.isDone() && currentRowIterator.hasNext())
+                                counter.applyToRow(currentRowIterator.next());
+
+                            // If we actually consumed a row, checkpoint to populate the builders.
+                            if (counter.rowsCounted() > 0)
+                                mergeListener.populate();
+                        }
+                    }
                 }
 
                 return !partitions.isEmpty();
@@ -381,6 +472,8 @@ public class ReplicaFilteringProtection<E extends Endpoints<E>>
         private DeletionTime deletionTime;
         private Row staticRow = Rows.EMPTY_STATIC_ROW;
         private final Queue<Unfiltered> contents = new ArrayDeque<>();
+        private DeletionTime openDeletion;
+        private RangeTombstoneMarker reopenMarker;
         private BTreeSet.Builder<Clustering<?>> toFetch;
         private int partitionRowsCached;
 
@@ -411,15 +504,52 @@ public class ReplicaFilteringProtection<E extends Endpoints<E>>
                 return;
 
             if (row.isStatic())
+            {
                 staticRow = row;
+            }
             else
+            {
+                addReopenMarker();
                 contents.add(row);
+            }
         }
 
         private void addRangeTombstoneMarker(RangeTombstoneMarker marker)
         {
-            if (marker != null)
-                contents.add(marker);
+            if (null == marker)
+                return;
+
+            boolean reversed = command.isReversed();
+            addReopenMarker();
+            openDeletion = marker.isOpen(reversed) ? marker.openDeletionTime(reversed) : null;
+            contents.add(marker);
+        }
+
+        /**
+         * Each page's protected partition must close the ranges it opens, as the next page is merged separately.
+         * Close an open range after the last row of the page, and reopen it before this replica's next item.
+         */
+        private void closeOpenMarker(Clustering<?> lastClustering)
+        {
+            if (null == openDeletion)
+                return;
+
+            assert null != lastClustering : "open deletion with no merged row to anchor the close bound at";
+
+            // A replica with nothing since the previous page still needs the range, to shadow other replicas' rows.
+            addReopenMarker();
+            boolean reversed = command.isReversed();
+            contents.add(RangeTombstoneBoundMarker.inclusiveClose(reversed, lastClustering, openDeletion));
+            reopenMarker = RangeTombstoneBoundMarker.exclusiveOpen(reversed, lastClustering, openDeletion);
+        }
+
+        private void addReopenMarker()
+        {
+            if (null == reopenMarker)
+                return;
+
+            contents.add(reopenMarker);
+            reopenMarker = null;
         }
 
         private void addToFetch(Row row)
@@ -427,12 +557,12 @@ public class ReplicaFilteringProtection<E extends Endpoints<E>>
             if (toFetch == null)
                 toFetch = BTreeSet.builder(command.metadata().comparator);
 
-            // Note that for static, we shouldn't add the clustering to the clustering set (the
-            // ClusteringIndexNamesFilter we'll build from this later does not expect it), but the fact
-            // we created a builder in the first place will act as a marker that the static row must be
-            // fetched, even if no other rows are added for this partition.
             if (row.isStatic())
-                unresolvedStatic = true;
+                // If there is an expression on a static column, the static row must be marked unresolved and the 
+                // partition fetched, as completing the static row could produce matches across the entire partition.
+                // The static row itself will still be retrieved and completed if there is any unresolved non-static 
+                // row, however, ensuring the latest static values are returned from the query.
+                unresolvedStatic = command.rowFilter().hasStaticExpression();
             else
                 toFetch.add(row.clustering());
         }
@@ -487,6 +617,8 @@ public class ReplicaFilteringProtection<E extends Endpoints<E>>
                 public void close()
                 {
                     releaseCachedRows(partitionRowsCached);
+                    toFetch = null;
+                    // TODO: the counters might not be accurate for the static row at this point?
                 }
 
                 @Override
@@ -538,14 +670,19 @@ public class ReplicaFilteringProtection<E extends Endpoints<E>>
             Tracing.trace("Requesting {} rows in partition {} from {} for replica filtering protection",
                           clusterings.size(), key, source);
 
-            // build the read command taking into account that we could be requesting only in the static row
-            DataLimits limits = clusterings.isEmpty() ? DataLimits.cqlLimits(1) : DataLimits.NONE;
-            ClusteringIndexFilter filter = unresolvedStatic ? command.clusteringIndexFilter(key) : new ClusteringIndexNamesFilter(clusterings, command.isReversed());
+            // If there is an unresolved static column, we must fetch the entire partition, as static column predicates
+            // may produce row matches across the entire partition. If there are only non-static rows to complete, we
+            // query the partition specifically for the corresponding cluterings by name. In either case, we do not
+            // provide a limit. (In the unresolved static case, we have no way of knowing how many stale rows we might
+            // read on a silent replica before finding a live one.)
+            ClusteringIndexFilter filter = unresolvedStatic ? command.clusteringIndexFilter(key)
+                                                            : new ClusteringIndexNamesFilter(clusterings, command.isReversed());
+
             SinglePartitionReadCommand cmd = SinglePartitionReadCommand.create(command.metadata(),
                                                                                command.nowInSec(),
                                                                                command.columnFilter(),
                                                                                RowFilter.none(),
-                                                                               limits,
+                                                                               DataLimits.NONE,
                                                                                key,
                                                                                filter);
 

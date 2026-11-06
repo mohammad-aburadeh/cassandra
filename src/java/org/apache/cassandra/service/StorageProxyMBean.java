@@ -21,7 +21,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
-
 public interface StorageProxyMBean
 {
     public long getTotalHints();
@@ -53,8 +52,20 @@ public interface StorageProxyMBean
     public Long getTruncateRpcTimeout();
     public void setTruncateRpcTimeout(Long timeoutInMillis);
 
+    public boolean getArtificialLatencyEnabled();
+    public void setArtificialLatencyEnabled(boolean enabled);
+    public String getArtificialLatencyVerbs();
+    public void setArtificialLatencyVerbs(String commaDelimitedVerbs);
+    public String getArtificialLatencies();
+    public void setArtificialLatencies(String latencies);
+    public boolean getAllowArtificialLatencyForAllConsistencyLevels();
+    public void setAllowArtificialLatencyForAllConsistencyLevels(boolean onlyPermitted);
+
     public void setNativeTransportMaxConcurrentConnections(Long nativeTransportMaxConcurrentConnections);
     public Long getNativeTransportMaxConcurrentConnections();
+
+    public void setNativeTransportMaxConcurrentConnectionsPerIp(Long nativeTransportMaxConcurrentConnections);
+    public Long getNativeTransportMaxConcurrentConnectionsPerIp();
 
     public void reloadTriggerClasses();
 

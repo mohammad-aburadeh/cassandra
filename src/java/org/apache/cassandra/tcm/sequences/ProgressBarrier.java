@@ -28,18 +28,19 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.function.Predicate;
 
+import com.codahale.metrics.Timer;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
+
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import com.codahale.metrics.Timer;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
-import org.apache.cassandra.exceptions.RequestFailureReason;
+import org.apache.cassandra.exceptions.RequestFailure;
 import org.apache.cassandra.locator.EndpointsForRange;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.Replica;
@@ -50,13 +51,23 @@ import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.net.RequestCallbackWithFailure;
 import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.schema.ReplicationParams;
+import org.apache.cassandra.service.RetryStrategy;
+import org.apache.cassandra.service.WaitStrategy;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.tcm.Retry;
 import org.apache.cassandra.tcm.membership.Directory;
 import org.apache.cassandra.tcm.membership.Location;
+import org.apache.cassandra.tcm.ownership.DataPlacement;
 import org.apache.cassandra.utils.Clock;
 import org.apache.cassandra.utils.concurrent.AsyncPromise;
+
+import static org.apache.cassandra.config.DatabaseDescriptor.getCmsDefaultRetryMaxTries;
+import static org.apache.cassandra.config.DatabaseDescriptor.getProgressBarrierBackoff;
+import static org.apache.cassandra.config.DatabaseDescriptor.getProgressBarrierDefaultConsistencyLevel;
+import static org.apache.cassandra.config.DatabaseDescriptor.getProgressBarrierMinConsistencyLevel;
+import static org.apache.cassandra.config.DatabaseDescriptor.getProgressBarrierTimeout;
+import static org.apache.cassandra.service.TimeoutStrategy.LatencySourceFactory.none;
 
 /**
  * ProgressBarrier is responsible for ensuring that epoch visibility plays together with quorum consistency.
@@ -73,10 +84,16 @@ import org.apache.cassandra.utils.concurrent.AsyncPromise;
 public class ProgressBarrier
 {
     private static final Logger logger = LoggerFactory.getLogger(ProgressBarrier.class);
-    private static final ConsistencyLevel MIN_CL = DatabaseDescriptor.getProgressBarrierMinConsistencyLevel();
-    private static final ConsistencyLevel DEFAULT_CL = DatabaseDescriptor.getProgressBarrierDefaultConsistencyLevel();
-    private static final long TIMEOUT_MILLIS = DatabaseDescriptor.getProgressBarrierTimeout(TimeUnit.MILLISECONDS);
-    private static final long BACKOFF_MILLIS = DatabaseDescriptor.getProgressBarrierBackoff(TimeUnit.MILLISECONDS);
+    private static final ConsistencyLevel MIN_CL = getProgressBarrierMinConsistencyLevel();
+    private static final ConsistencyLevel DEFAULT_CL = getProgressBarrierDefaultConsistencyLevel();
+    private static final long TIMEOUT_MILLIS = getProgressBarrierTimeout(TimeUnit.MILLISECONDS);
+    private static final long BACKOFF_MILLIS = getProgressBarrierBackoff(TimeUnit.MILLISECONDS);
+    private static final WaitStrategy WAIT_STRATEGY;
+    static
+    {
+        WAIT_STRATEGY = RetryStrategy.parse(BACKOFF_MILLIS + "ms" + "*attempts <=" + TIMEOUT_MILLIS + "ms,retries="
+                                            + getCmsDefaultRetryMaxTries(), none());
+    }
 
     public final Epoch waitFor;
     // Location of the affected node; used for LOCAL_QUORUM
@@ -154,8 +171,15 @@ public class ProgressBarrier
             Set<Range<Token>> ranges = e.getValue();
             for (Range<Token> range : ranges)
             {
-                EndpointsForRange writes = metadata.placements.get(params).writes.matchRange(range).get().filter(r -> filter.test(r.endpoint()));
-                EndpointsForRange reads = metadata.placements.get(params).reads.matchRange(range).get().filter(r -> filter.test(r.endpoint()));
+                DataPlacement placement = metadata.placement(params);
+                EndpointsForRange writes = placement.writes.matchRange(range).get().filter(r -> filter.test(r.endpoint()));
+                EndpointsForRange reads = placement.reads.matchRange(range).get().filter(r -> filter.test(r.endpoint()));
+                // Affected ranges can contain ranges which are the results of merging or splitting and may not exist
+                // as keys in the existing ReplicaGroups. As such, no replicas will be found for these ranges and so no
+                // WaitFor is necessary.
+                if (reads.isEmpty() && writes.isEmpty())
+                    continue;
+
                 reads.stream().map(Replica::endpoint).forEach(superset::add);
                 writes.stream().map(Replica::endpoint).forEach(superset::add);
 
@@ -195,11 +219,8 @@ public class ProgressBarrier
             requests.add(new WatermarkRequest(peer, messagingService, waitFor));
 
         long start = Clock.Global.nanoTime();
-        Retry.Deadline deadline = Retry.Deadline.after(TimeUnit.MILLISECONDS.toNanos(TIMEOUT_MILLIS),
-                                                      new Retry.Backoff(DatabaseDescriptor.getCmsDefaultRetryMaxTries(),
-                                                                        (int) BACKOFF_MILLIS,
-                                                                        TCMMetrics.instance.progressBarrierRetries));
-        while (!deadline.reachedMax())
+        Retry deadline = Retry.untilElapsed(TimeUnit.MILLISECONDS.toNanos(TIMEOUT_MILLIS), TCMMetrics.instance.progressBarrierRetries, WAIT_STRATEGY);
+        while (!deadline.hasExpired())
         {
             for (WatermarkRequest request : requests)
                 request.retry();
@@ -219,7 +240,8 @@ public class ProgressBarrier
             // No need to try processing until we collect enough nodes to pass all conditions
             if (collected.size() < maxWaitFor)
             {
-                deadline.maybeSleep();
+                if (!deadline.maybeSleep())
+                    break;
                 continue;
             }
 
@@ -544,10 +566,10 @@ public class ProgressBarrier
         }
 
         @Override
-        public void onFailure(InetAddressAndPort from, RequestFailureReason failureReason)
+        public void onFailure(InetAddressAndPort from, RequestFailure failure)
         {
-            logger.debug("Error response from {} with {}", from, failureReason);
-            condition.tryFailure(new TimeoutException(String.format("Watermark request did returned %s.", failureReason)));
+            logger.debug("Error response from {} with {}", from, failure);
+            condition.tryFailure(new TimeoutException(String.format("Watermark request did returned %s.", failure.reason)));
         }
 
         public void retry()

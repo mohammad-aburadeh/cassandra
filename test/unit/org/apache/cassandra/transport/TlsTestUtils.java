@@ -28,15 +28,16 @@ import java.util.Collections;
 import java.util.Map;
 import java.util.function.Consumer;
 import java.util.function.Function;
-import javax.net.ssl.SSLException;
 
-import com.google.common.collect.ImmutableMap;
+import javax.net.ssl.SSLException;
 
 import com.datastax.driver.core.PlainTextAuthProvider;
 import com.datastax.driver.core.RemoteEndpointAwareJdkSSLOptions;
 import com.datastax.driver.core.SSLOptions;
 import com.datastax.driver.core.Session;
 import com.datastax.driver.core.policies.LoadBalancingPolicy;
+import com.google.common.collect.ImmutableMap;
+
 import org.apache.cassandra.config.Config;
 import org.apache.cassandra.config.EncryptionOptions;
 import org.apache.cassandra.config.ParameterizedClass;
@@ -49,8 +50,8 @@ import org.apache.cassandra.security.ISslContextFactory;
 import org.apache.cassandra.utils.tls.CertificateBuilder;
 import org.apache.cassandra.utils.tls.CertificateBundle;
 
-import static org.apache.cassandra.auth.CassandraRoleManager.DEFAULT_SUPERUSER_NAME;
-import static org.apache.cassandra.auth.CassandraRoleManager.DEFAULT_SUPERUSER_PASSWORD;
+import static org.apache.cassandra.auth.PasswordDefaultRoleInitializer.DEFAULT_SUPERUSER_NAME;
+import static org.apache.cassandra.auth.PasswordDefaultRoleInitializer.DEFAULT_SUPERUSER_PASSWORD;
 
 public class TlsTestUtils
 {
@@ -58,16 +59,19 @@ public class TlsTestUtils
     public static String SERVER_KEYSTORE_PATH_PEM = "test/conf/cassandra_ssl_test.keystore.pem";
     public static String SERVER_KEYSTORE_PATH_UNENCRYPTED_PEM = "test/conf/cassandra_ssl_test.unencrypted_keystore.pem";
     public static String SERVER_KEYSTORE_PASSWORD = "cassandra";
+    public static String SERVER_KEYSTORE_PASSWORD_FILE = "test/conf/cassandra_ssl_test_keystore_passwordfile.txt";
 
     public static String SERVER_KEYSTORE_ENDPOINT_VERIFY_PATH = "test/conf/cassandra_ssl_test_endpoint_verify.keystore";
     public static String SERVER_KEYSTORE_ENDPOINT_VERIFY_PASSWORD = "cassandra";
 
     public static String SERVER_OUTBOUND_KEYSTORE_PATH = "test/conf/cassandra_ssl_test_outbound.keystore";
     public static String SERVER_OUTBOUND_KEYSTORE_PASSWORD = "cassandra";
+    public static String SERVER_OUTBOUND_KEYSTORE_PASSWORD_FILE = "test/conf/cassandra_ssl_test_outbound_keystore_password.txt";
 
     public static String SERVER_TRUSTSTORE_PATH = "test/conf/cassandra_ssl_test.truststore";
     public static String SERVER_TRUSTSTORE_PEM_PATH = "test/conf/cassandra_ssl_test.truststore.pem";
     public static String SERVER_TRUSTSTORE_PASSWORD = "cassandra";
+    public static String SERVER_TRUSTSTORE_PASSWORD_FILE = "test/conf/cassandra_ssl_test_truststore_passwordfile.txt";
 
     // To regenerate:
     // 1. generate keystore
@@ -83,17 +87,18 @@ public class TlsTestUtils
     public static String CLIENT_TRUSTSTORE_PATH = "test/conf/cassandra_ssl_test.truststore";
     public static String CLIENT_TRUSTSTORE_PASSWORD = "cassandra";
 
-    public static EncryptionOptions getClientEncryptionOptions()
+    public static EncryptionOptions.ClientEncryptionOptions getClientEncryptionOptions()
     {
-        return new EncryptionOptions(new EncryptionOptions()
+        return new EncryptionOptions.ClientEncryptionOptions(new EncryptionOptions.ClientEncryptionOptions.Builder()
                               .withEnabled(true)
-                              .withRequireClientAuth(EncryptionOptions.ClientAuth.OPTIONAL)
+                              .withRequireClientAuth(EncryptionOptions.ClientEncryptionOptions.ClientAuth.OPTIONAL)
                               .withOptional(true)
                               .withKeyStore(SERVER_KEYSTORE_PATH)
                               .withKeyStorePassword(SERVER_KEYSTORE_PASSWORD)
                               .withTrustStore(SERVER_TRUSTSTORE_PATH)
                               .withTrustStorePassword(SERVER_TRUSTSTORE_PASSWORD)
-                              .withRequireEndpointVerification(false));
+                              .withRequireEndpointVerification(false)
+                              .build());
     }
 
     public static void configureWithMutualTlsWithPasswordFallbackAuthenticator(Config config)
@@ -126,7 +131,7 @@ public class TlsTestUtils
     {
         return RemoteEndpointAwareJdkSSLOptions.builder()
                                                .withSSLContext(getClientSslContextFactory(provideClientCert)
-                                                               .createJSSESslContext(EncryptionOptions.ClientAuth.OPTIONAL))
+                                                               .createJSSESslContext(EncryptionOptions.ClientEncryptionOptions.ClientAuth.OPTIONAL))
                                                .build();
     }
 
@@ -136,7 +141,7 @@ public class TlsTestUtils
         {
             return RemoteEndpointAwareJdkSSLOptions.builder()
                                                    .withSSLContext(getClientSslContextFactory(keystorePath, truststorePath)
-                                                                   .createJSSESslContext(EncryptionOptions.ClientAuth.OPTIONAL))
+                                                                   .createJSSESslContext(EncryptionOptions.ClientEncryptionOptions.ClientAuth.OPTIONAL))
                                                    .build();
         }
         catch (SSLException e)
@@ -166,7 +171,7 @@ public class TlsTestUtils
             session.execute("CREATE ROLE cassandra_ssl_test WITH LOGIN = true");
             session.execute(String.format("ADD IDENTITY '%s' TO ROLE 'cassandra_ssl_test'", CLIENT_SPIFFE_IDENTITY));
             // GRANT select to cassandra_ssl_test to be able to query the system_views.clients virtual table
-            session.execute("GRANT SELECT ON ALL KEYSPACES to cassandra_ssl_test");
+            session.execute("GRANT SELECT ON system_views.clients to cassandra_ssl_test");
         }, sslOptions);
     }
 

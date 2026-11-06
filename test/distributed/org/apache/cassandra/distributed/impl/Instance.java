@@ -27,6 +27,7 @@ import java.nio.ByteBuffer;
 import java.nio.file.FileSystem;
 import java.nio.file.FileSystems;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
@@ -41,35 +42,43 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.LockSupport;
 import java.util.stream.Stream;
+
+import javax.annotation.Nullable;
 import javax.management.ListenerNotFoundException;
 import javax.management.Notification;
 import javax.management.NotificationListener;
 
 import com.google.common.annotations.VisibleForTesting;
+
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import io.netty.util.concurrent.GlobalEventExecutor;
+import accord.utils.Invariants;
+
 import org.apache.cassandra.Util;
 import org.apache.cassandra.audit.AuditLogManager;
 import org.apache.cassandra.auth.AuthCache;
 import org.apache.cassandra.batchlog.Batch;
 import org.apache.cassandra.batchlog.BatchlogManager;
-import org.apache.cassandra.concurrent.ExecutorFactory;
 import org.apache.cassandra.concurrent.ExecutorLocals;
 import org.apache.cassandra.concurrent.ExecutorPlus;
+import org.apache.cassandra.concurrent.ImmediateExecutor;
 import org.apache.cassandra.concurrent.NamedThreadFactory;
 import org.apache.cassandra.concurrent.ScheduledExecutors;
 import org.apache.cassandra.concurrent.SharedExecutorPool;
 import org.apache.cassandra.concurrent.Stage;
+import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.Config;
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.config.DurationSpec;
 import org.apache.cassandra.config.YamlConfigurationLoader;
 import org.apache.cassandra.cql3.CQLStatement;
 import org.apache.cassandra.cql3.QueryHandler;
 import org.apache.cassandra.cql3.QueryOptions;
 import org.apache.cassandra.cql3.QueryProcessor;
+import org.apache.cassandra.cql3.functions.JavaBasedUDFunction;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.SystemKeyspace;
@@ -101,7 +110,9 @@ import org.apache.cassandra.exceptions.StartupException;
 import org.apache.cassandra.gms.Gossiper;
 import org.apache.cassandra.hints.DTestSerializer;
 import org.apache.cassandra.hints.HintsService;
+import org.apache.cassandra.index.IndexStatusManager;
 import org.apache.cassandra.index.SecondaryIndexManager;
+import org.apache.cassandra.index.sasi.disk.PerSSTableIndexWriter;
 import org.apache.cassandra.io.IVersionedAsymmetricSerializer;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.indexsummary.IndexSummaryManager;
@@ -109,30 +120,35 @@ import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.io.util.File;
-import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.io.util.PathUtils;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.metrics.CassandraMetricsRegistry;
 import org.apache.cassandra.metrics.Sampler;
+import org.apache.cassandra.metrics.ThreadLocalMetrics;
+import org.apache.cassandra.net.ArtificialLatency;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.net.NoPayload;
 import org.apache.cassandra.net.Verb;
+import org.apache.cassandra.repair.autorepair.AutoRepair;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.service.ActiveRepairService;
 import org.apache.cassandra.service.CassandraDaemon;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.service.ClientWarn;
-import org.apache.cassandra.service.DefaultFSErrorHandler;
+import org.apache.cassandra.service.DiskErrorsHandlerService;
 import org.apache.cassandra.service.QueryState;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.service.StorageServiceMBean;
+import org.apache.cassandra.service.accord.AccordService;
+import org.apache.cassandra.service.accord.debug.AccordRemoteTracing;
 import org.apache.cassandra.service.paxos.PaxosRepair;
 import org.apache.cassandra.service.paxos.PaxosState;
 import org.apache.cassandra.service.paxos.uncommitted.UncommittedTableData;
 import org.apache.cassandra.service.reads.thresholds.CoordinatorWarnings;
 import org.apache.cassandra.service.snapshot.SnapshotManager;
+import org.apache.cassandra.service.writes.thresholds.CoordinatorWriteWarnings;
 import org.apache.cassandra.streaming.StreamManager;
 import org.apache.cassandra.streaming.StreamReceiveTask;
 import org.apache.cassandra.streaming.StreamTransferTask;
@@ -140,6 +156,7 @@ import org.apache.cassandra.streaming.async.NettyStreamingChannel;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.tcm.EpochAwareDebounce;
+import org.apache.cassandra.tcm.RegistrationStatus;
 import org.apache.cassandra.tcm.Startup;
 import org.apache.cassandra.tcm.membership.NodeId;
 import org.apache.cassandra.tcm.membership.NodeState;
@@ -159,9 +176,12 @@ import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.JVMStabilityInspector;
 import org.apache.cassandra.utils.Throwables;
 import org.apache.cassandra.utils.concurrent.Ref;
+import org.apache.cassandra.utils.concurrent.UncheckedInterruptedException;
 import org.apache.cassandra.utils.logging.LoggingSupportFactory;
 import org.apache.cassandra.utils.memory.BufferPools;
 import org.apache.cassandra.utils.progress.jmx.JMXBroadcastExecutor;
+
+import io.netty.util.concurrent.GlobalEventExecutor;
 
 import static java.util.concurrent.TimeUnit.MINUTES;
 import static org.apache.cassandra.concurrent.ExecutorFactory.Global.executorFactory;
@@ -178,10 +198,11 @@ import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.JMX;
 import static org.apache.cassandra.distributed.api.Feature.NATIVE_PROTOCOL;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
-import static org.apache.cassandra.distributed.impl.DistributedTestSnitch.fromCassandraInetAddressAndPort;
-import static org.apache.cassandra.distributed.impl.DistributedTestSnitch.toCassandraInetAddressAndPort;
+import static org.apache.cassandra.distributed.impl.TestEndpointCache.fromCassandraInetAddressAndPort;
+import static org.apache.cassandra.distributed.impl.TestEndpointCache.toCassandraInetAddressAndPort;
 import static org.apache.cassandra.net.Verb.BATCH_STORE_REQ;
 import static org.apache.cassandra.service.CassandraDaemon.logSystemInfo;
+import static org.apache.cassandra.utils.Clock.Global.nanoTime;
 
 /**
  * This class is instantiated on the relevant classloader, so its methods invoke the correct target classes automatically
@@ -194,6 +215,8 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
     private volatile boolean internodeMessagingStarted = false;
     private final AtomicLong startedAt = new AtomicLong();
     private IsolatedJmx isolatedJmx;
+    private static boolean RECEIVE_MESSAGES_ASYNC = false;
+    public static void setReceiveMessagesAsync(boolean v) {RECEIVE_MESSAGES_ASYNC = v; }
 
     /** @deprecated See CASSANDRA-17013 */
     @Deprecated(since = "4.1")
@@ -209,7 +232,12 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
 
     Instance(IInstanceConfig config, ClassLoader classLoader, FileSystem fileSystem, ShutdownExecutor shutdownExecutor)
     {
-        super("node" + config.num(), classLoader, executorFactory().pooled("isolatedExecutor", Integer.MAX_VALUE), shutdownExecutor);
+        super("node" + config.num(), classLoader, executorFactory().configurePooled("isolatedExecutor", Integer.MAX_VALUE)
+                                                                   // we report uncaught exceptions on node thread pools, but
+                                                                   // we never reported exceptions from this thread pool, and
+                                                                   // tests deliberately produce a lot so it would be a lot of
+                                                                   // work to whitelist the exceptions - volunteers welcome!
+                                                                   .withUncaughtExceptionHandler(JVMStabilityInspector::uncaughtException).build(), shutdownExecutor);
         this.config = config;
         if (fileSystem != null)
             File.unsafeSetFilesystem(fileSystem);
@@ -284,12 +312,14 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
     {
         ClientWarn.instance.captureWarnings();
         CoordinatorWarnings.init();
+        CoordinatorWriteWarnings.init();
         try
         {
             QueryHandler.Prepared prepared = QueryProcessor.prepareInternal(query);
             ResultMessage result = prepared.statement.executeLocally(QueryProcessor.internalQueryState(),
                                                                      QueryProcessor.makeInternalOptions(prepared.statement, args));
             CoordinatorWarnings.done();
+            CoordinatorWriteWarnings.done();
 
             if (result != null)
                 result.setWarnings(ClientWarn.instance.getWarnings());
@@ -298,11 +328,13 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
         catch (Exception | Error e)
         {
             CoordinatorWarnings.done();
+            CoordinatorWriteWarnings.done();
             throw e;
         }
         finally
         {
             CoordinatorWarnings.reset();
+            CoordinatorWriteWarnings.reset();
             ClientWarn.instance.resetWarnings();
         }
     }
@@ -349,7 +381,7 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
 
     protected void registerMockMessaging(ICluster<?> cluster)
     {
-        MessagingService.instance().outboundSink.add((message, to) -> {
+        MessagingService.instance().outboundSink.add((message, to, type) -> {
             if (!internodeMessagingStarted)
             {
                 inInstancelogger.debug("Dropping outbound message {} to {} as internode messaging has not been started yet",
@@ -380,22 +412,25 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
 
     protected void registerOutboundFilter(ICluster cluster)
     {
-        MessagingService.instance().outboundSink.add((message, to) -> {
+        MessagingService.instance().outboundSink.add((message, to, type) -> {
             if (isShutdown())
                 return false; // TODO: Simulator needs this to trigger a failure
-            IMessage serialzied = serializeMessage(message.from(), to, message);
             int fromNum = config.num(); // since this instance is sending the message, from will always be this instance
             IInstance toInstance = cluster.get(fromCassandraInetAddressAndPort(to));
             if (toInstance == null)
                 return true; // TODO: Simulator needs this to trigger a failure
+            if (!cluster.filters().hasInbound() && !cluster.filters().hasOutbound())
+                return true; // no filters... nothing to see here
             int toNum = toInstance.config().num();
+            IMessage serialzied = serializeMessage(message.from(), to, message);
             return cluster.filters().permitOutbound(fromNum, toNum, serialzied);
         });
     }
 
+    @Override
     public void uncaughtException(Thread thread, Throwable throwable)
     {
-        sync(JVMStabilityInspector::uncaughtException).accept(thread, throwable);
+        JVMStabilityInspector.uncaughtException(thread, throwable);
     }
 
     public static IMessage serializeMessage(InetAddressAndPort from, InetAddressAndPort to, Message<?> messageOut)
@@ -444,7 +479,7 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
             byte[] bytes = out.toByteArray();
             if (messageOut.serializedSize(toVersion) != bytes.length)
                 throw new AssertionError(String.format("Message serializedSize(%s) does not match what was written with serialize(out, %s) for verb %s and serializer %s; " +
-                                                       "expected %s, actual %s ", toVersion, toVersion, messageOut.verb(), Message.serializer.getClass(),
+                                                       "expected %s, actual %s ", toVersion, toVersion, messageOut.verb(), messageOut.verb().serializer().getClass(),
                                                        messageOut.serializedSize(toVersion), bytes.length));
             return new MessageImpl(messageOut.verb().id, bytes, messageOut.id(), toVersion, messageOut.expiresAtNanos(), fromCassandraInetAddressAndPort(from));
         }
@@ -503,7 +538,8 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
     @Override
     public void receiveMessage(IMessage message)
     {
-        sync(receiveMessageRunnable(message)).accept(false);
+        if (RECEIVE_MESSAGES_ASYNC) async(receiveMessageRunnable(message)).apply(false);
+        else sync(receiveMessageRunnable(message)).accept(false);
     }
 
     @Override
@@ -519,8 +555,9 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
         return runOnCaller -> {
             if (!internodeMessagingStarted)
             {
-                inInstancelogger.debug("Dropping inbound message {} to {} as internode messaging has not been started yet",
-                             message, config().broadcastAddress());
+                if (inInstancelogger != null)
+                    inInstancelogger.debug("Dropping inbound message {} to {} as internode messaging has not been started yet",
+                            message, config().broadcastAddress());
                 return;
             }
             if (message.version() > MessagingService.current_version)
@@ -536,6 +573,7 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
             TraceState state = Tracing.instance.initializeFromMessage(header);
             if (state != null)
                 state.trace("{} message received from {}", header.verb, header.from);
+            AccordRemoteTracing.traceOffWire(header);
 
             if (runOnCaller)
             {
@@ -553,6 +591,10 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
                     inInstancelogger.warn("Dropping message {} due to stage {} being shutdown", messageIn, header.verb.stage);
                     return;
                 }
+                // This can cause deadlocks when sending messages to self so use Stage.MISC.executor() just to have a
+                // place for it to run
+                if (executor == ImmediateExecutor.INSTANCE)
+                    executor = Stage.MISC.executor();
                 executor.execute(ExecutorLocals.create(state), () -> MessagingService.instance().inboundSink.accept(messageIn));
             }
         };
@@ -604,6 +646,18 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
         return Verb.fromId(verbId).stage.executor();
     }
 
+    @Nullable
+    private DurationSpec startupTimeout()
+    {
+        Object c = config.get(Constants.KEY_DTEST_STARTUP_TIMEOUT);
+        if (c == null) return null;
+        if (c instanceof String)
+            return new DurationSpec.LongNanosecondsBound((String) c);
+        if (c instanceof Number)
+            return new DurationSpec.LongNanosecondsBound(((Number) c).longValue());
+        throw new IllegalArgumentException("Key " + Constants.KEY_DTEST_STARTUP_TIMEOUT + " only allowed to have string/number values, but given " + c + ": " + c.getClass());
+    }
+
     @Override
     public void startup(ICluster cluster)
     {
@@ -613,7 +667,7 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
         // commit to extend the functionality of the @Shared annotation to app classes.
         assert startedAt.compareAndSet(0L, System.nanoTime()) : String.format("startedAt on instance %d expected to be 0, but was %d", config().num(), startedAt.get());
 
-        sync(() -> {
+        Future<?> result = async(() -> {
             inInstancelogger = LoggerFactory.getLogger(Instance.class);
             try
             {
@@ -622,7 +676,7 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
                 {
                     assert config.networkTopology().contains(config.broadcastAddress()) : String.format("Network topology %s doesn't contain the address %s",
                                                                                                         config.networkTopology(), config.broadcastAddress());
-                    DistributedTestSnitch.assign(config.networkTopology());
+                    DistributedTestInitialLocationProvider.assign(config.networkTopology());
                     CassandraDaemon.getInstanceForTesting().activate(false);
                     // TODO: filters won't work for the messages dispatched during startup
                     registerInboundFilter(cluster);
@@ -632,7 +686,7 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
                 {
                     partialStartup(cluster);
                 }
-                StorageService.instance.startSnapshotManager();
+                ArtificialLatency.touch();
             }
             catch (Throwable t)
             {
@@ -641,14 +695,40 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
                     throw (RuntimeException) t;
                 throw new RuntimeException(t);
             }
-        }).run();
+        }).call();
+        DurationSpec timeout = startupTimeout();
+        if (timeout == null)
+        {
+            waitOn(result);
+        }
+        else
+        {
+            try
+            {
+                result.get(timeout.quantity(), timeout.unit());
+            }
+            catch (InterruptedException e)
+            {
+                Thread.currentThread().interrupt();
+                throw new UncheckedInterruptedException(e);
+            }
+            catch (TimeoutException | ExecutionException e)
+            {
+                throw new RuntimeException(e);
+            }
+        }
 
         initialized = true;
     }
 
-    private synchronized void startJmx()
+    private synchronized void setupMbeanWrapper()
     {
         this.isolatedJmx = new IsolatedJmx(this, inInstancelogger);
+        this.isolatedJmx.setupMBeanWrapper();
+    }
+
+    private synchronized void startJmx()
+    {
         isolatedJmx.startJmx();
     }
 
@@ -690,9 +770,6 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
 
     protected void partialStartup(ICluster<?> cluster) throws IOException, NoSuchFieldException, IllegalAccessException, ExecutionException, InterruptedException, StartupException
     {
-        // org.apache.cassandra.distributed.impl.AbstractCluster.startup sets the exception handler for the thread
-        // so extract it to populate ExecutorFactory.Global
-        ExecutorFactory.Global.tryUnsafeSet(new ExecutorFactory.Default(Thread.currentThread().getContextClassLoader(), null, Thread.getDefaultUncaughtExceptionHandler()));
         if (config.has(GOSSIP))
         {
             // TODO: hacky
@@ -703,22 +780,28 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
             CONSISTENT_SIMULTANEOUS_MOVES_ALLOW.setBoolean(true);
         }
 
-        mkdirs();
-
         assert config.networkTopology().contains(config.broadcastAddress()) : String.format("Network topology %s doesn't contain the address %s",
                                                                                             config.networkTopology(), config.broadcastAddress());
-        DistributedTestSnitch.assign(config.networkTopology());
+        DistributedTestInitialLocationProvider.assign(config.networkTopology());
+        if (config.has(JMX))
+            setupMbeanWrapper();
+        DatabaseDescriptor.daemonInitialization();
         if (config.has(JMX))
             startJmx();
-        DatabaseDescriptor.daemonInitialization();
         LoggingSupportFactory.getLoggingSupport().onStartup();
         logSystemInfo(inInstancelogger);
+        Config.log(DatabaseDescriptor.getRawConfig());
 
-        FileUtils.setFSErrorHandler(new DefaultFSErrorHandler());
-        DatabaseDescriptor.createAllDirectories();
+        DiskErrorsHandlerService.configure();
         CassandraDaemon.getInstanceForTesting().migrateSystemDataIfNeeded();
 
         CommitLog.instance.start();
+
+        SnapshotManager.instance.start(false);
+        SnapshotManager.instance.clearExpiredSnapshots();
+        SnapshotManager.instance.clearEphemeralSnapshots();
+        SnapshotManager.instance.resumeSnapshotCleanup();
+
         CassandraDaemon.getInstanceForTesting().runStartupChecks();
 
         Keyspace.setInitialized(); // TODO: this seems to be superfluous by now
@@ -760,6 +843,9 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
         try
         {
             CommitLog.instance.recoverSegmentsOnDisk();
+            NodeId self = ClusterMetadata.current().myNodeId();
+            if (self != NodeId.UNREGISTERED)
+                AccordService.localStartup(self);
         }
         catch (IOException e)
         {
@@ -784,6 +870,8 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
 
         StorageService.instance.registerDaemon(CassandraDaemon.getInstanceForTesting());
 
+        awaitTurnToRegister(config.num());
+
         if (config.has(GOSSIP))
         {
             try
@@ -804,8 +892,17 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
         {
             Stream<?> peers = cluster.stream().filter(IInstance::isValid);
             Schema.instance.saveSystemKeyspace();
-            ClusterMetadataService.instance().processor().fetchLogAndWait();
+            int nodeId = config.num();
+
+            ClusterMetadataService cms = ClusterMetadataService.instance();
+            cms.processor().fetchLogAndWait();
             NodeId self = Register.maybeRegister();
+
+            RegistrationStatus.instance.onRegistration();
+            if (!AccordService.isSetupOrStarting())
+                AccordService.localStartup(self);
+            AccordService.distributedStartup();
+
             boolean joinRing = config.get(Constants.KEY_DTEST_JOIN_RING) == null || (boolean) config.get(Constants.KEY_DTEST_JOIN_RING);
             if (ClusterMetadata.current().directory.peerState(self) != NodeState.JOINED && joinRing)
             {
@@ -846,7 +943,30 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
         ActiveRepairService.instance().start();
         StreamManager.instance.start();
         PaxosState.startAutoRepairs();
+        StorageService.instance.doAutoRepairSetup();
         CassandraDaemon.getInstanceForTesting().completeSetup();
+    }
+
+    /**
+     * Block until the next NodeId the cluster will allocate is our instance number to improve debuggability
+     */
+    private static void awaitTurnToRegister(int nodeId) throws InterruptedException
+    {
+        Logger logger = LoggerFactory.getLogger(Instance.class);
+        ClusterMetadataService cms = ClusterMetadataService.instance();
+        cms.processor().fetchLogAndWait();
+        long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+        while (cms.metadata().myNodeId() == NodeId.UNREGISTERED && cms.metadata().directory.nextId < nodeId)
+        {
+            if (System.nanoTime() - deadlineNanos > 0)
+            {
+                logger.warn("Timed out waiting to register as NodeId {}; next id to allocate is {}. Registering anyway.",
+                            nodeId, cms.metadata().directory.nextId);
+                return;
+            }
+            Thread.sleep(10);
+            cms.processor().fetchLogAndWait();
+        }
     }
 
     @Override
@@ -855,15 +975,6 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
         sync(() ->
             StorageService.instance.doAuthSetup(false)
         ).run();
-    }
-
-    protected void mkdirs()
-    {
-        new File(config.getString("saved_caches_directory")).tryCreateDirectories();
-        new File(config.getString("hints_directory")).tryCreateDirectories();
-        new File(config.getString("commitlog_directory")).tryCreateDirectories();
-        for (String dir : (String[]) config.get("data_file_directories"))
-            new File(dir).tryCreateDirectories();
     }
 
     private Config loadConfig(IInstanceConfig overrides)
@@ -890,18 +1001,29 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
     {
         Future<?> future = async((ExecutorService executor) -> {
             Throwable error = null;
+            inInstancelogger.warn("Shutting down in thread {}", Thread.currentThread().getName());
+
+            error = parallelRun(error, executor, SnapshotManager.instance::close);
 
             CompactionManager.instance.forceShutdown();
 
             error = parallelRun(error, executor,
                     () -> StorageService.instance.setRpcReady(false),
+                    () -> StorageService.instance.setIsShutdownUnsafeForTests(true),
                     CassandraDaemon.getInstanceForTesting()::destroyClientTransports);
+
+            error = parallelRun(error, executor, StorageService.instance::runPreShutdownHooks);
 
             if (config.has(GOSSIP) || config.has(NETWORK))
             {
                 StorageService.instance.shutdownServer();
                 error = parallelRun(error, executor,
                                     () -> Gossiper.instance.stopShutdownAndWait(1L, MINUTES));
+            }
+            else
+            {
+                error = parallelRun(error, executor,
+                                    () -> Gossiper.instance.shutdownAndWait(1L, MINUTES));
             }
 
             error = parallelRun(error, executor, StorageService.instance::disableAutoCompaction);
@@ -922,6 +1044,19 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
                         throw e;
                 }
             };
+            error = parallelRun(error, executor,
+                    // If an index build completes as shutting down, setIndexBuild may trigger
+                    // a CFS.forceBlockingFlush
+                    () -> SecondaryIndexManager.shutdownAndWait(1L, MINUTES)
+            );
+
+            error = parallelRun(error, executor, () -> {
+                if (AccordService.isSetupOrStarting())
+                    AccordService.unsafeInstance().shutdownAndWait(1L, MINUTES);
+            });
+
+            // AutoRepair must stop before ActiveRepairService and commit log, else its repairs may block on writing to system tables
+            error = parallelRun(error, executor, () -> AutoRepair.instance.shutdownBlocking(1L, MINUTES));
 
             error = parallelRun(error, executor,
                                 shutdownBatchlogAndHints,
@@ -932,7 +1067,6 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
                                 () -> StreamReceiveTask.shutdownAndWait(1L, MINUTES),
                                 () -> StreamTransferTask.shutdownAndWait(1L, MINUTES),
                                 () -> StreamManager.instance.stop(),
-                                () -> SecondaryIndexManager.shutdownAndWait(1L, MINUTES),
                                 () -> IndexSummaryManager.instance.shutdownAndWait(1L, MINUTES),
                                 () -> ColumnFamilyStore.shutdownExecutorsAndWait(1L, MINUTES),
                                 () -> BufferPools.shutdownLocalCleaner(1L, MINUTES),
@@ -945,7 +1079,12 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
                                 () -> shutdownAndWait(Collections.singletonList(ActiveRepairService.repairCommandExecutor())),
                                 () -> ActiveRepairService.instance().shutdownNowAndWait(1L, MINUTES),
                                 () -> EpochAwareDebounce.instance.close(),
-                                () -> SnapshotManager.shutdownAndWait(1L, MINUTES)
+                                SnapshotManager.instance::close,
+                                () -> IndexStatusManager.instance.shutdownAndWait(1L, MINUTES),
+                                DiskErrorsHandlerService::close,
+                                () -> ThreadLocalMetrics.shutdownCleaner(1L, MINUTES),
+                                () -> JavaBasedUDFunction.shutdownAndWait(1L, MINUTES),
+                                () -> PerSSTableIndexWriter.shutdownAndWait(1L, MINUTES)
             );
 
             internodeMessagingStarted = false;
@@ -953,13 +1092,28 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
             error = parallelRun(error, executor, () -> ScheduledExecutors.shutdownNowAndWait(1L, MINUTES));
             error = parallelRun(error, executor,
                                 // can only shutdown message once, so if the test shutsdown an instance, then ignore the failure
-                                (IgnoreThrowingRunnable) () -> MessagingService.instance().shutdown(1L, MINUTES, shutdownMessagingGracefully, config.has(NETWORK))
+                                // NOTE: the executors must be shut down even if NETWORK is not enabled, as SocketFactory
+                                // and its event loop group are always created, and streaming uses the executor even with mocked networking
+                                (IgnoreThrowingRunnable) () -> MessagingService.instance().shutdown(1L, MINUTES, shutdownMessagingGracefully, true)
             );
             error = parallelRun(error, executor,
-                                () -> { if (config.has(NETWORK)) { try { GlobalEventExecutor.INSTANCE.awaitInactivity(1L, MINUTES); } catch (IllegalStateException ignore) {} } },
+                                // as with the socket factory above, GlobalEventExecutor is created (and its non-daemon
+                                // thread started) whether or not NETWORK is enabled
+                                () -> { try { GlobalEventExecutor.INSTANCE.awaitInactivity(1L, MINUTES); } catch (IllegalStateException ignore) {} },
                                 () -> Stage.shutdownAndWait(1L, MINUTES),
                                 () -> SharedExecutorPool.SHARED.shutdownAndWait(1L, MINUTES)
             );
+
+            // must come after the memtable flush writers (ColumnFamilyStore.shutdownExecutorsAndWait) and the stages
+            // have terminated: it is a vector index build, i.e. a flush, that creates the pool's workers, so shutting
+            // it down while a flush can still run just means a fresh worker afterwards
+            error = parallelRun(error, executor, () -> shutdownJVectorPhysicalCoreExecutor(1L, MINUTES));
+
+            // ScheduledExecutors shuts down after MessagingService, as MessagingService may issue tasks to it and
+            // before CommitLog, as any thread calling executeInternal could wait indefinitely
+            // on commitlog allocator (e.g. SSTableReader tidier on non-periodic calling
+            // SystemKeyspace.clearSSTableReadMeter)
+            error = parallelRun(error, executor, () -> ScheduledExecutors.shutdownNowAndWait(1L, MINUTES));
 
             // CommitLog must shut down after Stage, or threads from the latter may attempt to use the former.
             // (ex. A Mutation stage thread may attempt to add a mutation to the CommitLog.)
@@ -993,6 +1147,9 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
             try
             {
                 future.get();
+                List<Thread> alive = awaitInstanceThreadsExit(Thread.currentThread().getThreadGroup(), 10, TimeUnit.SECONDS);
+                Invariants.expect(alive.isEmpty() || CassandraRelevantProperties.DTEST_IGNORE_SHUTDOWN_THREADCOUNT.getBoolean(),
+                                  "Instance %d did not terminate %d of its threads: %s", config.num(), alive.size(), describe(alive));
                 return null;
             }
             finally
@@ -1002,6 +1159,86 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
                 //withThreadLeakCheck();
             }
         });
+    }
+
+    /**
+     * The names of the supplied threads, each with its stack, so that a leak report says enough to fix the leak.
+     */
+    private static String describe(List<Thread> threads)
+    {
+        StringBuilder sb = new StringBuilder();
+        for (Thread thread : threads)
+        {
+            sb.append("\n  ").append(thread.getName()).append(" (group ")
+              .append(thread.getThreadGroup() == null ? "null" : thread.getThreadGroup().getName()).append(')');
+            for (StackTraceElement ste : thread.getStackTrace())
+                sb.append("\n\tat ").append(ste);
+        }
+        return sb.toString();
+    }
+
+    // excludes the calling group's threads, and includes all other threads of the group's parents
+    // parameter is expected to be the isolatedExecutor group, which is a direct child of the instance's group
+    private List<Thread> awaitInstanceThreadsExit(ThreadGroup group, long timeout, TimeUnit unit)
+    {
+        ThreadGroup parent = group.getParent();
+        Thread[] threads = new Thread[parent.activeCount() + 16];
+        long deadline = System.nanoTime() + unit.toNanos(timeout);
+        int count;
+        while (true)
+        {
+            int inCount = parent.enumerate(threads, true);
+            while (inCount == threads.length)
+            {
+                threads = new Thread[inCount * 2];
+                inCount = parent.enumerate(threads, true);
+            }
+
+            count = 0;
+            for (int i = 0 ; i < inCount ; ++i)
+            {
+                Thread thread = threads[i];
+                if (thread.getThreadGroup() == group || !thread.isAlive())
+                    continue;
+
+                threads[count++] = thread;
+            }
+
+            if (count == 0)
+                return Collections.emptyList();
+
+            if (nanoTime() - deadline >= 0)
+                break;
+
+            LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(10));
+        }
+
+        return Arrays.asList(Arrays.copyOf(threads, count));
+    }
+
+    /**
+     * {@code PhysicalCoreExecutor} in jvector starts a singleton {@link java.util.concurrent.ForkJoinPool}
+     * without exposing a shutdown method. Use reflection to terminate it here to prevent classloader leak.
+     */
+    private void shutdownJVectorPhysicalCoreExecutor(long timeout, TimeUnit unit) throws InterruptedException, TimeoutException
+    {
+        Object pool;
+        try
+        {
+            Class<?> clazz = classLoader.loadClass("io.github.jbellis.jvector.util.PhysicalCoreExecutor");
+            Object singleton = clazz.getField("instance").get(null);
+            java.lang.reflect.Field poolField = clazz.getDeclaredField("pool");
+            poolField.setAccessible(true);
+            pool = poolField.get(singleton);
+        }
+        catch (Throwable t)
+        {
+            // jvector is not on the classpath, or its internals have changed; nothing we can do from here
+            if (inInstancelogger != null)
+                inInstancelogger.warn("Unable to shut down jvector's PhysicalCoreExecutor", t);
+            return;
+        }
+        ExecutorUtils.shutdownNowAndWait(timeout, unit, pool);
     }
 
     private void withThreadLeakCheck()
@@ -1126,7 +1363,7 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
 
         public DTestNodeTool(boolean withNotifications, Output output)
         {
-            super(new InternalNodeProbeFactory(withNotifications), output);
+            super(new InternalNodeProbeFactory(withNotifications, output), output);
             internalNodeProbe = new InternalNodeProbe(withNotifications);
             storageProxy = internalNodeProbe.getStorageService();
             storageProxy.addNotificationListener(notifications, null, null);
@@ -1219,6 +1456,11 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
                 }
             }));
         }
+        // This is not used code, but it is here for when you run in a debugger...
+        // When shutdown gets blocked we need to be able to trace down which future is blocked, so this idx
+        // helps map the location... the reason we can't leverage here is the timeout logic is higher up, so
+        // 'idx' really only helps out in a debugger...
+        int idx = 0;
         for (Future<Throwable> future : results)
         {
             try
@@ -1231,6 +1473,7 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
             {
                 accumulate = Throwables.merge(accumulate, t);
             }
+            idx++;
         }
         return accumulate;
     }

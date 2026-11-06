@@ -32,7 +32,7 @@ import org.slf4j.LoggerFactory;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.exceptions.ReadTimeoutException;
-import org.apache.cassandra.exceptions.RequestFailureReason;
+import org.apache.cassandra.exceptions.RequestFailure;
 import org.apache.cassandra.locator.EndpointsForRange;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.Replica;
@@ -64,13 +64,19 @@ public class PaxosBackedProcessor extends AbstractLocalProcessor
     }
 
     @Override
+    protected boolean acceptCommit(ClusterMetadata metadata)
+    {
+        return metadata.isCMSMember();
+    }
+
+    @Override
     protected boolean tryCommitOne(Entry.Id entryId, Transformation transform, Epoch previousEpoch, Epoch nextEpoch)
     {
         return tryCommit(entryId, transform, previousEpoch, nextEpoch);
     }
 
     @Override
-    public ClusterMetadata fetchLogAndWait(Epoch waitFor, Retry.Deadline retryPolicy)
+    public ClusterMetadata fetchLogAndWait(Epoch waitFor, Retry retryPolicy)
     {
         ClusterMetadata metadata = log.waitForHighestConsecutive();
 
@@ -106,7 +112,7 @@ public class PaxosBackedProcessor extends AbstractLocalProcessor
         for (Replica peer : replicas)
             requests.add(new FetchLogRequest(peer, MessagingService.instance(), metadata.epoch));
 
-        while (!retryPolicy.reachedMax())
+        while (!retryPolicy.hasExpired() && !log.isClosed())
         {
             Iterator<FetchLogRequest> iter = requests.iterator();
             boolean hasRequestToSelf = false;
@@ -136,7 +142,7 @@ public class PaxosBackedProcessor extends AbstractLocalProcessor
             while (iter.hasNext())
             {
                 FetchLogRequest request = iter.next();
-                if (request.condition.awaitUninterruptibly(Math.max(0, nextTimeout - Clock.Global.nanoTime()), TimeUnit.NANOSECONDS) &&
+                if (request.condition.awaitThrowUncheckedOnInterrupt(Math.max(0, nextTimeout - Clock.Global.nanoTime()), TimeUnit.NANOSECONDS) &&
                     request.condition.isSuccess())
                 {
                     collected.add(request.to.endpoint());
@@ -153,7 +159,8 @@ public class PaxosBackedProcessor extends AbstractLocalProcessor
 
             if (collected.size() < blockFor)
             {
-                retryPolicy.maybeSleep();
+                if (!retryPolicy.maybeSleep())
+                    break;
                 continue;
             }
 
@@ -202,16 +209,25 @@ public class PaxosBackedProcessor extends AbstractLocalProcessor
         }
 
         @Override
-        public void onFailure(InetAddressAndPort from, RequestFailureReason failureReason)
+        public void onFailure(InetAddressAndPort from, RequestFailure failure)
         {
-            logger.debug("Error response from {} with {}", from, failureReason);
-            condition.tryFailure(new TimeoutException(failureReason.toString()));
+            logger.debug("Error response from {} with {}", from, failure.reason);
+            condition.tryFailure(new TimeoutException(failure.reason.toString()));
         }
 
         public void retry()
         {
             condition = new AsyncPromise<>();
             messagingService.sendWithCallback(Message.out(Verb.TCM_FETCH_CMS_LOG_REQ, request), to.endpoint(), this);
+        }
+
+        @Override
+        public String toString()
+        {
+            return "FetchLogRequest{" +
+                   "to=" + to.endpoint() +
+                   ", request=" + request +
+                   '}';
         }
     }
 

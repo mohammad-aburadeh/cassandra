@@ -28,7 +28,10 @@ import java.util.stream.StreamSupport;
 
 import javax.annotation.Nullable;
 
-import com.google.common.collect.*;
+import com.google.common.collect.ImmutableCollection;
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.Iterables;
 
 import org.apache.cassandra.db.marshal.UserType;
 import org.apache.cassandra.io.util.DataInputPlus;
@@ -66,6 +69,11 @@ public final class Views implements Iterable<ViewMetadata>
     public static Views none()
     {
         return NONE;
+    }
+
+    public static Views of(Iterable<ViewMetadata> views)
+    {
+        return builder().put(views).build();
     }
 
     public Iterator<ViewMetadata> iterator()
@@ -232,7 +240,7 @@ public final class Views implements Iterable<ViewMetadata>
         return ViewsDiff.diff(before, after);
     }
 
-    static final class ViewsDiff extends Diff<Views, ViewMetadata>
+    public static final class ViewsDiff extends Diff<Views, ViewMetadata>
     {
         private static final ViewsDiff NONE = new ViewsDiff(Views.none(), Views.none(), ImmutableList.of());
 

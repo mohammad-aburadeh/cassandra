@@ -19,9 +19,18 @@ package org.apache.cassandra.db;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
-import java.util.*;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collection;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
 
 import com.google.common.collect.ImmutableList;
+
+import accord.utils.Invariants;
 
 import org.apache.cassandra.db.filter.ColumnFilter;
 import org.apache.cassandra.db.marshal.AbstractType;
@@ -39,6 +48,7 @@ import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.serializers.AbstractTypeSerializer;
 import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.cassandra.utils.btree.BTree;
 
 public class SerializationHeader
 {
@@ -47,19 +57,32 @@ public class SerializationHeader
     private final boolean isForSSTable;
 
     private final AbstractType<?> keyType;
-    private final List<AbstractType<?>> clusteringTypes;
+    private final AbstractType<?>[] clusteringTypes;
 
     private final RegularAndStaticColumns columns;
     private final EncodingStats stats;
 
     private final Map<ByteBuffer, AbstractType<?>> typeMap;
 
+    private final boolean columnsMayChanged;
+
     private SerializationHeader(boolean isForSSTable,
                                 AbstractType<?> keyType,
-                                List<AbstractType<?>> clusteringTypes,
+                                AbstractType<?>[] clusteringTypes,
                                 RegularAndStaticColumns columns,
                                 EncodingStats stats,
                                 Map<ByteBuffer, AbstractType<?>> typeMap)
+    {
+        this(isForSSTable, keyType, clusteringTypes, columns, stats, typeMap, true);
+    }
+
+    private SerializationHeader(boolean isForSSTable,
+                                AbstractType<?> keyType,
+                                AbstractType<?>[] clusteringTypes,
+                                RegularAndStaticColumns columns,
+                                EncodingStats stats,
+                                Map<ByteBuffer, AbstractType<?>> typeMap,
+                                boolean columnsMayChanged)
     {
         this.isForSSTable = isForSSTable;
         this.keyType = keyType;
@@ -67,6 +90,7 @@ public class SerializationHeader
         this.columns = columns;
         this.stats = stats;
         this.typeMap = typeMap;
+        this.columnsMayChanged = columnsMayChanged;
     }
 
     public static SerializationHeader makeWithoutStats(TableMetadata metadata)
@@ -112,6 +136,21 @@ public class SerializationHeader
     public SerializationHeader(boolean isForSSTable,
                                TableMetadata metadata,
                                RegularAndStaticColumns columns,
+                               EncodingStats stats,
+                               boolean columnsMayChanged)
+    {
+        this(isForSSTable,
+             metadata.partitionKeyType,
+             metadata.comparator.subtypes(),
+             columns,
+             stats,
+             null,
+             columnsMayChanged);
+    }
+
+    public SerializationHeader(boolean isForSSTable,
+                               TableMetadata metadata,
+                               RegularAndStaticColumns columns,
                                EncodingStats stats)
     {
         this(isForSSTable,
@@ -119,7 +158,8 @@ public class SerializationHeader
              metadata.comparator.subtypes(),
              columns,
              stats,
-             null);
+             null,
+             true);
     }
 
     public RegularAndStaticColumns columns()
@@ -137,6 +177,11 @@ public class SerializationHeader
         return isForSSTable;
     }
 
+    public boolean columnsMayChanged()
+    {
+        return columnsMayChanged;
+    }
+
     public EncodingStats stats()
     {
         return stats;
@@ -147,7 +192,8 @@ public class SerializationHeader
         return keyType;
     }
 
-    public List<AbstractType<?>> clusteringTypes()
+    /** Shared with {@link ClusteringComparator#subtypes()}, or owned when deserialized; must not be mutated. */
+    public AbstractType<?>[] clusteringTypes()
     {
         return clusteringTypes;
     }
@@ -205,6 +251,14 @@ public class SerializationHeader
         return DeletionTime.build(markedAt, localDeletionTime);
     }
 
+    public void readDeletionTime(DataInputPlus in, DeletionTime.ReusableDeletionTime reuse) throws IOException
+    {
+        long markedAt = readTimestamp(in);
+        long localDeletionTime = readLocalDeletionTime(in);
+        reuse.reset(markedAt, localDeletionTime);
+    }
+
+
     public long timestampSerializedSize(long timestamp)
     {
         return TypeSizes.sizeofUnsignedVInt(timestamp - stats.minTimestamp);
@@ -261,7 +315,7 @@ public class SerializationHeader
     @Override
     public String toString()
     {
-        return String.format("SerializationHeader[key=%s, cks=%s, columns=%s, stats=%s, typeMap=%s]", keyType, clusteringTypes, columns, stats, typeMap);
+        return String.format("SerializationHeader[key=%s, cks=%s, columns=%s, stats=%s, typeMap=%s]", keyType, Arrays.toString(clusteringTypes), columns, stats, typeMap);
     }
 
     /**
@@ -271,13 +325,13 @@ public class SerializationHeader
     public static class Component extends MetadataComponent
     {
         private final AbstractType<?> keyType;
-        private final List<AbstractType<?>> clusteringTypes;
+        private final AbstractType<?>[] clusteringTypes;
         private final Map<ByteBuffer, AbstractType<?>> staticColumns;
         private final Map<ByteBuffer, AbstractType<?>> regularColumns;
         private final EncodingStats stats;
 
         private Component(AbstractType<?> keyType,
-                          List<AbstractType<?>> clusteringTypes,
+                          AbstractType<?>[] clusteringTypes,
                           Map<ByteBuffer, AbstractType<?>> staticColumns,
                           Map<ByteBuffer, AbstractType<?>> regularColumns,
                           EncodingStats stats)
@@ -297,6 +351,7 @@ public class SerializationHeader
         public SerializationHeader toHeader(TableMetadata metadata) throws UnknownColumnException
         {
             Map<ByteBuffer, AbstractType<?>> typeMap = new HashMap<>(staticColumns.size() + regularColumns.size());
+            boolean hasTypeMismatch = false;
 
             RegularAndStaticColumns.Builder builder = RegularAndStaticColumns.builder();
             for (Map<ByteBuffer, AbstractType<?>> map : ImmutableList.of(staticColumns, regularColumns))
@@ -305,9 +360,10 @@ public class SerializationHeader
                 for (Map.Entry<ByteBuffer, AbstractType<?>> e : map.entrySet())
                 {
                     ByteBuffer name = e.getKey();
-                    AbstractType<?> other = typeMap.put(name, e.getValue());
-                    if (other != null && !other.equals(e.getValue()))
-                        throw new IllegalStateException("Column " + name + " occurs as both regular and static with types " + other + "and " + e.getValue());
+                    AbstractType<?> diskType = e.getValue();
+                    AbstractType<?> other = typeMap.put(name, diskType);
+                    if (other != null && !other.equals(diskType))
+                        throw new IllegalStateException("Column " + name + " occurs as both regular and static with types " + other + "and " + diskType);
 
                     ColumnMetadata column = metadata.getColumn(name);
                     if (column == null || column.isStatic() != isStatic)
@@ -324,11 +380,15 @@ public class SerializationHeader
                         if (column == null)
                             throw new UnknownColumnException("Unknown column " + UTF8Type.instance.getString(name) + " during deserialization");
                     }
+                    if (!diskType.equals(column.type))
+                        hasTypeMismatch = true;
                     builder.add(column);
                 }
             }
 
-            return new SerializationHeader(true, keyType, clusteringTypes, builder.build(), stats, typeMap);
+            // if all on-disk types match the current schema then we can use
+            // fast column.type path on every cell read instead of doing a map lookup.
+            return new SerializationHeader(true, keyType, clusteringTypes, builder.build(), stats, hasTypeMismatch ? typeMap : null);
         }
 
         @Override
@@ -339,7 +399,7 @@ public class SerializationHeader
 
             Component that = (Component)o;
             return Objects.equals(this.keyType, that.keyType)
-                && Objects.equals(this.clusteringTypes, that.clusteringTypes)
+                && Arrays.equals(this.clusteringTypes, that.clusteringTypes)
                 && Objects.equals(this.staticColumns, that.staticColumns)
                 && Objects.equals(this.regularColumns, that.regularColumns)
                 && Objects.equals(this.stats, that.stats);
@@ -348,14 +408,14 @@ public class SerializationHeader
         @Override
         public int hashCode()
         {
-            return Objects.hash(keyType, clusteringTypes, staticColumns, regularColumns, stats);
+            return 31 * Objects.hash(keyType, staticColumns, regularColumns, stats) + Arrays.hashCode(clusteringTypes);
         }
 
         @Override
         public String toString()
         {
             return String.format("SerializationHeader.Component[key=%s, cks=%s, statics=%s, regulars=%s, stats=%s]",
-                                 keyType, clusteringTypes, staticColumns, regularColumns, stats);
+                                 keyType, Arrays.toString(clusteringTypes), staticColumns, regularColumns, stats);
         }
 
         public AbstractType<?> getKeyType()
@@ -363,7 +423,8 @@ public class SerializationHeader
             return keyType;
         }
 
-        public List<AbstractType<?>> getClusteringTypes()
+        /** Shared, as in {@link SerializationHeader#clusteringTypes()}; must not be mutated. */
+        public AbstractType<?>[] getClusteringTypes()
         {
             return clusteringTypes;
         }
@@ -381,6 +442,97 @@ public class SerializationHeader
         public EncodingStats getEncodingStats()
         {
             return stats;
+        }
+    }
+
+    public interface ParameterizedSerializer<P>
+    {
+        SerializationHeader deserialize(DataInputPlus in, TableMetadata metadata, boolean hasStatic, P param) throws IOException;
+        void serialize(DataOutputPlus out, SerializationHeader header, boolean hasStatic, P param) throws IOException;
+        long serializedSize(SerializationHeader header, boolean hasStatic, P param);
+    }
+
+    public static class StableHeaderSerializer implements ParameterizedSerializer<Object>
+    {
+        public static StableHeaderSerializer STABLE = new StableHeaderSerializer();
+
+        @Override
+        public SerializationHeader deserialize(DataInputPlus in, TableMetadata metadata, boolean hasStatic, Object param) throws IOException
+        {
+            int count = in.readUnsignedVInt32();
+            boolean isStatic = true;
+            Columns staticColumns = Columns.NONE, regularColumns = Columns.NONE;
+            try (BTree.FastBuilder<ColumnMetadata> builder = BTree.fastBuilder())
+            {
+                while (count-- > 0)
+                {
+                    ColumnMetadata next = metadata.getColumnById(in.readUnsignedVInt32());
+                    if (isStatic != next.isStatic())
+                    {
+                        Invariants.require(isStatic);
+                        if (!builder.isEmpty())
+                        {
+                            staticColumns = Columns.from(builder);
+                            if (count > 0)
+                                builder.reset();
+                        }
+                        isStatic = false;
+                    }
+                    builder.add(next);
+                }
+                Columns columns = Columns.from(builder);
+                if (isStatic) staticColumns = columns;
+                else regularColumns = columns;
+            }
+            RegularAndStaticColumns columns = new RegularAndStaticColumns(staticColumns, regularColumns);
+            EncodingStats stats = EncodingStats.serializer.deserialize(in);
+            return new SerializationHeader(false, metadata, columns, stats);
+        }
+
+        @Override
+        public void serialize(DataOutputPlus out, SerializationHeader header, boolean hasStatic, Object param) throws IOException
+        {
+            out.writeUnsignedVInt32(header.columns.size());
+            for (ColumnMetadata c : header.columns.statics)
+                out.writeUnsignedVInt32(c.uniqueId);
+            for (ColumnMetadata c : header.columns.regulars)
+                out.writeUnsignedVInt32(c.uniqueId);
+            EncodingStats.serializer.serialize(header.stats, out);
+        }
+
+        @Override
+        public long serializedSize(SerializationHeader header, boolean hasStatic, Object param)
+        {
+            long size = TypeSizes.sizeofUnsignedVInt(header.columns.size());
+            for (ColumnMetadata c : header.columns.statics)
+                size += TypeSizes.sizeofUnsignedVInt(c.uniqueId);
+            for (ColumnMetadata c : header.columns.regulars)
+                size += TypeSizes.sizeofUnsignedVInt(c.uniqueId);
+            size += EncodingStats.serializer.serializedSize(header.stats);
+            return size;
+        }
+    }
+
+    public static class MessagingHeaderSerializer implements ParameterizedSerializer<ColumnFilter>
+    {
+        public static MessagingHeaderSerializer MESSAGING = new MessagingHeaderSerializer();
+
+        @Override
+        public SerializationHeader deserialize(DataInputPlus in, TableMetadata metadata, boolean hasStatic, ColumnFilter param) throws IOException
+        {
+            return serializer.deserializeForMessaging(in, metadata, param, hasStatic);
+        }
+
+        @Override
+        public void serialize(DataOutputPlus out, SerializationHeader header, boolean hasStatic, ColumnFilter param) throws IOException
+        {
+            serializer.serializeForMessaging(header, param, out, hasStatic);
+        }
+
+        @Override
+        public long serializedSize(SerializationHeader header, boolean hasStatic, ColumnFilter param)
+        {
+            return serializer.serializedSizeForMessaging(header, param, hasStatic);
         }
     }
 
@@ -411,7 +563,7 @@ public class SerializationHeader
             EncodingStats stats = EncodingStats.serializer.deserialize(in);
 
             AbstractType<?> keyType = metadata.partitionKeyType;
-            List<AbstractType<?>> clusteringTypes = metadata.comparator.subtypes();
+            AbstractType<?>[] clusteringTypes = metadata.comparator.subtypes();
 
             Columns statics, regulars;
             if (selection == null)
@@ -453,7 +605,7 @@ public class SerializationHeader
             EncodingStats.serializer.serialize(header.stats, out);
 
             typeSerializer.serialize(header.keyType, out);
-            typeSerializer.serializeList(header.clusteringTypes, out);
+            typeSerializer.serializeArray(header.clusteringTypes, out);
 
             writeColumnsWithTypes(header.staticColumns, out);
             writeColumnsWithTypes(header.regularColumns, out);
@@ -465,7 +617,7 @@ public class SerializationHeader
             EncodingStats stats = EncodingStats.serializer.deserialize(in);
 
             AbstractType<?> keyType = typeSerializer.deserialize(in);
-            List<AbstractType<?>> clusteringTypes = typeSerializer.deserializeList(in);
+            AbstractType<?>[] clusteringTypes = typeSerializer.deserializeArray(in);
 
             Map<ByteBuffer, AbstractType<?>> staticColumns = readColumnsWithType(in);
             Map<ByteBuffer, AbstractType<?>> regularColumns = readColumnsWithType(in);
@@ -479,7 +631,7 @@ public class SerializationHeader
             int size = EncodingStats.serializer.serializedSize(header.stats);
 
             size += typeSerializer.serializedSize(header.keyType);
-            size += typeSerializer.serializedListSize(header.clusteringTypes);
+            size += typeSerializer.serializedArraySize(header.clusteringTypes);
 
             size += sizeofColumnsWithTypes(header.staticColumns);
             size += sizeofColumnsWithTypes(header.regularColumns);

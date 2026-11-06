@@ -28,6 +28,7 @@ import java.util.List;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.AbstractIterator;
 import com.google.common.collect.Iterators;
+
 import org.apache.commons.lang3.StringUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -157,7 +158,7 @@ public class TokenRingUtils
     public static Collection<Range<Token>> getPrimaryRangeForEndpointWithinDC(String keyspace, InetAddressAndPort referenceEndpoint)
     {
         ClusterMetadata metadata = ClusterMetadata.current();
-        String localDC = DatabaseDescriptor.getEndpointSnitch().getDatacenter(referenceEndpoint);
+        String localDC = DatabaseDescriptor.getLocator().location(referenceEndpoint).datacenter;
         Collection<InetAddressAndPort> localDcNodes = metadata.directory.datacenterEndpoints(localDC);
         AbstractReplicationStrategy strategy = Keyspace.open(keyspace).getReplicationStrategy();
 

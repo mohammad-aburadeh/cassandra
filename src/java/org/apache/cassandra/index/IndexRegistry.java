@@ -33,13 +33,21 @@ import javax.annotation.Nullable;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.Operator;
-import org.apache.cassandra.db.*;
+import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.db.DecoratedKey;
+import org.apache.cassandra.db.Keyspace;
+import org.apache.cassandra.db.ReadCommand;
+import org.apache.cassandra.db.RegularAndStaticColumns;
+import org.apache.cassandra.db.WriteContext;
+import org.apache.cassandra.db.filter.IndexHints;
 import org.apache.cassandra.db.filter.RowFilter;
-import org.apache.cassandra.db.lifecycle.LifecycleNewTracker;
+import org.apache.cassandra.db.lifecycle.ILifecycleTransaction;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.BytesType;
 import org.apache.cassandra.db.memtable.Memtable;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
+import org.apache.cassandra.db.virtual.VirtualKeyspaceRegistry;
+import org.apache.cassandra.db.virtual.VirtualTable;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.transactions.IndexTransaction;
 import org.apache.cassandra.io.sstable.Component;
@@ -94,7 +102,13 @@ public interface IndexRegistry extends Iterable<Index>
         }
 
         @Override
-        public Optional<Index> getBestIndexFor(RowFilter.Expression expression)
+        public Index getIndexByName(String indexName)
+        {
+            return null;
+        }
+
+        @Override
+        public Optional<Index> getBestIndexFor(RowFilter.Expression expression, IndexHints indexHints)
         {
             return Optional.empty();
         }
@@ -250,7 +264,7 @@ public interface IndexRegistry extends Iterable<Index>
 
             @Nullable
             @Override
-            public SSTableFlushObserver getFlushObserver(Descriptor descriptor, LifecycleNewTracker tracker, TableMetadata tableMetadata)
+            public SSTableFlushObserver getFlushObserver(Descriptor descriptor, ILifecycleTransaction txn, TableMetadata tableMetadata)
             {
                 return null;
             }
@@ -279,6 +293,12 @@ public interface IndexRegistry extends Iterable<Index>
         }
 
         @Override
+        public Index getIndexByName(String indexName)
+        {
+            return index;
+        }
+
+        @Override
         public Collection<Index> listIndexes()
         {
             return Collections.singletonList(index);
@@ -291,7 +311,7 @@ public interface IndexRegistry extends Iterable<Index>
         }
 
         @Override
-        public Optional<Index> getBestIndexFor(RowFilter.Expression expression)
+        public Optional<Index> getBestIndexFor(RowFilter.Expression expression, IndexHints indexHints)
         {
             return Optional.empty();
         }
@@ -314,6 +334,10 @@ public interface IndexRegistry extends Iterable<Index>
     Collection<Index.Group> listIndexGroups();
 
     Index getIndex(IndexMetadata indexMetadata);
+
+    @Nullable
+    Index getIndexByName(String indexName);
+
     Collection<Index> listIndexes();
 
     @Override
@@ -322,7 +346,12 @@ public interface IndexRegistry extends Iterable<Index>
         return listIndexes().iterator();
     }
 
-    Optional<Index> getBestIndexFor(RowFilter.Expression expression);
+    Optional<Index> getBestIndexFor(RowFilter.Expression expression, IndexHints hints);
+
+    default boolean supportsMultipleIndexExpressions()
+    {
+        return false;
+    }
 
     /**
      * Called at write time to ensure that values present in the update
@@ -347,6 +376,13 @@ public interface IndexRegistry extends Iterable<Index>
         if (!DatabaseDescriptor.isDaemonInitialized())
             return NON_DAEMON;
 
-        return table.isVirtual() ? EMPTY : Keyspace.openAndGetStore(table).indexManager;
+        if (!table.isVirtual())
+            return Keyspace.openAndGetStore(table).indexManager;
+
+        VirtualTable vtable = VirtualKeyspaceRegistry.instance.getTableNullable(table.id);
+        if (vtable == null)
+            return EMPTY;
+
+        return vtable.indexes();
     }
 }

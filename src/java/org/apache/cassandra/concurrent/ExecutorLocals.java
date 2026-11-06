@@ -18,11 +18,12 @@
 
 package org.apache.cassandra.concurrent;
 
-import io.netty.util.concurrent.FastThreadLocal;
 import org.apache.cassandra.service.ClientWarn;
 import org.apache.cassandra.tracing.TraceState;
 import org.apache.cassandra.utils.Closeable;
 import org.apache.cassandra.utils.WithResources;
+
+import io.netty.util.concurrent.FastThreadLocal;
 
 /*
  * This class only knows about Tracing and ClientWarn, so if any different executor locals are added, it must be
@@ -32,7 +33,7 @@ import org.apache.cassandra.utils.WithResources;
  */
 public class ExecutorLocals implements WithResources, Closeable
 {
-    private static final ExecutorLocals none = new ExecutorLocals(null, null);
+    private static final ExecutorLocals none = new ExecutorLocals(null, null, false);
     private static final FastThreadLocal<ExecutorLocals> locals = new FastThreadLocal<ExecutorLocals>()
     {
         @Override
@@ -44,20 +45,48 @@ public class ExecutorLocals implements WithResources, Closeable
 
     public static class Impl
     {
-        protected static void set(TraceState traceState, ClientWarn.State clientWarnState)
+        @SuppressWarnings("resource")
+        protected static void set(TraceState traceState, ClientWarn.State clientWarnState, boolean eligibleForArtificialLatency)
         {
-            if (traceState == null && clientWarnState == null) locals.set(none);
-            else locals.set(new ExecutorLocals(traceState, clientWarnState));
+            if (traceState == null && clientWarnState == null && !eligibleForArtificialLatency) setLocal(none);
+            else setLocal(new ExecutorLocals(traceState, clientWarnState, eligibleForArtificialLatency));
         }
     }
 
     public final TraceState traceState;
     public final ClientWarn.State clientWarnState;
+    public final boolean eligibleForArtificialLatency;
 
-    protected ExecutorLocals(TraceState traceState, ClientWarn.State clientWarnState)
+    protected ExecutorLocals(TraceState traceState, ClientWarn.State clientWarnState, boolean eligibleForArtificialLatency)
     {
         this.traceState = traceState;
         this.clientWarnState = clientWarnState;
+        this.eligibleForArtificialLatency = eligibleForArtificialLatency;
+    }
+
+    private static void setLocal(ExecutorLocals executorLocals)
+    {
+        Thread currentThread = Thread.currentThread();
+        if (currentThread instanceof CassandraThread)
+            ((CassandraThread) currentThread).setExecutorLocals(executorLocals);
+        else
+            locals.set(executorLocals);
+    }
+
+    private ExecutorLocals replace()
+    {
+        Thread currentThread = Thread.currentThread();
+        if (currentThread instanceof CassandraThread)
+        {
+            return ((CassandraThread) currentThread).replaceExecutorLocals(this);
+        }
+        else
+        {
+            ExecutorLocals old = locals.get();
+            if (old != this)
+                locals.set(this);
+            return old;
+        }
     }
 
     /**
@@ -65,7 +94,16 @@ public class ExecutorLocals implements WithResources, Closeable
      */
     public static ExecutorLocals current()
     {
-        return locals.get();
+        Thread currentThread = Thread.currentThread();
+        if (currentThread instanceof CassandraThread)
+            return ((CassandraThread) currentThread).getExecutorLocals();
+        else
+            return locals.get();
+    }
+
+    public static ExecutorLocals none()
+    {
+        return none;
     }
 
     /**
@@ -80,28 +118,25 @@ public class ExecutorLocals implements WithResources, Closeable
 
     public static ExecutorLocals create(TraceState traceState)
     {
-        ExecutorLocals current = locals.get();
-        return current.traceState == traceState ? current : new ExecutorLocals(traceState, current.clientWarnState);
+        ExecutorLocals current = current();
+        return current.traceState == traceState ? current : new ExecutorLocals(traceState, current.clientWarnState, current.eligibleForArtificialLatency);
     }
 
     public static void clear()
     {
-        locals.set(none);
+        setLocal(none);
     }
 
     /**
      * Overwrite current locals, and return the previous ones
      */
-    public Closeable get()
+    public ExecutorLocals get()
     {
-        ExecutorLocals old = current();
-        if (old != this)
-            locals.set(this);
-        return old;
+        return replace();
     }
 
     public void close()
     {
-        locals.set(this);
+        setLocal(this);
     }
 }

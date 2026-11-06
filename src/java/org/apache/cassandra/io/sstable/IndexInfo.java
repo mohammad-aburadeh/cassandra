@@ -19,7 +19,6 @@
 package org.apache.cassandra.io.sstable;
 
 import java.io.IOException;
-import java.util.List;
 
 import org.apache.cassandra.db.ClusteringPrefix;
 import org.apache.cassandra.db.DeletionTime;
@@ -31,6 +30,7 @@ import org.apache.cassandra.io.sstable.format.Version;
 import org.apache.cassandra.io.sstable.format.big.RowIndexEntry;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
+import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.ObjectSizes;
 
 /**
@@ -87,6 +87,17 @@ public class IndexInfo
         return new IndexInfo.Serializer(version, header.clusteringTypes());
     }
 
+    public String toString(TableMetadata metadata)
+    {
+        return "IndexInfo{" +
+               "offset=" + offset +
+               ", width=" + width +
+               ", firstName=" + firstName.toString(metadata) +
+               ", lastName=" + lastName.toString(metadata) +
+               ", endOpenMarker=" + endOpenMarker +
+               '}';
+    }
+
     public static class Serializer implements ISerializer<IndexInfo>
     {
         // This is the default index size that we use to delta-encode width when serializing so we get better vint-encoding.
@@ -96,9 +107,9 @@ public class IndexInfo
         public static final long WIDTH_BASE = 64 * 1024;
 
         private final Version version;
-        private final List<AbstractType<?>> clusteringTypes;
+        private final AbstractType<?>[] clusteringTypes;
 
-        public Serializer(Version version, List<AbstractType<?>> clusteringTypes)
+        public Serializer(Version version, AbstractType<?>[] clusteringTypes)
         {
             this.version = version;
             this.clusteringTypes = clusteringTypes;

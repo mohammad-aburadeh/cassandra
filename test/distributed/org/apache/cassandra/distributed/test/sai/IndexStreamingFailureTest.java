@@ -20,11 +20,14 @@ package org.apache.cassandra.distributed.test.sai;
 
 import java.io.IOException;
 
-import org.junit.Test;
-
 import net.bytebuddy.ByteBuddy;
 import net.bytebuddy.dynamic.loading.ClassLoadingStrategy;
 import net.bytebuddy.implementation.MethodDelegation;
+
+import org.apache.lucene.index.CorruptIndexException;
+import org.apache.lucene.store.IndexInput;
+import org.junit.Test;
+
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
@@ -34,8 +37,6 @@ import org.apache.cassandra.index.sai.disk.format.IndexDescriptor;
 import org.apache.cassandra.index.sai.disk.v1.SAICodecUtils;
 import org.apache.cassandra.index.sai.disk.v1.segment.SegmentBuilder;
 import org.apache.cassandra.index.sai.disk.v1.segment.SegmentMetadata;
-import org.apache.lucene.index.CorruptIndexException;
-import org.apache.lucene.store.IndexInput;
 
 import static net.bytebuddy.matcher.ElementMatchers.named;
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
@@ -51,7 +52,7 @@ public class IndexStreamingFailureTest extends TestBaseImpl
     public void testAvailabilityAfterFailedNonEntireFileStreaming() throws Exception
     {
         try (Cluster cluster = init(Cluster.build(2).withConfig(c -> c.with(NETWORK, GOSSIP))
-                                                    .withInstanceInitializer((classLoader, threadGroup, num, generation) -> {
+                                                    .addInstanceInitializer((classLoader, threadGroup, num, generation) -> {
                                                         // We only want to install the error on node 2 the first time it
                                                         // is started.
                                                         if (num == 2 && generation == 0)
@@ -68,7 +69,7 @@ public class IndexStreamingFailureTest extends TestBaseImpl
     public void testAvailabilityAfterFailedEntireFileStreaming() throws Exception
     {
         try (Cluster cluster = init(Cluster.build(2).withConfig(c -> c.with(NETWORK, GOSSIP))
-                                           .withInstanceInitializer((classLoader, threadGroup, num, generation) -> {
+                                           .addInstanceInitializer((classLoader, threadGroup, num, generation) -> {
                                                // We only want to install the error on node 2 the first time it
                                                // is started.
                                                if (num == 2 && generation == 0)
