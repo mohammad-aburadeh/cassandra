@@ -55,7 +55,9 @@ import org.apache.cassandra.utils.ClassLoadingTestSupport;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.ALLOW_UNLIMITED_CONCURRENT_VALIDATIONS;
 import static org.apache.cassandra.config.CassandraRelevantProperties.CONFIG_LOADER;
+import static org.apache.cassandra.config.CassandraRelevantProperties.DTEST_IS_IN_JVM_DTEST;
 import static org.apache.cassandra.config.CassandraRelevantProperties.PARTITIONER;
+import static org.apache.cassandra.config.CassandraRelevantProperties.STARTUP_CLIENT_OPTION_VALUE_MAX_LENGTH;
 import static org.apache.cassandra.config.DataStorageSpec.DataStorageUnit.KIBIBYTES;
 import static org.apache.cassandra.config.DataStorageSpec.DataStorageUnit.MEBIBYTES;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -269,6 +271,24 @@ public class DatabaseDescriptorTest
             // this is a bit implementation specific, so free to change; mostly here to make sure reason isn't lost
             Assert.assertEquals(ClassNotFoundException.class, cause.getClass());
             Assert.assertEquals("org.apache.cassandra.dht.ThisDoesNotExist", cause.getMessage());
+        }
+    }
+
+    @Test
+    public void testMalformedStartupClientOptionLimitFailsStartup()
+    {
+        // StartupMessage parses these per connection; a malformed value has to fail startup instead.
+        try (WithProperties properties = new WithProperties().set(STARTUP_CLIENT_OPTION_VALUE_MAX_LENGTH, "1k"))
+        {
+            assertThatThrownBy(DatabaseDescriptor::validateStartupClientOptionLimits)
+            .isInstanceOf(ConfigurationException.class)
+            .hasMessageContaining(STARTUP_CLIENT_OPTION_VALUE_MAX_LENGTH.getKey())
+            .hasMessageContaining("1k");
+        }
+
+        try (WithProperties properties = new WithProperties().set(STARTUP_CLIENT_OPTION_VALUE_MAX_LENGTH, "-1"))
+        {
+            DatabaseDescriptor.validateStartupClientOptionLimits();
         }
     }
 
@@ -1275,10 +1295,51 @@ public class DatabaseDescriptorTest
 
             DatabaseDescriptor.setCompressedReadAheadBufferSizeInKb(256);
             assertEquals(256, DatabaseDescriptor.getCompressedReadAheadBufferSizeInKB());
+
+            DTEST_IS_IN_JVM_DTEST.setBoolean(true);
+            try
+            {
+                Assertions.assertThatThrownBy(() -> DatabaseDescriptor.setCompressedReadAheadBufferSizeInKb(63))
+                          .isInstanceOf(IllegalArgumentException.class)
+                          .hasMessage("compressed_read_ahead_buffer_size_in_kb must be at least 64KiB (set to 0 to disable)");
+
+                DatabaseDescriptor.setCompressedReadAheadBufferSizeInKb(64);
+                assertEquals(64, DatabaseDescriptor.getCompressedReadAheadBufferSizeInKB());
+            }
+            finally
+            {
+                DTEST_IS_IN_JVM_DTEST.reset();
+            }
         }
         finally
         {
             DatabaseDescriptor.setCompressedReadAheadBufferSizeInKb(original);
         }
+    }
+
+    @Test
+    public void testCmsReconfigurationWaitTimeoutRejectsZeroAtStartup()
+    {
+        Config config = DatabaseDescriptor.loadConfig();
+        config.cms_reconfiguration_wait_timeout = new DurationSpec.LongMillisecondsBound("0ms");
+        try
+        {
+            assertThatThrownBy(() -> DatabaseDescriptor.unsafeDaemonInitialization(() -> config))
+                .isInstanceOf(ConfigurationException.class)
+                .hasMessageContaining("cms_reconfiguration_wait_timeout must be positive");
+        }
+        finally
+        {
+            // restore a valid config for the remaining tests in this class
+            DatabaseDescriptor.unsafeDaemonInitialization(DatabaseDescriptor::loadConfig);
+        }
+    }
+
+    @Test
+    public void testCmsReconfigurationWaitTimeoutSetterRejectsZero()
+    {
+        assertThatThrownBy(() -> DatabaseDescriptor.setCmsReconfigurationWaitTimeout(0))
+            .isInstanceOf(IllegalArgumentException.class)
+            .hasMessageContaining("cms_reconfiguration_wait_timeout must be positive");
     }
 }

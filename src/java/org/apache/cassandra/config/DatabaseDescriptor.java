@@ -148,6 +148,7 @@ import static org.apache.cassandra.config.CassandraRelevantProperties.AUTO_BOOTS
 import static org.apache.cassandra.config.CassandraRelevantProperties.CHRONICLE_ANALYTICS_DISABLE;
 import static org.apache.cassandra.config.CassandraRelevantProperties.CONFIG_LOADER;
 import static org.apache.cassandra.config.CassandraRelevantProperties.DISABLE_STCS_IN_L0;
+import static org.apache.cassandra.config.CassandraRelevantProperties.DTEST_IS_IN_JVM_DTEST;
 import static org.apache.cassandra.config.CassandraRelevantProperties.INITIAL_TOKEN;
 import static org.apache.cassandra.config.CassandraRelevantProperties.IO_NETTY_TRANSPORT_ESTIMATE_SIZE_ON_SUBMIT;
 import static org.apache.cassandra.config.CassandraRelevantProperties.NATIVE_TRANSPORT_PORT;
@@ -159,6 +160,9 @@ import static org.apache.cassandra.config.CassandraRelevantProperties.REPLACE_NO
 import static org.apache.cassandra.config.CassandraRelevantProperties.REPLACE_TOKEN;
 import static org.apache.cassandra.config.CassandraRelevantProperties.SEARCH_CONCURRENCY_FACTOR;
 import static org.apache.cassandra.config.CassandraRelevantProperties.SSL_STORAGE_PORT;
+import static org.apache.cassandra.config.CassandraRelevantProperties.STARTUP_CLIENT_OPTION_KEY_MAX_LENGTH;
+import static org.apache.cassandra.config.CassandraRelevantProperties.STARTUP_CLIENT_OPTION_MAX_COUNT;
+import static org.apache.cassandra.config.CassandraRelevantProperties.STARTUP_CLIENT_OPTION_VALUE_MAX_LENGTH;
 import static org.apache.cassandra.config.CassandraRelevantProperties.STORAGE_DIR;
 import static org.apache.cassandra.config.CassandraRelevantProperties.STORAGE_PORT;
 import static org.apache.cassandra.config.CassandraRelevantProperties.SUN_ARCH_DATA_MODEL;
@@ -200,6 +204,12 @@ public class DatabaseDescriptor
      * when we send them over the wire, which works out to about 1700 tokens.
      */
     private static final int MAX_NUM_TOKENS = 1536;
+
+    /** Smallest non-zero compressed_read_ahead_buffer_size; 0 disables read-ahead. */
+    private static int minCompressedReadAheadBufferSizeKiB()
+    {
+        return DTEST_IS_IN_JVM_DTEST.getBoolean() ? 64 : 256;
+    }
 
     private static Config conf;
     private static DefaultProgressLog.Config accordProgressLogConfig;
@@ -781,6 +791,8 @@ public class DatabaseDescriptor
                                              false);
         }
 
+        validateStartupClientOptionLimits();
+
         if (conf.column_index_size != null)
             checkValidForByteConversion(conf.column_index_size, "column_index_size");
         checkValidForByteConversion(conf.column_index_cache_size, "column_index_cache_size");
@@ -1175,8 +1187,9 @@ public class DatabaseDescriptor
                 break;
         }
 
-        if (conf.compressed_read_ahead_buffer_size.toKibibytes() > 0 && conf.compressed_read_ahead_buffer_size.toKibibytes() < 256)
-            throw new ConfigurationException("compressed_read_ahead_buffer_size must be at least 256KiB (set to 0 to disable), but was " + conf.compressed_read_ahead_buffer_size, false);
+        int minReadAheadKiB = minCompressedReadAheadBufferSizeKiB();
+        if (conf.compressed_read_ahead_buffer_size.toKibibytes() > 0 && conf.compressed_read_ahead_buffer_size.toKibibytes() < minReadAheadKiB)
+            throw new ConfigurationException("compressed_read_ahead_buffer_size must be at least " + minReadAheadKiB + "KiB (set to 0 to disable), but was " + conf.compressed_read_ahead_buffer_size, false);
 
         if (conf.server_encryption_options != null)
         {
@@ -1252,6 +1265,9 @@ public class DatabaseDescriptor
             throw new ConfigurationException(String.format("Invalid value for.progress_barrier_default_consistency_level %s. Allowed values: %s",
                                                            conf.progress_barrier_default_consistency_level, progressBarrierCLsArr));
         }
+
+        if (conf.cms_reconfiguration_wait_timeout.toMilliseconds() <= 0)
+            throw new ConfigurationException("cms_reconfiguration_wait_timeout must be positive, but was " + conf.cms_reconfiguration_wait_timeout, false);
 
         if (conf.native_transport_min_backoff_on_queue_overload.toMilliseconds() <= 0)
             throw new ConfigurationException(" be positive");
@@ -2716,6 +2732,16 @@ public class DatabaseDescriptor
         conf.native_transport_idle_timeout = new DurationSpec.LongMillisecondsBound(nativeTransportTimeout);
     }
 
+    public static long nativeTransportAuthTimeout()
+    {
+        return conf.native_transport_auth_timeout.toMilliseconds();
+    }
+
+    public static void setNativeTransportAuthTimeout(long nativeTransportAuthTimeout)
+    {
+        conf.native_transport_auth_timeout = new DurationSpec.LongMillisecondsBound(nativeTransportAuthTimeout);
+    }
+
     public static long getRpcTimeout(TimeUnit unit)
     {
         return conf.request_timeout.to(unit);
@@ -3127,8 +3153,9 @@ public class DatabaseDescriptor
 
     public static void setCompressedReadAheadBufferSizeInKb(int sizeInKb)
     {
-        if (sizeInKb < 0 || (sizeInKb > 0 && sizeInKb < 256))
-            throw new IllegalArgumentException("compressed_read_ahead_buffer_size_in_kb must be at least 256KiB (set to 0 to disable)");
+        int minReadAheadKiB = minCompressedReadAheadBufferSizeKiB();
+        if (sizeInKb < 0 || (sizeInKb > 0 && sizeInKb < minReadAheadKiB))
+            throw new IllegalArgumentException("compressed_read_ahead_buffer_size_in_kb must be at least " + minReadAheadKiB + "KiB (set to 0 to disable)");
 
         conf.compressed_read_ahead_buffer_size = createIntKibibyteBoundAndEnsureItIsValidForByteConversion(sizeInKb, "compressed_read_ahead_buffer_size");
     }
@@ -6365,6 +6392,21 @@ public class DatabaseDescriptor
         }
     }
 
+    public static DurationSpec getCmsReconfigurationWaitTimeout()
+    {
+        return conf.cms_reconfiguration_wait_timeout;
+    }
+
+    public static void setCmsReconfigurationWaitTimeout(long timeoutInMillis)
+    {
+        Preconditions.checkArgument(timeoutInMillis > 0, "cms_reconfiguration_wait_timeout must be positive, but was %sms", timeoutInMillis);
+        if (timeoutInMillis != conf.cms_reconfiguration_wait_timeout.to(TimeUnit.MILLISECONDS))
+        {
+            logger.info("Setting cms_reconfiguration_wait_timeout to {}ms", timeoutInMillis);
+            conf.cms_reconfiguration_wait_timeout = new DurationSpec.LongMillisecondsBound(timeoutInMillis);
+        }
+    }
+
     public static RetryStrategy getCmsCommitRetryStrategy()
     {
         return cms_commit_retry_strategy;
@@ -6567,5 +6609,28 @@ public class DatabaseDescriptor
         Preconditions.checkArgument(!pageSize.isDefined() || pageSize.getUnit() == PageSize.PageUnit.BYTES);
         Preconditions.checkArgument(pageSize.bytes() >= 0);
         conf.aggregation_subpage_size = new DataStorageSpec.IntBytesBound(pageSize.isDefined() ? pageSize.bytes() : 0);
+    }
+
+    /**
+     * The limits on STARTUP options are system properties that StartupMessage parses on every new connection and on
+     * every STARTUP. Parse them here as well, so that a malformed value fails startup instead of failing every client
+     * connection once the node has reported itself as up.
+     */
+    @VisibleForTesting
+    static void validateStartupClientOptionLimits()
+    {
+        for (CassandraRelevantProperties limit : Arrays.asList(STARTUP_CLIENT_OPTION_MAX_COUNT,
+                                                               STARTUP_CLIENT_OPTION_KEY_MAX_LENGTH,
+                                                               STARTUP_CLIENT_OPTION_VALUE_MAX_LENGTH))
+        {
+            try
+            {
+                limit.getInt();
+            }
+            catch (ConfigurationException e)
+            {
+                throw new ConfigurationException(limit.getKey() + ": " + e.getMessage(), false);
+            }
+        }
     }
 }
